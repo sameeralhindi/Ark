@@ -1,4 +1,4 @@
-"""Tests for Wallaby: python test_wallaby.py
+"""Tests for Ark: python test_ark.py
 Synthetic configs always run; the real sample backups in samples/ are used too when they are present (never committed)."""
 import glob, os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

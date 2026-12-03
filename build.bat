@@ -1,14 +1,14 @@
 @echo off
-rem Builds dist\Wallaby.exe. Bump VERSION in app.py first (date + number, e.g. 2026.12.03.02).
+rem Builds dist\Ark.exe. Bump VERSION in app.py first (date + number, e.g. 2026.12.03.02).
 cd /d "%~dp0"
 python -m pip install -q pyinstaller pystray pillow openpyxl
 python make_icons.py
-python test_wallaby.py || exit /b 1
-python -m PyInstaller --noconfirm --onefile --noconsole --name Wallaby --icon favicon.ico ^
+python test_ark.py || exit /b 1
+python -m PyInstaller --noconfirm --onefile --noconsole --name Ark --icon favicon.ico ^
   --hidden-import convert --hidden-import report --hidden-import sanitize --hidden-import model --hidden-import fgt --hidden-import refs ^
   --exclude-module numpy --exclude-module PIL._avif --exclude-module PIL.AvifImagePlugin ^
   --add-data "index.html;." --add-data "logo.svg;." --add-data "logo-64.png;." --add-data "favicon.ico;." ^
   --add-data "schema\fortios_schema.json;schema" --add-data "schema\timezones.json;schema" ^
   launcher.py
 echo.
-echo Built dist\Wallaby.exe
+echo Built dist\Ark.exe

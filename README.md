@@ -1,10 +1,10 @@
 <p align="center"><img src="logo-readme.png" width="96" alt=""></p>
 
-# Wallaby
+# Ark
 
 **Firewall migration tool.** (formerly Rewire) Moves a FortiGate backup to a new model (for example FortiGate 100E on FortiOS 7.0 to FortiGate 121G on 7.4) without FortiConverter.
 
-Runs on one Windows PC as `Wallaby.exe` (its own window and a tray icon). Backups hold passwords and keys, so Wallaby listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
+Runs on one Windows PC as `Ark.exe` (its own window and a tray icon). Backups hold passwords and keys, so Ark listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
 
 ## What it does
 
@@ -35,11 +35,11 @@ The shield button makes a copy of a FortiGate, Cisco ASA or Sophos config that i
 ## Build and test
 
 ```
-python test_wallaby.py
+python test_ark.py
 build.bat
 ```
 
-`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs the tests and writes `dist\Wallaby.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py` and open http://localhost:8920.
+`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs the tests and writes `dist\Ark.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py` and open http://localhost:8920.
 
 Real customer backups go in `samples\` (ignored by git); the tests use them when they are present.
 
@@ -48,7 +48,7 @@ Real customer backups go in `samples\` (ignored by git); the tests use them when
 - A converted config is not supported by Fortinet. Test it on the new box before it goes into service.
 - Encrypted secrets are copied unchanged. They load on another FortiGate when private-data-encryption is off; test an admin login before moving cables.
 - Multi-VDOM backups are converted, but check each VDOM afterwards; the CLI script output covers single-VDOM backups.
-- Time zone names other than Riyadh (index 38) are best matches; Wallaby asks you to check them.
+- Time zone names other than Riyadh (index 38) are best matches; Ark asks you to check them.
 - Fortinet to Sophos is planned next.
 
 Created by Sameer Alhindi. Not affiliated with Fortinet; FortiGate and FortiOS are trademarks of Fortinet, Inc.

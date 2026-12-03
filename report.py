@@ -83,7 +83,7 @@ def workbook(s):
 def cli_text(r, ids, host):
     secs = [c for c in r["cli"] if not ids or c["id"] in ids]
     head = [f"# CLI script: {host}  {r['src']['model']} {r['src']['version']}  ->  {r['tgt']['model']} {r['tgt']['version']}",
-            f"# Made by Wallaby on {datetime.datetime.now():%Y-%m-%d %H:%M}. Paste in order, one section at a time, and read the output.",
+            f"# Made by Ark on {datetime.datetime.now():%Y-%m-%d %H:%M}. Paste in order, one section at a time, and read the output.",
             "# Before pasting: back up the new box. After: diagnose debug config-error-log read", ""]
     body = []
     for c in secs:
@@ -110,7 +110,7 @@ def html(r, s, host):
            "<table class=meta>",
            f"<tr><td>Old box</td><td><b>{e(r['src']['model'])}</b> FortiOS {e(r['src']['version'])} build {e(r['src']['build'])}</td></tr>",
            f"<tr><td>New box</td><td><b>{e(r['tgt']['model'])}</b> FortiOS {e(r['tgt']['version'])} build {e(r['tgt']['build'])}</td></tr>",
-           f"<tr><td>Made</td><td>{datetime.datetime.now():%Y-%m-%d %H:%M} by Wallaby</td></tr></table>",
+           f"<tr><td>Made</td><td>{datetime.datetime.now():%Y-%m-%d %H:%M} by Ark</td></tr></table>",
            "<h2>Port mapping</h2><table><tr><th>Old port</th><th>New port</th></tr>"]
     for a, b in sorted(r["map"].items()):
         out.append(f"<tr><td class=mono>{e(a)}</td><td class=mono>{e(b) or '<i>left out</i>'}</td></tr>")

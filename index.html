@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Wallaby</title>
+<title>Ark</title>
 <link rel="icon" href="/logo.svg">
 <style>
 :root{--bg:#f3f5f8;--pane:#fff;--line:#c9d3e0;--line2:#e3e8ef;--band:#f6f8fb;--fg:#1a2433;--mute:#677489;--acc:#0e7490;--acc2:#e0f2f7;
@@ -143,7 +143,7 @@ footer{border-top-color:var(--line2)}
  <symbol id="i-where" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
 </defs></svg>
 <header class="noprint">
- <div class="logo" onclick="go('home')" title="Home"><img src="/logo.svg" alt=""><div>Wallaby<small>Firewall migration tool</small></div></div>
+ <div class="logo" onclick="go('home')" title="Home"><img src="/logo.svg" alt=""><div>Ark<small>Firewall migration tool</small></div></div>
  <div class="navbtns">
   <button title="Home" onclick="go('home')"><svg class="ic"><use href="#i-home"/></svg></button>
   <button title="Back (Alt+Left)" onclick="history.back()"><svg class="ic"><use href="#i-back"/></svg></button>
@@ -153,12 +153,12 @@ footer{border-top-color:var(--line2)}
  <nav class="steps" id="steps"></nav>
  <input class="hsearch" id="q" placeholder="Search this page  (Ctrl+F)" autocomplete="off">
  <button class="hbtn" title="Make a safe copy of a config to share (removes passwords, keys, real IPs and names)" onclick="go('sanitize')" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-shield"/></svg><span class="small">Sanitize</span></button>
- <button class="hbtn" title="How to use Wallaby" onclick="helpBox()"><svg class="ic"><use href="#i-help"/></svg></button>
+ <button class="hbtn" title="How to use Ark" onclick="helpBox()"><svg class="ic"><use href="#i-help"/></svg></button>
  <button class="hbtn" id="theme" title="Switch light / dark"><svg class="ic"><use href="#i-moon"/></svg></button>
  <button class="hbtn" title="About" onclick="about()"><svg class="ic"><use href="#i-info"/></svg></button>
 </header>
 <main id="view"></main>
-<footer class="noprint"><span>Wallaby <span id="ver"></span></span><span class="sp"></span><span>Files stay on this PC: nothing is saved to disk or sent anywhere.</span></footer>
+<footer class="noprint"><span>Ark <span id="ver"></span></span><span class="sp"></span><span>Files stay on this PC: nothing is saved to disk or sent anywhere.</span></footer>
 <div id="ctx" role="menu"></div><div id="toast" role="status"></div><div id="busy"><div id="busymsg">Working...</div></div>
 <dialog id="dlg"></dialog>
 <input type="file" id="pick" accept=".conf,.txt,.cfg" hidden>
@@ -172,15 +172,15 @@ const natkey = s => String(s).split(/(\d+)/).map(x => /^\d+$/.test(x) ? x.padSta
 const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source", res: null, ack: false, ver: ""};
 let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
 
-function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("wallaby." + k) || "null"); localStorage.setItem("wallaby." + k, JSON.stringify(v)); } catch (e) { return null; } }
+function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("ark." + k) || "null"); localStorage.setItem("ark." + k, JSON.stringify(v)); } catch (e) { return null; } }
 function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "#b91c1c" : "#1f2937"; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", bad ? 6000 : 2600); }
 function busy(on, msg) { $("#busymsg").textContent = msg || "Working..."; $("#busy").style.display = on ? "grid" : "none"; }
 async function api(path, body, raw, name) {
-  const h = {"X-Wallaby": "1"};
+  const h = {"X-Ark": "1"};
   if (name) h["X-Name"] = encodeURIComponent(name).slice(0, 190);
   if (!raw) h["Content-Type"] = "application/json";
   const r = await fetch(path, {method: "POST", headers: h, body: raw ? body : JSON.stringify(body || {})});
-  const j = await r.json().catch(() => ({error: "No answer from Wallaby. Is it still running?"}));
+  const j = await r.json().catch(() => ({error: "No answer from Ark. Is it still running?"}));
   if (!r.ok || j.error) throw new Error(j.error || r.statusText);
   return j;
 }
@@ -230,7 +230,7 @@ function home() {
   const s = S.sum, t = S.tgt;
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
   return `<h1>Move a FortiGate configuration to a new model</h1>
-  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Wallaby maps the ports, rewrites every policy,
+  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Ark maps the ports, rewrites every policy,
   route and VPN that uses them, and gives you a ready file to restore plus clean CLI scripts to paste.</p>
   <div class="grid2">
    <div class="card"><h3>1 &middot; Old FortiGate (the one being replaced)</h3>
@@ -241,7 +241,7 @@ function home() {
    </div>
    <div class="card"><h3>2 &middot; New FortiGate (factory or baseline backup)</h3>
     <div class="drop ${t ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load the new FortiGate backup">
-     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Wallaby the new model, its ports and its firmware.</span>`}
+     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Ark the new model, its ports and its firmware.</span>`}
     </div>
     ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${s ? "" : "disabled"} onclick="go('map')">Map the ports</button><span class="sp"></span><button class="sm" onclick="pickFile('target')">Load another</button></div>` : ""}
    </div>
@@ -361,7 +361,7 @@ function sOverview() {
    <span>File size</span><span class="num" style="color:inherit">${s.lines.toLocaleString()} lines</span></div></div>
    <div class="card"><h3>Ports in use</h3>${table("ov-if", [{k: "name", l: "Port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"}, {k: "alias", l: "Alias"}, {k: "role", l: "Role"}, {k: "refs", l: "Used by", cls: "num"}],
      s.interfaces.filter(i => i.ip || i.refs > 1 || i.type !== "physical" && i.type !== "tunnel"), {empty: "No configured interfaces."})}</div></div>
-  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Wallaby copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
+  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Ark copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
    ${s.secrets.length ? `<div class="small">${[...new Set(s.secrets.map(x => x.where))].slice(0, 60).map(w => `<span class="chip">${esc(w)}</span>`).join(" ")}</div>` : ""}</div>`;
 }
 function sIfaces() {
@@ -537,7 +537,7 @@ function ddOpen(btn) {
 function sameNames() { const n = new Set(S.tgt.ports.map(p => p.name)); for (const k in S.map) S.map[k] = n.has(k) ? k : ""; store(mapKey(), S.map); S.res = null; render(); }
 function clearMap() { for (const k in S.map) S.map[k] = ""; store(mapKey(), S.map); S.res = null; render(); }
 function saveMap() {
-  const blob = new Blob([JSON.stringify({wallaby: 1, from: S.sum.model, to: S.tgt.model, hostname: S.host, map: S.map}, null, 2)], {type: "application/json"});
+  const blob = new Blob([JSON.stringify({ark: 1, from: S.sum.model, to: S.tgt.model, hostname: S.host, map: S.map}, null, 2)], {type: "application/json"});
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `mapping ${S.sum.model} to ${S.tgt.model}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 function loadMap() {
@@ -549,7 +549,7 @@ function loadMap() {
       for (const k in m) if (k in S.map && (m[k] === "" || names.has(m[k]))) { S.map[k] = m[k]; n++; }
       if (j.hostname) S.host = j.hostname;
       store(mapKey(), S.map); S.res = null; toast(`Mapping loaded (${n} ports)`); render();
-    } catch (e) { toast("That is not a Wallaby mapping file.", true); }
+    } catch (e) { toast("That is not a Ark mapping file.", true); }
   };
   p.click();
 }
@@ -721,13 +721,13 @@ document.addEventListener("contextmenu", e => {
 /* ---------- dialogs ---------- */
 function dialog(html) { const d = $("#dlg"); d.innerHTML = html + `<div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" onclick="this.closest('dialog').close()">Close</button></div>`; d.showModal(); }
 function about() {
-  dialog(`<div class="row"><img src="/logo.svg" alt="" style="width:52px;height:52px"><div><h2 style="margin:0">Wallaby</h2><div class="mute">FortiGate configuration converter</div></div></div>
+  dialog(`<div class="row"><img src="/logo.svg" alt="" style="width:52px;height:52px"><div><h2 style="margin:0">Ark</h2><div class="mute">FortiGate configuration converter</div></div></div>
   <p class="small">Version <b class="num">${esc(S.ver)}</b><br>Created by Sameer Alhindi.</p>
   <p class="small mute">Reads FortiGate backups, maps ports between models and writes a restorable config file and clean CLI scripts. Runs only on this PC: files are held in memory while it runs and are never saved or sent anywhere.</p>
   <p class="small mute">Not made by or affiliated with Fortinet. FortiGate and FortiOS are trademarks of Fortinet, Inc. Always test a converted configuration before putting it in service.</p>`);
 }
 function helpBox() {
-  dialog(`<h2>How to use Wallaby</h2><ol class="small" style="padding-left:18px;line-height:1.7">
+  dialog(`<h2>How to use Ark</h2><ol class="small" style="padding-left:18px;line-height:1.7">
   <li><b>Old backup.</b> On the old FortiGate: System &gt; Configuration &gt; Backup, unencrypted. Drop the file on the left box. The <b>Summary</b> opens; export it to Excel if you only need the documentation.</li>
   <li><b>New box backup.</b> Power up the new FortiGate (factory default or your baseline), back it up once, drop that file on the right box.</li>
   <li><b>Map the ports.</b> For each old port, choose the new port. Same names are filled in for you. Unused ports can be left out.</li>

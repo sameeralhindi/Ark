@@ -1,6 +1,6 @@
-"""Wallaby - FortiGate config converter (stdlib only).
+"""Ark - FortiGate config converter (stdlib only).
 Run: python app.py [port]   then open http://localhost:8920 (only this PC can reach it).
-Built into Wallaby.exe by build.bat (launcher.py adds the app window and the tray icon).
+Built into Ark.exe by build.bat (launcher.py adds the app window and the tray icon).
 Config files hold passwords and keys: they are kept in memory only, never written to disk, never sent anywhere.
 """
 import json, os, re, secrets, sys, threading
@@ -8,12 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
 import convert, report, sanitize
 
-APP = "Wallaby"
+APP = "Ark"
 VERSION = "2026.12.03.02"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
-QUIT_KEY_FILE = os.path.join(HERE, ".wallaby-key")    # only a copy started from this folder may stop this one
+QUIT_KEY_FILE = os.path.join(HERE, ".ark-key")    # only a copy started from this folder may stop this one
 MAX_UPLOAD = 60 * 1024 * 1024
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -142,7 +142,7 @@ class H(BaseHTTPRequestHandler):
         self.send({"error": "not found"}, 404)
 
     def do_POST(self):
-        if not self.local() or self.headers.get("Sec-Fetch-Site") == "cross-site" or self.headers.get("X-Wallaby") != "1":
+        if not self.local() or self.headers.get("Sec-Fetch-Site") == "cross-site" or self.headers.get("X-Ark") != "1":
             return self.send({"error": "refused"}, 403)
         u = urlparse(self.path)
         try:
