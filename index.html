@@ -574,7 +574,10 @@ function exportView() {
   <div class="row" style="margin:16px 0 8px"><h2 style="margin:0">CLI sections (${r.cli.length})</h2><span class="sp"></span>
    <button class="sm" onclick="selAll(true)">Select all</button><button class="sm" onclick="selAll(false)">Select none</button>
    <button class="sm" onclick="expandAll()">Expand / collapse all</button></div>
-  <p class="mute small" style="margin:0 0 8px">Listed in the order to paste them: later sections use objects made by earlier ones.</p>
+  <p class="mute small" style="margin:0 0 8px">Listed in the order to paste them: later sections use objects made by earlier ones.
+   Entries the new box already has are left out; entries it has in another form are made to match the old box. Not included on purpose:
+   HA, FortiGuard, central management, automation, replacement messages, wireless and FortiSwitch settings, and the new box's own certificates.</p>
+  ${r.cli.length ? "" : `<div class="help warn">No CLI scripts for this backup (multi-VDOM). Use file A or file B.</div>`}
   ${r.cli.map((c, n) => `<div class="sec" data-id="${esc(c.id)}">
     <div class="sh" onclick="toggleSec(event,${jsq(c.id)})"><input type="checkbox" aria-label="Include ${esc(c.title)}" ${sel[c.id] === false ? "" : "checked"} onclick="event.stopPropagation()" onchange="selOne(${jsq(c.id)},this.checked)">
      <span class="num mute" style="min-width:24px;text-align:right">${n + 1}.</span><span class="grp">${esc(c.group)}</span><b class="mono">${esc(c.title)}</b><span class="mute small">${esc(c.note)}</span><span class="sp"></span><span class="mute small num">${c.lines} lines</span>
@@ -655,6 +658,7 @@ function helpBox() {
     if (j.summary) { S.sum = j.summary; S.host = j.summary.hostname; }
     if (j.target) S.tgt = j.target;
     if (j.ports) setPorts(j.ports);
+    if (j.result) { S.res = j.result; S.ack = true; if (j.request) { Object.assign(S.map, j.request.mapping || {}); S.host = j.request.hostname || S.host; } }
   } catch (e) {}
   route();
 })();

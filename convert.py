@@ -504,6 +504,20 @@ def _detach(node):
 def remap(root, M, rep):
     """Rename physical ports everywhere they are referenced, in one pass (swaps are safe). M: old -> new or None (dropped)."""
     doomed = []
+    for t in [n for n in root.walk() if n.kind == "config" and cpath(n) in INTF_TABLES]:
+        seen = set()
+        for e in t.edits():
+            new = M.get(e.name, e.name)
+            if new is None:
+                doomed.append((e, f"{e.name} is not mapped to the new model"))
+                continue
+            if new in seen:
+                doomed.append((e, f"{new} is already listed there"))
+                continue
+            seen.add(new)
+            if new != e.name:
+                rep.change(cpath(t), "entry", e.name, new)
+                e.name, e.raw, e.quoted = new, None, True
     for n in list(root.walk()):
         if n.kind == "line" and n.cmd in ("set", "append", "select"):
             p = cpath(n)
@@ -549,23 +563,34 @@ def remap(root, M, rep):
                     _detach(n)
                     rep.change(lbl, n.key, " ".join(old), "(removed)")
                     rep.add("warn", "Interfaces", f"{lbl}: {n.key} is now empty ({_few(gone)} not mapped).")
-        elif n.kind == "edit" and cpath(n.parent) in INTF_TABLES and n.name in M:
-            t = M[n.name]
-            if t is None:
-                doomed.append((n, f"{n.name} is not mapped to the new model"))
-            else:
-                if any(s is not n and s.kind == "edit" and s.name == t for s in n.parent.children):
-                    doomed.append((n, f"{t} is already listed there"))
-                    continue
-                rep.change(cpath(n.parent), "entry", n.name, t)
-                n.name, n.raw, n.quoted = t, None, True
+    gone_members = set()
     for ed, why in doomed:
         _, lbl = owner(ed.children[0]) if ed.children else (None, f"{cpath(ed.parent)} {ed.name}")
         lbl = f"{cpath(ed.parent)} {ed.name}" + (f' "{ed.get1("name")}"' if ed.get1("name") else "")
         if ed.parent is not None and ed in ed.parent.children:
+            if cpath(ed.parent) in ("system sdwan members", "system virtual-wan-link members"):
+                gone_members.add(ed.name)
             _detach(ed)
             area = "Policies" if "policy" in cpath(ed.parent) else "Interfaces"
             rep.add("error", area, f"Removed {lbl}: {why}.", "Map that port on the Interfaces step, or accept that this entry is not migrated.")
+    if gone_members:                                   # SD-WAN rules and health checks point at member numbers
+        for sd in [n for n in root.walk() if n.kind == "config" and cpath(n) in ("system sdwan", "system virtual-wan-link")]:
+            for sub, key in (("service", "priority-members"), ("health-check", "members"), ("service", "sla"), ("neighbor", "member")):
+                b = sd.block(sub)
+                for e in (b.edits() if b else []):
+                    v = e.get(key)
+                    if not v or not any(x in gone_members for x in v):
+                        continue
+                    left = [x for x in v if x not in gone_members]
+                    if left:
+                        e.set(key, left, quote=False)
+                        rep.add("warn", "SD-WAN", f"SD-WAN {sub} {e.name}: removed member {', '.join(x for x in v if x in gone_members)} from {key}.")
+                    elif sub == "service":
+                        _detach(e)
+                        rep.add("error", "SD-WAN", f"Removed SD-WAN rule {e.name} \"{e.get1('name')}\": all its members were removed.", "Map the ports of its SD-WAN members.")
+                    else:
+                        e.remove_line(key)
+                        rep.add("warn", "SD-WAN", f"SD-WAN {sub} {e.name}: no members left in {key}.")
     return doomed
 
 
@@ -612,7 +637,7 @@ def rebuild_interfaces(out, tgt, F, rep):
                 tv = te.get(k)
                 if tv:
                     e.set(k, tv, quote=False)
-                elif k == "snmp-index":
+                else:
                     e.remove_line(k)
             if s != te.name:
                 rep.change("system interface", "port", s, te.name)
@@ -645,6 +670,7 @@ def rebuild_interfaces(out, tgt, F, rep):
             else:
                 e.set("member", mem)
                 rep.add("info", "Interfaces", f"{e.name}: kept the new model's members {', '.join(mem)}.")
+        e.remove_line("snmp-index")
         new.append(e)
     names = {e.name for e in new}
     for te in tgt_tab.edits() if tgt_tab else []:
@@ -656,10 +682,30 @@ def rebuild_interfaces(out, tgt, F, rep):
         c.parent = tab
 
 
-def rebuild_switches(out, tgt, rep):
+def rebuild_switches(out, tgt, rep, F=None):
     tp = tgt.entries("system physical-switch")
     sw = tp[0].name if tp else None
     sp = switch_ports(tgt)
+    have = {vs.name for vs in out.entries("system virtual-switch")}
+    used = {v for v in (F or {}).values() if v}
+    for i in [e for e in out.entries("system interface") if e.get1("type") == "hard-switch" and e.name not in have]:
+        tv = next((v for v in tgt.entries("system virtual-switch") if v.name == i.name), None)
+        free = [e.name for e in tv.block("port").edits() if e.name not in used] if tv is not None and tv.block("port") else []
+        if free:                                       # the new box's own switch, minus the ports you mapped
+            tab = out.table("system virtual-switch")
+            if tab is None:
+                ifs = out.table("system interface")
+                tab = fgt.Node("config", "system virtual-switch", ifs.parent)
+                ifs.parent.children.insert(ifs.parent.children.index(ifs) + 1, tab)
+            c = _clone(tv, tab)
+            pb = c.block("port")
+            pb.children = [x for x in pb.children if not (x.kind == "edit" and x.name in used)]
+            tab.children.append(c)
+            rep.add("info", "Interfaces", f"Hardware switch {i.name} keeps the new box's free ports: {_few(free, 8)}.")
+        else:
+            _detach(i)
+            rep.add("warn", "Interfaces", f"Removed hardware switch interface {i.name}: the new model has no free switch ports for it.",
+                    "Use a software switch or a single port instead.")
     for vs in out.entries("system virtual-switch"):
         if sw and vs.get1("physical-switch") and vs.get1("physical-switch") != sw:
             vs.set("physical-switch", [sw])
@@ -684,24 +730,29 @@ def _natkey(s):
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
 
 
+def _container(conf):
+    """Where global sections live: 'config global' in a multi-VDOM file, else the top level."""
+    return next((c for c in conf.root.children if c.kind == "config" and c.name == "global"), conf.root)
+
+
 def swap_hardware(out, tgt, rep):
     """Hardware-only blocks come from the new model's file, in the new model's position."""
-    troot = tgt.root
-    order = [c.name for c in troot.children if c.kind == "config"]
+    home = _container(out)
+    order = [c.name for c in _container(tgt).children if c.kind == "config"]
     for name in HARDWARE_BLOCKS:
         for t in out.tables(name):
             _detach(t)
         src = tgt.table(name)
         if src is None:
             continue
-        c = _clone(src, out.root)
+        c = _clone(src, home)
         idx = order.index(name) if name in order else len(order)
         before = set(order[:idx])
-        pos = 0
-        for i, n in enumerate(out.root.children):
+        pos = next((i for i, n in enumerate(home.children) if n.kind != "other"), len(home.children))   # never above the header
+        for i, n in enumerate(home.children):
             if n.kind == "config" and n.name in before:
                 pos = i + 1
-        out.root.children.insert(pos, c)
+        home.children.insert(pos, c)
     rep.add("info", "Hardware", "Hardware sections (" + ", ".join(n for n in HARDWARE_BLOCKS if tgt.table(n)) + ") were taken from the new model's file.")
 
 
@@ -727,7 +778,7 @@ def set_header(out, tgt, mode, rep):
 
 # version rules: only what changes meaning; anything else the schema says is gone is dropped and reported
 def version_rules(out, src_ver, tgt_ver, rep):
-    if vnum(tgt_ver) < vnum("7.4.0") and vnum(tgt_ver) < vnum(src_ver):
+    if vnum(tgt_ver) < vnum(src_ver):
         rep.add("error", "Firmware", f"The new box runs {tgt_ver}, older than the old box ({src_ver}). Upgrade the new box first.")
     g = out.table("system global")
     if g and vnum(tgt_ver) >= vnum("7.4.0") and vnum(src_ver) < vnum("7.4.0"):
@@ -751,8 +802,8 @@ def version_rules(out, src_ver, tgt_ver, rep):
         if algos and vnum(tgt_ver) >= vnum("7.4.4"):
             sc = out.table("system ssh-config")
             if sc is None:
-                sc = fgt.Node("config", "system ssh-config", out.root)
-                out.root.children.insert(out.root.children.index(g) + 1, sc)
+                sc = fgt.Node("config", "system ssh-config", g.parent)
+                g.parent.children.insert(g.parent.children.index(g) + 1, sc)
             for l in algos:
                 g.children.remove(l)
                 sc.set(l.key, [v for v, _ in l.vals], quote=False)
@@ -810,6 +861,10 @@ def apply_global(out, tgt, opts, rep):
     if tg and al and (sm.replace("FG", "") in al or al.startswith("FortiGate")):
         g.set("alias", [tg.get1("alias") or al])
         rep.change("system global", "alias", al, tg.get1("alias"))
+    for k in ("virtual-switch-vlan",):                # hardware feature the new model's own config turns on
+        if tg and tg.get(k) and not g.get(k):
+            g.set(k, tg.get(k), quote=False)
+            rep.change("system global", k, "", " ".join(tg.get(k)))
     hn = (opts.get("hostname") or "").strip()
     if hn and hn != g.get1("hostname"):
         rep.change("system global", "hostname", g.get1("hostname"), hn)
@@ -852,6 +907,10 @@ def check(out, tgt_ports, rep, tgt=None):
                     _, lbl = owner(n)
                     k, c = kinds[0]
                     rep.add("error", "Check", f"{lbl}: uses {v} directly, but {v} is a member of {k} {c}.", f"Use '{c}' instead, or take {v} out of {c}.")
+    vsn = {v.name for v in out.entries("system virtual-switch")}
+    for e in out.entries("system interface"):
+        if e.get1("type") == "hard-switch" and e.name not in vsn:
+            rep.add("error", "Check", f"Hardware switch {e.name} has no ports (no 'system virtual-switch' entry).")
     tp = {p["name"] for p in tgt_ports}
     for e in physical(out):
         if e.name not in tp:
@@ -892,7 +951,8 @@ def convert(src_text, tgt_text, mapping, opts=None):
     src, tgt = load(src_text, "source"), load(tgt_text, "target")
     rep = Report()
     if src.multivdom or tgt.multivdom:
-        rep.add("warn", "File", "Multi-VDOM backup: interfaces and policies are converted, but check each VDOM after loading.")
+        rep.add("warn", "File", "Multi-VDOM backup: interfaces and policies are converted, but check each VDOM after loading. "
+                "CLI scripts are not made for multi-VDOM backups: use file A or B.")
     if src.encrypted_backup:
         rep.add("error", "Secrets", "The old backup uses private-data-encryption. Set the same key on the new box before loading, or every password and key in the file fails.")
     if src.masked:
@@ -922,7 +982,7 @@ def convert(src_text, tgt_text, mapping, opts=None):
         r = rep if mode == "target" else Report()
         remap(out.root, M, r)
         rebuild_interfaces(out, tgt, F, r)
-        rebuild_switches(out, tgt, r)
+        rebuild_switches(out, tgt, r, F)
         swap_hardware(out, tgt, r)
         apply_global(out, tgt, opts, r)
         if mode == "target":
@@ -931,7 +991,7 @@ def convert(src_text, tgt_text, mapping, opts=None):
         results[mode] = out
     out = results["target"]
     check(out, tp, rep, tgt)
-    lock_out(out, tgt, rep)
+    lock_out(out, tgt, rep, F)
     for s in secret_list(src)[:1]:
         rep.add("info", "Secrets", f"{plural(len(secret_list(src)), 'encrypted secret')} (admin and user passwords, keys) are copied as-is. "
                 "They normally load on another FortiGate when private-data-encryption is off; test an admin login before moving cables.")
@@ -960,9 +1020,15 @@ def dedupe(issues):
     return sorted(out, key=lambda i: order[i["level"]])
 
 
-def lock_out(out, tgt, rep):
+def lock_out(out, tgt, rep, F=None):
     """Warn when the way the engineer will reach the new box may not survive the load."""
-    mg = [e for e in out.entries("system interface") if "https" in (e.get("allowaccess") or []) or "ssh" in (e.get("allowaccess") or [])]
+    acc = [e for e in out.entries("system interface") if "https" in (e.get("allowaccess") or []) or "ssh" in (e.get("allowaccess") or [])]
+    down = [e for e in acc if e.get1("status") == "down"]
+    mg = [e for e in acc if e.get1("status") != "down"]
+    for e in down:
+        rep.add("warn", "Access", f"{e.name} allows admin access but is set to 'status down' (as on the old box). "
+                f"If you are connected to the new box through {e.name}, you lose the connection when this loads.",
+                f"Connect through another port or the console, or bring {e.name} up after loading.")
     if not mg:
         rep.add("error", "Access", "No interface allows HTTPS or SSH in the new file: you would be locked out after loading.",
                 "Map the old management port, or add allowaccess https on a port before loading.")
@@ -973,6 +1039,12 @@ def lock_out(out, tgt, rep):
         th = [" ".join(e.get(f"trusthost{i}")) for i in range(1, 11) if e.get(f"trusthost{i}")]
         if th:
             rep.add("info", "Access", f"Admin '{e.name}' may only log in from: {', '.join(th)}.")
+    used = {v for v in (F or {}).values() if v}
+    fac = [e.name for e in physical(tgt) if e.name not in used and (e.get1("mode") in ("dhcp", "pppoe") or
+           any(x in (e.get("allowaccess") or []) for x in ("https", "ssh", "http"))) and e.name != "mgmt"]
+    if fac:
+        rep.add("warn", "Access", f"New-box ports you did not map keep their factory settings: {', '.join(fac)} "
+                "(DHCP client and/or admin access). Disable them or remove the access if they are not needed.")
     g = out.table("system global")
     if g and g.get1("admin-sport") and g.get1("admin-sport") != "443":
         rep.add("info", "Access", f"The web admin page moves to port {g.get1('admin-sport')} (https://<ip>:{g.get1('admin-sport')}).")
@@ -1038,23 +1110,36 @@ def _flat(node, pre=""):
     return out
 
 
-def covered(node, base):
-    """True when the new box's entry already contains everything the old box set."""
-    return base is not None and _flat(node) <= _flat(base)
+def covered(node, base, exact=False):
+    """True when the new box's entry already contains everything the old box set. exact: and has no settings of its own
+    that the old entry leaves at default (factory objects like services are compared without exact)."""
+    if base is None or not _flat(node) <= _flat(base):
+        return False
+    if exact:
+        have = {l.key for l in node.lines() if l.cmd == "set"}
+        if any(b.cmd == "set" and b.key not in have and b.key not in DROP_KEYS and _old_key(b) for b in base.lines()):
+            return False
+        if {b.name for b in base.edits()} - {x.name for x in node.edits()}:
+            return False
+    return True
 
 
 def cli_sections(out, tgt, opts, sv=""):
     """Copy-paste CLI blocks for a new box that runs its factory/baseline config.
-    Entries the new box already has are left out; entries it has in a different form only get the lines that differ
-    (never 'unset' on factory objects, except on physical ports). Order = FortiOS's own order (dependencies first)."""
+    Entries the new box already has are left out; entries it has in another form are made to match the old box.
+    Order: certificates, then FortiOS's own order (dependencies first)."""
     SV["v"] = sv
     sections = []
     tgt_tabs = {c.name: c for c in tgt.root.children if c.kind == "config"}
+    if out.multivdom:
+        return sections                                    # multi-VDOM: use file A or B (explained in the review)
     prep = prep_section(out, tgt)
     if prep:
         sections.append(prep)
-    for blk in out.root.children:
-        if blk.kind != "config" or blk.name in ("global", "vdom"):
+    blocks = [c for c in out.root.children if c.kind == "config"]
+    blocks = [c for c in blocks if c.name in OWN_CERTS] + [c for c in blocks if c.name not in OWN_CERTS]
+    for blk in blocks:
+        if blk.name in ("global", "vdom"):
             continue
         name = blk.name
         if name.startswith(SKIP_CLI):
@@ -1071,7 +1156,7 @@ def cli_sections(out, tgt, opts, sv=""):
                 if b is not None and name in OWN_CERTS:     # the new box's own certificates and keys stay its own
                     same += 1
                     continue
-                if covered(e, b):
+                if covered(e, b):                          # factory object the old box left as it was
                     same += 1
                     continue
                 keep.append((e, b))
@@ -1085,7 +1170,7 @@ def cli_sections(out, tgt, opts, sv=""):
             if same:
                 note += f" ({same} already on the new box, left out)"
         else:
-            if covered(blk, base):
+            if covered(blk, base, exact=name not in KEEP_EXTRA):
                 continue
             text = settings_cli(blk, base)
             if not text:
@@ -1111,31 +1196,40 @@ def _ename(e):
     return fgt.quote(e.name) if (e.quoted or not e.name.isdigit()) else e.name
 
 
+def _unsets(c_lines, base, ind, skip=()):
+    """'unset' for every setting the new box has that the old entry leaves at default (only keys the old firmware knew)."""
+    have = {l.key for l in c_lines if l.cmd == "set"}
+    return [f"{ind}unset {b.key}\n" for b in base.lines()
+            if b.cmd == "set" and b.key not in have and b.key not in DROP_KEYS and b.key not in skip and b.key not in SECURE_KEYS and _old_key(b)]
+
+
+SECURE_KEYS = {"banned-cipher", "ssl-min-proto-ver", "ssl-max-proto-ver", "strong-crypto", "admin-https-ssl-banned-ciphers",
+               "admin-https-ssl-versions", "ssl-static-key-ciphers", "admin-https-ssl-ciphersuites"}   # newer firmware's hardening stays
+
+
 def edit_cli(e, base, table, depth=1):
-    """One 'edit ... next' block. If the new box already has this entry, only lines that differ are written.
-    Physical ports are the exception: their factory settings (DHCP, admin access...) are unset when the old port did not have them."""
+    """One 'edit ... next' block. If the new box already has this entry in another form, the result is made to match
+    the old entry exactly: differing lines are set, settings the old entry did not have are unset, sub-entries it did
+    not have are deleted."""
     ind = "    " * depth
     out = [f"{ind}edit {_ename(e)}\n"]
     phys = table == "system interface" and e.get1("type") == "physical"
     bsig = {_sig(l) for l in base.lines()} if base is not None else set()
-    if base is not None and phys:
-        have = {c.key for c in e.lines() if c.cmd == "set"}
-        if base.get1("mode", "static") != "static" and not e.get1("mode"):
+    if base is not None:
+        if phys and base.get1("mode", "static") != "static" and not e.get1("mode"):
             out.append(f"{ind}    set mode static\n")
-        for c in base.lines():
-            if c.cmd == "set" and c.key not in have and c.key not in DROP_KEYS and c.key not in HW_KEYS \
-                    and c.key not in ("type", "vdom", "mode") and _old_key(c):
-                out.append(f"{ind}    unset {c.key}\n")
+        out += _unsets(e.lines(), base, ind + "    ", ("type", "vdom", "mode") + (HW_KEYS if phys else ()))
+    btype = base.get1("type") if base is not None else None
     for c in e.children:
         if c.kind == "line":
-            if _strip(c) or (c.key == "type" and (phys or base is not None)) or _sig(c) in bsig:
+            if _strip(c) or _sig(c) in bsig or (c.key == "type" and (phys or (base is not None and c.vals and c.vals[0][0] == btype))):
                 continue
             out.append(fgt.write(c, depth + 1))
         elif c.kind == "config":
             if c.name in SKIP_SUB:
                 continue
             bsub = base.block(c.name) if base is not None else None
-            if covered(c, bsub):
+            if covered(c, bsub, exact=True):
                 continue
             out.append(sub_cli(c, bsub, depth + 1))
         elif c.kind == "other" and c.raw.strip():
@@ -1144,33 +1238,43 @@ def edit_cli(e, base, table, depth=1):
     return "".join(out)
 
 
-def sub_cli(c, base, depth):
+def sub_cli(c, base, depth, exact=True):
     ind = "    " * depth
     out = [f"{ind}config {_cfgname(c)}\n"]
     bsig = {_sig(l) for l in base.lines()} if base is not None else set()
     bmap = {b.name: b for b in base.edits()} if base is not None else {}
+    if base is not None and exact:
+        out += _unsets(c.lines(), base, ind + "    ")
+        names = {x.name for x in c.edits()}
+        out += [f"{ind}    delete {_ename(b)}\n" for b in base.edits() if b.name not in names]
     for x in c.children:
         if x.kind == "line":
             if not _strip(x) and _sig(x) not in bsig:
                 out.append(fgt.write(x, depth + 1))
         elif x.kind == "edit":
             b = bmap.get(x.name)
-            if not covered(x, b):
+            if not covered(x, b, exact=True):
                 out.append(edit_cli(x, b, "", depth + 1))
         elif x.kind == "config":
+            if x.name in SKIP_SUB:
+                continue
             b = base.block(x.name) if base is not None else None
-            if not covered(x, b):
-                out.append(sub_cli(x, b, depth + 1))
+            if not covered(x, b, exact=True):
+                out.append(sub_cli(x, b, depth + 1, exact))
     out.append(f"{ind}end\n")
     return "".join(out)
 
 
 def settings_cli(blk, base):
-    """Settings block (no entries): only the lines that differ from the new box."""
-    body = sub_cli(blk, base, 0).splitlines(keepends=True)[1:-1]
+    """Settings block (no entries): the lines that differ from the new box. 'system global' keeps the new box's own
+    extra settings (alias, hardware features); other blocks are made to match the old box exactly."""
+    body = sub_cli(blk, base, 0, exact=blk.name not in KEEP_EXTRA).splitlines(keepends=True)[1:-1]
     if not body:
         return ""
     return f"config {_cfgname(blk)}\n" + "".join(body) + "end\n"
+
+
+KEEP_EXTRA = ("system global",)
 
 
 def prep_section(out, tgt):

@@ -20,15 +20,21 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
 STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock()}
 
 
+_KEY = secrets.token_hex(16)
+
+
 def quit_key():
+    """Shared secret in the exe's folder, so a newer copy started there can ask this one to quit."""
     try:
         with open(QUIT_KEY_FILE) as f:
             return f.read().strip()
     except OSError:
-        k = secrets.token_hex(16)
-        with open(QUIT_KEY_FILE, "w") as f:
-            f.write(k)
-        return k
+        try:
+            with open(QUIT_KEY_FILE, "w") as f:
+                f.write(_KEY)
+        except OSError:
+            pass                                    # read-only folder: updates just will not take over this copy
+        return _KEY
 
 
 def decode(data):
@@ -41,7 +47,8 @@ def decode(data):
 
 
 def safe_name(s):
-    return re.sub(r"[^\w.\-]+", "_", s or "").strip("_") or "fortigate"
+    """ASCII-only fallback name for the Content-Disposition header (the full name goes in filename*)."""
+    return re.sub(r"[^A-Za-z0-9.\-]+", "_", s or "").strip("_") or "fortigate"
 
 
 class H(BaseHTTPRequestHandler):
@@ -100,6 +107,9 @@ class H(BaseHTTPRequestHandler):
                     out["target"] = target_payload(STATE["tgt"])
                 if STATE["src"] is not None and STATE["tgt"] is not None:
                     out["ports"] = ports_payload()
+                if STATE["result"] is not None:
+                    out["result"] = result_payload(STATE["result"])
+                    out["request"] = STATE.get("request") or {}
                 return self.send(out)
         if u.path.startswith("/api/download/"):
             return self.download(u.path.rsplit("/", 1)[1], q)
@@ -186,9 +196,13 @@ class H(BaseHTTPRequestHandler):
             mapping = {str(k): str(v or "") for k, v in (body.get("mapping") or {}).items()}
             opts = {"header": "target" if body.get("header") == "target" else "source", "hostname": str(body.get("hostname") or "")[:35]}
             r = convert.convert(STATE["src"].text, STATE["tgt"].text, mapping, opts)
-            STATE["result"] = r
-            return self.send({k: r[k] for k in ("issues", "changes", "cli", "mode", "map", "src", "tgt")} | {"lines": r["conf"].count("\n")})
+            STATE["result"], STATE["request"] = r, {"mapping": mapping, "hostname": opts["hostname"]}
+            return self.send(result_payload(r))
         self.send({"error": "not found"}, 404)
+
+
+def result_payload(r):
+    return {k: r[k] for k in ("issues", "changes", "cli", "mode", "map", "src", "tgt")} | {"lines": r["conf"].count("\n")}
 
 
 def target_payload(c):

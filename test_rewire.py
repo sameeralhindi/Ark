@@ -439,6 +439,78 @@ class Convert(unittest.TestCase):
         self.assertEqual([i["name"] for i in s["interfaces"] if i["type"] == "physical"][:2], ["wan1", "dmz"])
 
 
+class Regressions(unittest.TestCase):
+    """Bugs found by the review on 2026-12-03."""
+
+    def test_shift_inside_switch_table(self):
+        # port1 -> port4, port2 -> port3: both stay in the hardware switch (renames happen at once, not one by one)
+        r = convert.convert(OLD, NEW, dict(MAP, port1="port4", port2="port3"), {})
+        a = convert.load(r["conf"])
+        vs = a.entries("system virtual-switch")[0]
+        self.assertEqual(sorted(e.name for e in vs.block("port").edits()), ["port3", "port4"])
+
+    def test_sdwan_member_dropped_cleans_rules(self):
+        old = OLD.replace("config router static", """config system sdwan
+    set status enable
+    config members
+        edit 1
+            set interface "wan1"
+        next
+        edit 2
+            set interface "port10"
+        next
+    end
+    config health-check
+        edit "hc"
+            set server "8.8.8.8"
+            set members 1 2
+        next
+    end
+    config service
+        edit 1
+            set name "only2"
+            set dst "all"
+            set priority-members 2
+        next
+    end
+end
+config router static""")
+        r = convert.convert(old, NEW, dict(MAP, port10=""), {})
+        a = convert.load(r["conf"])
+        sd = a.table("system sdwan")
+        self.assertEqual([e.name for e in sd.block("members").edits()], ["1"])
+        self.assertEqual(sd.block("health-check").edits()[0].get("members"), ["1"])
+        self.assertEqual(sd.block("service").edits(), [])
+
+    def test_settings_replaced_exactly(self):
+        old = OLD.replace("config system npu\nend\n", "config system npu\nend\nconfig system dns\n    set primary 8.8.4.4\nend\n")
+        new = NEW.replace("config system npu\n", "config system dns\n    set primary 96.45.45.45\n    set protocol dot\n    set server-hostname \"globalsdns.fortinet.net\"\nend\nconfig system npu\n")
+        r = convert.convert(old, new, MAP, {})
+        dns = next(c for c in r["cli"] if c["id"] == "system dns")["text"]
+        self.assertIn("unset protocol", dns)
+        self.assertIn("unset server-hostname", dns)
+        self.assertIn("set primary 8.8.4.4", dns)
+
+    def test_snmp_index_unique(self):
+        a = convert.load(convert.convert(OLD, NEW, MAP, {})["conf"])
+        idx = [e.get1("snmp-index") for e in a.entries("system interface") if e.get1("snmp-index")]
+        self.assertEqual(len(idx), len(set(idx)))
+
+    def test_multivdom_does_not_crash(self):
+        old = OLD.replace("#global_vdom=1\n", "#global_vdom=1\nconfig vdom\n    edit root\n    next\nend\nconfig global\n", 1)
+        old = old.replace("config firewall address", "end\nconfig vdom\n    edit root\nconfig firewall address", 1) + "    next\nend\n"
+        old = old.replace("vdom=0", "vdom=1", 1).replace("    set timezone 38\n", "    set timezone 38\n    set ssh-enc-algo aes256-ctr\n")
+        r = convert.convert(old, NEW, MAP, {"header": "target"})
+        self.assertTrue(r["conf"].startswith("#config-version="))
+        self.assertEqual(r["cli"], [])
+        self.assertTrue(any("multi-VDOM" in i["msg"].lower() or "Multi-VDOM" in i["msg"] for i in r["issues"]))
+
+    def test_downgrade_flagged(self):
+        newer_old = OLD.replace("FG100E-7.0.12", "FG100E-7.6.1")
+        r = convert.convert(newer_old, NEW, MAP, {})
+        self.assertTrue(any(i["level"] == "error" and "older" in i["msg"] for i in r["issues"]))
+
+
 @unittest.skipUnless(glob.glob(os.path.join(os.path.dirname(__file__), "samples", "Backup*.conf")), "real samples not present")
 class RealSamples(unittest.TestCase):
     @classmethod

@@ -1,15 +1,18 @@
 """Exports: Excel summary of a backup, the CLI script file, and a printable migration report (HTML)."""
-import datetime, html as H, io
+import datetime, html as H, io, re
 
 
 def _j(v):
     if isinstance(v, list):
-        return " ".join(str(x) for x in v)
-    if isinstance(v, dict):
-        return "; ".join(f"{k}: {x}" for k, x in v.items())
-    if isinstance(v, bool):
-        return "yes" if v else ""
-    return "" if v is None else str(v)
+        v = " ".join(str(x) for x in v)
+    elif isinstance(v, dict):
+        v = "; ".join(f"{k}: {x}" for k, x in v.items())
+    elif isinstance(v, bool):
+        v = "yes" if v else ""
+    elif isinstance(v, (int, float)):
+        return v
+    v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", "" if v is None else str(v))   # Excel refuses control characters
+    return "'" + v if v[:1] in ("=", "+", "-", "@") else v                         # never let Excel run text as a formula
 
 
 SHEETS = [
@@ -64,7 +67,7 @@ def workbook(s):
         for d in data:
             ws.append([_j(d.get(k)) for k, _ in cols])
         for i, (k, c) in enumerate(cols, 1):
-            w = max([len(c)] + [len(_j(d.get(k))) for d in data[:300]]) + 2
+            w = max([len(c)] + [len(str(_j(d.get(k)))) for d in data[:300]]) + 2
             ws.column_dimensions[ws.cell(1, i).column_letter].width = min(max(w, 6), 60)
         for row in ws.iter_rows(min_row=2):
             for cell in row:
