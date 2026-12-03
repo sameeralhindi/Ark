@@ -102,3 +102,100 @@ Writers return the ledger in `write()` output as `"ledger"` (rows for what they 
 - POST `/api/compare`: an upload of the other vendor is refused before the slot changes. `/api/compare/export`: 400 for keys
   not in the diff, and 400 until a conversion made an interface map (the delta uses it). A new source or target clears that map.
 - `/api/session` `request` (FGT -> FGT) also holds `opts`.
+
+## FortiGate -> FortiGate options in convert.py (2026-12-03) - replaces "no Options card" above
+- `migrate.live("fortigate","fortigate")` = `skip_sections` (all sections but `interfaces`), `discard_unref`, `policy_index_start`,
+  `force_keep`; returned as `ports.live` (`/api/source`, `/api/target`, `/api/session`). The UI shows the Options card on that map page.
+- `skip_sections`: tables per section in `convert.SECTION_TABLES`. Left out of the CLI scripts and, for the tables in
+  `convert.SAFE_AB`, of files A and B too (never system/hardware tables, local-in or DoS policies: those are CLI only, ledger
+  reason says so). A table whose names something carried over still uses (any `set` value but free text, tunnel interfaces)
+  stays everywhere with a warn note (area `Options`), so nothing dangles. The CLI "Prepare" step leaves the new box's own
+  entries of a skipped section alone. A table left out of a restore file is at the new box's defaults.
+- `discard_unref`: address, addrgrp, service custom/group and schedule entries nothing uses (transitive through used groups;
+  entries of the new box's own file and built-ins count as used) are left out of A, B and CLI; ledger `skipped` "not referenced".
+- `force_keep`: `[[kind, name]]`, kind in `address|addr_group|service|svc_group|schedule`, max 5000, names 1-200 chars (400 else).
+  Those objects and everything they use are not discarded (cross-vendor: `migrate.prepare`, same rule). UI: Review > Not carried >
+  "Move to carried" (only rows with reason "not referenced") re-runs the conversion.
+- `policy_index_start` > 1 renumbers `firewall policy` ids in the file's order in file B and the CLI (file A keeps the old ids;
+  no other FortiOS table refers to a policy id). Ledger rows `changed` "policy id X -> Y", `target` = new id. 1 keeps the ids.
+- `keep_names`: no-op, always true (the file keeps every name); reported as true, never warns.
+- `/api/convert` `ledger` comes from the engine (`convert.ledger`): port map rows, every change, every dropped entry.
+- `/api/migrate` `ifmap` rows may carry `auto_zone: true` (made by Auto-create zones); the report lists them as "Zones created".
+- `/api/migrate` payload `marks: [{file, line, level: error|warning, text}]`: from the writer's `write()["marks"]`, else scanned
+  in the full output (scripts, XML, members of a .tar; a mark repeated in a later file, e.g. a per-section copy of the
+  combined script, is listed once at its first file). Shown on Export.
+- GET `/api/download/analysis.xlsx`: rule analysis, sheets Summary (count per finding) and Detail (groups expanded).
+
+## Sophos writer (sophos.py, 2026-12-03)
+- `sophos.OPTIONS = {"iface_disabled", "keep_names", "nat_mode", "skip:interfaces", "skip:objects"}`. No `skip:dhcp`: the Sophos
+  output carries no DHCP, so there is nothing to leave out (not offered).
+- `write()` also returns `"ledger"` (one row per source rule by id, address, addr_group, service, svc_group, nat, interface, source
+  zone, route by `key_of`, vpn), `"renames"` `{kind: {old: new}}` (every name goes through `names.fit`) and
+  `"marks"`: `[{"file": "Entities.xml", "line", "level": "error"|"warning", "text"}]` (passed on by `migrate.run`).
+- Marks are `<!-- Ark: Error: ... -->` / `<!-- Ark: Warning: ... -->` on their own line directly before the element (Error =
+  manual/unsupported/disabled rows, Warning = partial/changed rows: renames, split/flattened groups, a rule hidden after a zone
+  merge, a DNAT no rule allows). Items not written get the comment where they would have been; IPsec at the end of the file.
+  The tar still holds only `Entities.xml`; the importer, `read()` and `check()` ignore comments.
+- Rule names `<name>_<id>` (`#` is outside the Sophos name characters Ark writes, so the F5 `_#` is `_`); unchanged when the name
+  already ends in `_<id>`; `keep_names` keeps the source name. Description `Ark from <host> <vendor> rule <id>: <comment>`; a rule
+  Ark disables: `Ark: written disabled: <reason> [from <host> <vendor> rule <id>]: <comment>` (max 255, reference never cut).
+- F5: nothing is dropped. Unmapped side (zone Any), objects not written or unticked (a list with nothing left is Any), schedule,
+  users, negated any, groups missing members: the rule is written `Disable`, ledger `disabled`. IPsec stays `manual` (never written).
+- `nat_mode` `linked` (default): a rule that names the server port of a port-changing forward gets `<rule>_fwd` right after it
+  (public address + public port, Accept). Ark never adds a rule for a DNAT no source rule allowed. `safe`: no added rules, an info
+  note, the per-forward warning stays.
+- `skip_sections` `interfaces`: no Interface/VLAN/Zone written, the mapped ports and zones are trusted to exist; `objects`: no
+  hosts, services or groups; rules that use them are written disabled (`X (not selected)`), NAT that uses them is `manual`.
+- Delta: objects with `exists` (interfaces and their zones, addresses, groups, services, NAT) are not written, only referenced;
+  ledger `skipped` "already on the target (compare delta): not written again". `check(xml, ports=(), known=())` trusts `known`.
+
+## FortiGate writer (fortigate_ir.write, 2026-12-03) - F1 F3 F5 F11 F12 F13
+- `write()` also returns `"ledger"` (one row per source object it handled; the most serious status wins per object),
+  `"renames"` (`{kind: {old: new}}`, also written into `m["renames"]`) and `"vpn_keys"` (source tunnel names whose typed key
+  is in the output). Ledger `reason` equals the note `msg` where the writer also notes it (Review shows it once).
+- `files`: `[0]` the combined script `<host>-to-fortigate.txt`, then one file per non-empty section in paste order
+  (`01-system-interface`, `02-vpn-ipsec`, `03-system-zone`, `04-firewall-address`, `05-firewall-addrgrp`, `06-firewall-service`,
+  `07-firewall-ippool`, `08-firewall-vip`, `09-router-static`, `10-firewall-policy`; `.txt`), then `README-load-order.txt`;
+  all `kind: "script"`. VPN is 02, not the plan's 12: zones, routes and policies use its tunnel interfaces. No schedule or
+  central-SNAT file (the writer writes neither). Every file starts with the same `#` header (Ark version, source host/vendor/
+  version, `Date:` only when `opts["date"]` is passed - not a user option, `check()` refuses it - options, counts, error/warning
+  counts). `# Error:` / `# Warning:` lines sit directly above the object (or where an unwritten one would have been).
+- Rule names: `<name>_id<id>` (FortiOS refuses `#` in names, so not `_#<id>`); `keep_names` keeps the source name. Policy
+  comment: `[Ark: <why disabled> | ]Ark from <host> <vendor> rule <id>[ line n][: <source comment>]`, max 255.
+- `OPTIONS = {"keep_names", "policy_index_start", "iface_disabled", "nat_mode", "skip:interfaces", "skip:objects"}`.
+  `policy_index_start` 1 keeps `edit 0` (FortiOS numbers them); > 1 writes explicit ids (warn note: existing ids are changed).
+  `iface_disabled` adds `set status down` to every written interface except ports named `mgmt*`/`management*`.
+  `nat_mode: linked` writes each VIP no rule uses with a DISABLED any-source policy `<nat>_nat` (ledger `disabled`); `safe`
+  leaves it out (ledger `manual`). `skip:dhcp` is not declared: the writer writes no DHCP.
+- Objects with `exists: true` (delta export) are not written; rules still name them (ledger `skipped`).
+
+## Second review fixes (2026-12-03) - behaviour changes
+- Rule key `disabled_why` (model.py): set by a reader that switches an enabled source rule off (FortiGate: an address/service it
+  cannot carry; Sophos: exclusions, LOCAL zone, unknown objects). Writers write the rule disabled with that reason in the
+  comment/Description, the ledger row (`disabled`, never "disabled in the source") and an Error mark; it counts in the
+  "N rules were written disabled" warning.
+- FortiGate and Sophos readers: a rule whose whole source/destination/service (FortiGate: also interface) list cannot be carried
+  is kept DISABLED with that list as any and `disabled_why` (F5), not dropped. FortiGate reader: every object the reader drops gets its own ledger row with the real kind and
+  key (address, addr_group, svc_group, nat, route `key_of`, vpn, rule id); objects that mean "any" get a `converted`/`changed` row.
+  `migrate.infer_ledger` no longer turns reader notes already ledgered, or notes about rules the model holds, into rows.
+- Interfaces get `fortilink: true` when FortiOS has `set fortilink enable` (Sophos writer: info note, `skipped`, no mark).
+- `migrate.live/options/applied(..., engine=None)`: `engine=False` = the model path. `/api/mapinfo` and `migrate.run` always use
+  it, so a FortiGate target chosen by vendor only gets `fortigate_ir.OPTIONS` and the cross-vendor defaults; the FGT -> FGT
+  engine keeps its own set (both backups loaded).
+- FortiGate writer: writes every model object when `discard_unref` is false (also the compare delta) and `force_keep` objects
+  (with what they use); objects `exists`/left out by an option get no mark line. With `skip:objects`, objects whose FortiGate
+  name differs from the source name are written anyway (the target cannot have the new name), with one warn note.
+  `policy_index_start` above 4294967294 - count + 1 falls back to `edit 0` with an error note; `check()` refuses > 4294967294.
+  A typed VPN key with `?`, a control character or non-ASCII is not written (random key + warning). Each unwritten VIP has its
+  own ledger reason.
+- `prepare()`: an object only rules left out (decisions, unticked rules, hairpins) used: reason
+  `not referenced: only used by rule(s) <ids>, which ... not carried` ("Move to carried" matches reasons starting `not referenced`).
+- `migrate.marks`: every marked line of a file is listed; only a copy in a later file (section file, tar member) is dropped.
+- convert.py `skip_sections`: SAFE_AB tables are decided entry by entry (an entry still used stays, with what it uses; a tunnel's
+  phase 2 stays with its phase 1; the new box's own named entries stay in A/B and are left to the new box in the CLI).
+  Fully emptied tables go as before. `apply_options` returns `(tables, own)`; `cli_sections(..., own=())`.
+- API: `/api/migrate` 400 when the body or `ifmap` is not an object; VPN keys with control characters 400 (UI too). File entries
+  in the migrate payload carry `truncated: true` when the preview (first 120000 characters) is not the whole file; Copy then
+  fetches the file. `/api/target` with a FortiGate backup while the source is one undoes merges (`merges_undone: n`).
+  `/api/compare/export` 400 for an empty `keys`; its notes are the ticked items' (plus errors) and its ledger leaves out the
+  "already on the target" rows. `sophos.write` returns `vpn_keys: []`.

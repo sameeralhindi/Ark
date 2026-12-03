@@ -10,9 +10,9 @@ PAIRS = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortig
 # feature: (FGT->FGT, FGT->Sophos, Sophos->FGT, Sophos->Sophos), each (status, detail)
 _T = {
     "Interfaces and VLANs": ((S, "copied; ports remapped; hardware keys from the new model"),
-                             (P, "physical + VLAN, IPv4 static/DHCP, imported OFF; secondary IPs, PPPoE by hand"),
+                             (P, "physical + VLAN, IPv4 static/DHCP, imported OFF by default; secondary IPs, PPPoE by hand"),
                              (P, "physical + VLAN, IPv4 static/DHCP; alias IPs, PPPoE login by hand"),
-                             (P, "physical + VLAN, imported OFF; alias IPs, PPPoE by hand")),
+                             (P, "physical + VLAN, imported OFF by default; alias IPs, PPPoE by hand")),
     "Aggregates": ((S, "copied; members remapped"), (M, "create the LAG by hand; rules keep its zone"),
                    (S, "LAG -> aggregate of the mapped members"), (M, "create the LAG by hand; rules keep its zone")),
     "Zones": ((S, "copied; members remapped"), (P, "zone per mapped interface; new zones get ping/DNS access only"),

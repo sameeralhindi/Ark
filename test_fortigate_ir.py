@@ -206,9 +206,12 @@ config firewall policy
     next
 end
 ''')
-        self.assertEqual(len(m["rules"]), 1)
-        r = m["rules"][0]
+        self.assertEqual(len(m["rules"]), 2)                # F5: written disabled, never dropped
+        r, r2 = m["rules"]
         self.assertEqual((r["enabled"], r["src"]), (False, ["h1"]))
+        self.assertIn("wc (wildcard masks have no equivalent)", r["disabled_why"])
+        self.assertEqual((r2["enabled"], r2["src"]), (False, [model.ANY]))     # nothing left: any, disabled, with the reason
+        self.assertIn("written as any", r2["disabled_why"])
         self.assertTrue(any("Policy 2" in x and "deny rule" in x for x in msgs(m["notes"], "error")))
         self.assertEqual(model.validate(m), [])
 
@@ -356,7 +359,7 @@ class WriteFixtures(unittest.TestCase):
 
     def test_vigil_round_trip(self):
         m = load("fgt74-vigil-demo.conf")
-        out = F.write(m, {"ifmap": ident(m)})
+        out = F.write(m, {"ifmap": ident(m), "keep_names": True})
         text = out["files"][0]["content"]
         self.assertIn('set dstaddr "web-vip"', text)
         self.assertNotIn('edit "HTTP"', text)            # same as the target's built-in: reused, not redefined
@@ -370,7 +373,7 @@ class WriteFixtures(unittest.TestCase):
     def test_hq_round_trip_pool_vlan(self):
         m = load("fgt72-hq-vdom.conf")
         ifmap = ident(m)
-        out = F.write(m, {"ifmap": ifmap})
+        out = F.write(m, {"ifmap": ifmap, "keep_names": True})
         text = out["files"][0]["content"]
         self.assertIn('edit "VL10-DATA"\n        set vdom "root"\n        set interface "LAG-CORE"\n        set vlanid 10', text)
         self.assertIn('set type aggregate\n        set member "x1" "x2"', text)
@@ -388,7 +391,7 @@ class WriteFixtures(unittest.TestCase):
         m = load("fgt72-hq-vdom.conf")
         out = F.write(m, {"ifmap": {"wan1": {"port": "port1"}, "VL50-GUEST": {"port": "VL50-GUEST"}}})
         text = out["files"][0]["content"]
-        self.assertNotIn("VL50-GUEST", text)             # VLAN whose parent is not mapped
+        self.assertNotIn('edit "VL50-GUEST"', text)      # VLAN whose parent is not mapped (only its '# Error:' line)
         self.assertTrue(any("VLAN VL50-GUEST not written" in x for x in msgs(out["notes"], "error")))
         self.assertTrue(any("Blocca-ospiti-verso-sede" in x and "deny rule" in x for x in msgs(out["notes"], "error")))
         self.assertEqual(text.count("config firewall policy"), 0)
@@ -428,7 +431,7 @@ class WriteFocused(unittest.TestCase):
     IFMAP = {"Port1": {"port": "port1"}, "Port2": {"port": "wan1"}, "Port3": {"port": "dmz"}}
 
     def write(self, m, ifmap=None):
-        out = F.write(m, {"ifmap": ifmap or self.IFMAP})
+        out = F.write(m, {"ifmap": ifmap or self.IFMAP, "keep_names": True})
         d = closed_world(self, out["files"][0]["content"], [v["port"] for v in (ifmap or self.IFMAP).values()])
         return out, d, {e.get1("name"): e for e in d.get("firewall policy", [])}
 
@@ -513,11 +516,12 @@ class WriteFocused(unittest.TestCase):
         text = out["files"][0]["content"]
         d = closed_world(self, text, ["wan1", "port2", "vlan10"])
         self.assertIn('edit "vlan10"\n        set vdom "root"\n        set interface "port2"\n        set vlanid 10', text)
-        self.assertNotIn("a-very-long", text)
+        self.assertNotIn('edit "a-very-long', text)
         self.assertEqual(len(d["vpn ipsec phase2-interface"]), 2)
         self.assertEqual(d["vpn ipsec phase1-interface"][0].name, "to-branch")
         psk = d["vpn ipsec phase1-interface"][0].get1("psksecret")
-        self.assertNotEqual(psk, fgt.parse(F.write(m, {"ifmap": ifmap})["files"][0]["content"]).children[2].edits()[0].get1("psksecret"))
+        again = fgt.parse(F.write(m, {"ifmap": ifmap})["files"][0]["content"])
+        self.assertNotEqual(psk, next(c for c in again.children if c.name == "vpn ipsec phase1-interface").edits()[0].get1("psksecret"))
         routes = [(e.get1("dst"), e.get("dst"), e.get1("device")) for e in d["router static"]]
         self.assertIn(("10.60.0.0", ["10.60.0.0", "255.255.255.0"], "to-branch"), routes)
         self.assertIn(("10.99.0.0", ["10.99.0.0", "255.255.0.0"], "vlan10"), routes)      # interface found from the gateway
@@ -568,7 +572,7 @@ class ReviewRegressions(unittest.TestCase):
 
     def write(self, m, ifmap=None):
         ifmap = ifmap or self.IM
-        out = F.write(m, {"ifmap": ifmap})
+        out = F.write(m, {"ifmap": ifmap, "keep_names": True})
         d = closed_world(self, out["files"][0]["content"], [v["port"] for v in ifmap.values()])
         return out, d, {e.get1("name"): e for e in d.get("firewall policy", [])}
 
@@ -765,7 +769,7 @@ class ReviewRegressions(unittest.TestCase):
         text = out["files"][0]["content"]
         self.assertNotRegex(text, r"set (srcaddr|dstaddr|service) *\n")
         self.assertEqual(set(pol), {"rule-ok"})
-        self.assertNotIn("Lo-very-long", text)
+        self.assertNotIn('edit "Lo-very-long', text)
         self.assertTrue(any("nosrc" in x and "empty" in x for x in msgs(out["notes"], "warn")))
         self.assertTrue(any("nosvc" in x and "empty" in x for x in msgs(out["notes"], "error")))
         self.assertTrue(any("Address bad" in x for x in msgs(out["notes"], "warn")))
@@ -774,6 +778,284 @@ class ReviewRegressions(unittest.TestCase):
         for junk in ({"interfaces": [{"name": "x"}]}, {"rules": [{"id": 1}]}, {"nat": [{"name": "n", "kind": "dnat"}]}):
             r = F.write(dict(model.empty("asa"), **junk), {"ifmap": {"x": {"port": "port1"}}})
             self.assertIn("notes", r)
+
+
+class WriterFeatures(unittest.TestCase):
+    """Ledger (F1), names (F3), disabled rules (F5), options (F11), section files (F12), VPN keys (F13), delta export."""
+    IFMAP = WriteFocused.IFMAP
+
+    def model(self):
+        m = WriteFocused.sophos_like(None)
+        m["hostname"] = "fw1"
+        m["addresses"] += [model.addr("unused", "host", "10.9.9.9"), model.addr("G", "geo", "XYZ")]
+        m["rules"][3]["dst"] = ["VPN-NET", "G"]                     # one destination FortiGate cannot hold
+        m["rules"].append(model.rule(8, name="only-bad", src_if=["LAN"], dst_if=["WAN"], dst=["G"], action="deny"))
+        return m
+
+    def go(self, m=None, ifmap=None, **opts):
+        ifmap = ifmap or self.IFMAP
+        out = F.write(m or self.model(), dict(opts, ifmap=ifmap))
+        text = out["files"][0]["content"]
+        d = closed_world(self, text, [v["port"] for v in ifmap.values()])
+        return out, text, d, {e.get1("name"): e for e in d.get("firewall policy", [])}
+
+    @staticmethod
+    def led(out):
+        return {(r["kind"], r["name"]): r for r in out["ledger"]}
+
+    def test_f1_one_ledger_row_per_source_object(self):
+        m = self.model()
+        out, text, d, pol = self.go(m)
+        led = self.led(out)
+        self.assertEqual(len(led), len(out["ledger"]))
+        for lst, kind in model.LISTS.items():
+            for o in m[lst]:
+                self.assertIn((kind, model.key_of(kind, o)), led)
+        self.assertTrue(all(r["status"] in model.LEDGER_STATUS for r in out["ledger"]))
+        st = lambda k, n: led[(k, n)]["status"]
+        self.assertEqual((st("rule", "6"), st("rule", "4"), st("rule", "8"), st("rule", "5")),
+                         ("disabled", "disabled", "unsupported", "changed"))
+        self.assertEqual((st("interface", "Port2"), led[("interface", "Port2")]["target"]), ("converted", "wan1"))
+        self.assertEqual((st("address", "unused"), st("address", "G"), st("nat", "Web"), st("nat", "pat-big")),
+                         ("skipped", "unsupported", "converted", "manual"))
+        self.assertEqual(st("service", "H323-t"), "changed")         # carried by the FortiGate built-in H323
+        self.assertIn(led[("rule", "8")]["reason"], msgs(out["notes"], "error"))     # Review shows note and row once
+
+    def test_f3_renames(self):
+        m = self.model()
+        out, text, d, pol = self.go(m)
+        self.assertEqual(out["renames"]["address"]["Bad<Name>(x)?"], "Bad_Name__x__")
+        self.assertEqual(out["renames"]["zone"], {"DMZ": "DMZ_2"})
+        self.assertEqual(m["renames"], out["renames"])
+        p5 = next(e for n, e in pol.items() if n.startswith("xxx"))
+        self.assertEqual((len(p5.get1("name")), p5.get1("name")[-4:]), (35, "_id5"))     # the id survives truncation
+        self.assertIn("too long", self.led(out)[("rule", "5")]["reason"])
+
+    def test_f5_rule_names_comments_and_disabled_rules(self):
+        out, text, d, pol = self.go()
+        self.assertEqual(pol["lan-out_id1"].get1("comments"), "Ark from fw1 Sophos rule 1")
+        p4 = pol["to-vpn_id4"]                                       # written disabled without the address it cannot hold
+        self.assertEqual((p4.get1("status"), p4.get("dstaddr")), ("disable", ["VPN-NET"]))
+        self.assertTrue(p4.get1("comments").startswith("Ark: G not on FortiGate | Ark from fw1 Sophos rule 4"))
+        self.assertTrue(pol["sched_id6"].get1("comments").startswith("Ark: schedule WorkHours"))
+        self.assertFalse([n for n in pol if n.startswith("only-bad")])  # nothing left to match: not written, error note
+        self.assertTrue(any("only-bad" in x and "not written" in x and "deny rule" in x for x in msgs(out["notes"], "error")))
+        m = self.model()
+        m["rules"][0]["comment"] = "c" * 400
+        out, text, d, pol = self.go(m, keep_names=True)
+        c = pol["lan-out"].get1("comments")
+        self.assertEqual(len(c), 255)
+        self.assertTrue(c.startswith("Ark from fw1 Sophos rule 1: ccc"))
+
+    def test_f12_section_files_header_and_marks(self):
+        out, text, d, pol = self.go(date="2026-12-03")
+        names = [f["name"] for f in out["files"]]
+        self.assertEqual((names[0], names[-1]), ("fw1-to-fortigate.txt", "README-load-order.txt"))
+        parts = names[1:-1]
+        self.assertEqual((parts, parts[0], parts[-1]), (sorted(parts), "01-system-interface.txt", "10-firewall-policy.txt"))
+        self.assertTrue(all(f["kind"] == "script" for f in out["files"]))
+        head = text[:text.index("\n\n")]
+        for x in ("# Source: fw1 Sophos", "# Date: 2026-12-03", "Search this file for lines starting with # Error:"):
+            self.assertIn(x, head)
+        self.assertEqual(tuple(map(int, re.search(r"# (\d+) errors and (\d+) warnings", head).groups())),
+                         (len(re.findall(r"^# Error:", text, re.M)), len(re.findall(r"^# Warning:", text, re.M))))
+        for f in out["files"][1:-1]:                                 # each part: same header, then a slice of the script
+            self.assertTrue(f["content"].startswith(head))
+            self.assertIn(f["content"].split("\n\n", 2)[2], text)
+        readme = out["files"][-1]["content"]
+        self.assertEqual([readme.index(p) for p in parts], sorted(readme.index(p) for p in parts))
+        self.assertRegex(text, r"# Error: Rule 6 \(sched\) written DISABLED[^\n]*\n    edit 0\n        set name \"sched_id6\"")
+        self.assertRegex(text, r"\n# Warning: renamed DMZ to DMZ_2[^\n]*\n    edit \"DMZ_2\"")
+        self.assertRegex(text, r"\n# Error: Rule 8 \(only-bad\) not written")      # where it would have been
+        noted = {n["msg"].replace("?", "") for n in out["notes"]} | {r["reason"].replace("?", "") for r in out["ledger"]}
+        for line in re.findall(r"^# Error: (.*)$", text, re.M):      # every mark comes from a note or a ledger row
+            self.assertIn(line, noted)
+        self.assertEqual(len(F.read(renumber(text))["rules"]), out["stats"]["rules"])
+        self.assertEqual(F.write(model.empty("asa"), {})["files"][0]["content"], "")
+
+    def test_f11_options(self):
+        import migrate
+        self.assertTrue({"keep_names", "policy_index_start", "iface_disabled", "nat_mode", "skip:interfaces", "skip:objects"} <= F.OPTIONS)
+        keys, secs = migrate.live("sophos", "fortigate")
+        self.assertTrue({"keep_names", "policy_index_start", "iface_disabled", "nat_mode"} <= keys and {"interfaces", "objects"} <= set(secs))
+        out, text, d, pol = self.go(policy_index_start=100, iface_disabled=True, ifmap=dict(self.IFMAP, Port3={"port": "mgmt"}))
+        self.assertEqual([e.name for e in d["firewall policy"]], [str(x) for x in range(100, 100 + len(d["firewall policy"]))])
+        self.assertTrue(any("ids 100 to" in x for x in msgs(out["notes"], "warn")))
+        self.assertEqual({e.name: e.get1("status") for e in d["system interface"]}, {"port1": "down", "wan1": "down", "mgmt": ""})
+        out = F.write(self.model(), {"ifmap": self.IFMAP, "skip_sections": ["interfaces", "objects"]})
+        text, led = out["files"][0]["content"], self.led(out)
+        self.assertNotIn("config system interface\n", text)
+        for x in ('edit "LAN-NET"', 'edit "HTTP"', 'edit "NTP"\n'):      # the target holds them under these names
+            self.assertNotIn(x, text)
+        for x in ('edit "Bad_Name__x__"', 'edit "NTP_2"'):              # a new name cannot be on the target: written
+            self.assertIn(x, text)
+        self.assertTrue(any("get a new name on FortiGate" in x for x in msgs(out["notes"], "warn")))
+        self.assertIn("# Warning: config system interface is left out", text)
+        self.assertIn('set srcaddr "LAN-NET"', text)                  # rules still name them: they must exist on the box
+        self.assertEqual((led[("interface", "Port1")]["status"], led[("address", "LAN-NET")]["status"]), ("skipped", "skipped"))
+        self.assertFalse(any("The script changes interfaces" in x for x in msgs(out["notes"])))
+        m = ReviewRegressions.pub(None, rules=[model.rule(1, src_if=["in"], dst_if=["out"], action="accept")],
+                                  nat=[model.nat("n1", "dnat", in_if="out", orig_dst="Pub", trans_dst="Real", proto="tcp", orig_port="443")])
+        out, text, d, pol = self.go(m, ReviewRegressions.IM, nat_mode="linked")
+        p = pol["n1_nat"]                                            # linked: the VIP is kept with a DISABLED policy to it
+        self.assertEqual((p.get1("status"), p.get("dstaddr"), p.get("srcintf"), p.get("dstintf")), ("disable", ["n1"], ["wan1"], ["port1"]))
+        self.assertEqual(self.led(out)[("nat", "n1")]["status"], "disabled")
+        out, text, d, pol = self.go(m, ReviewRegressions.IM)       # safe (default): left out, engineer adds the policy
+        self.assertNotIn("firewall vip", d)
+        self.assertEqual(self.led(out)[("nat", "n1")]["status"], "manual")
+
+    def test_f13_typed_vpn_keys(self):
+        vpn = lambda n, peer: {"name": n, "interface": "Gi0/0", "peer": peer, "ike": 2, "p1": ["aes256-sha256"], "p2": ["aes256-sha256"],
+                               "dh": ["14"], "local": ["10.10.0.0/24"], "remote": ["10.60.0.0/24"], "psk": True, "comment": ""}
+        m = mk(vendor="asa", interfaces=[model.iface("Gi0/0", ip="203.0.113.2/24")],
+               vpns=[vpn("to branch office 1", "198.51.100.7"), vpn("t2", "198.51.100.8")])
+        key = 'Typed "key" 12345'
+        out = F.write(m, {"ifmap": {"Gi0/0": {"port": "wan1"}}, "vpn_keys": {"to branch office 1": key, "t2": "has?mark-123"}})
+        d = closed_world(self, out["files"][0]["content"], ["wan1"])
+        p1 = {e.name: e for e in d["vpn ipsec phase1-interface"]}
+        t = out["renames"]["vpn"]["to branch office 1"]
+        self.assertTrue(len(t) <= 15 and " " not in t)                # a phase1-interface name is an interface name
+        self.assertEqual(p1[t].get1("psksecret"), key)
+        self.assertNotIn("has?mark", p1["t2"].get1("psksecret"))
+        self.assertEqual(out["vpn_keys"], ["to branch office 1"])
+        notes = msgs(out["notes"])
+        self.assertFalse(any(t in x and "RANDOM" in x for x in notes))
+        self.assertTrue(any("t2" in x and "RANDOM" in x for x in notes) and any("t2" in x and "'?'" in x for x in notes))
+        dump = json.dumps({k: v for k, v in out.items() if k != "files"})
+        self.assertFalse("Typed" in dump or "has?mark" in dump)       # keys only ever go into the script
+        led = self.led(out)
+        self.assertEqual((led[("vpn", "to branch office 1")]["target"], led[("vpn", "t2")]["status"]), (t, "partial"))
+
+    def test_delta_objects_on_the_target_are_not_written(self):
+        m = self.model()
+        for o in m["interfaces"] + m["zones"] + m["addresses"][:1]:  # LAN-NET
+            o["exists"] = True
+        out = F.write(m, {"ifmap": self.IFMAP})
+        text, led = out["files"][0]["content"], self.led(out)
+        for x in ("config system interface", "config system zone", 'edit "LAN-NET"'):
+            self.assertNotIn(x, text)
+        self.assertIn('set srcaddr "LAN-NET"', text)
+        self.assertEqual(led[("address", "LAN-NET")]["status"], "skipped")
+        self.assertIn("already on the target", led[("zone", "LAN")]["reason"])
+
+
+SOPHOS_EXTRA = """
+  <IPHost transactionid=""><Name>my "quoted" host</Name><IPFamily>IPv4</IPFamily><IPAddress>10.1.1.77</IPAddress><HostType>IP</HostType></IPHost>
+  <FirewallRule transactionid="">
+    <Name>excl2</Name><Status>Enable</Status><Position>Bottom</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy><Action>Drop</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>WAN</Zone></DestinationZones>
+      <SourceNetworks><Network>lan-net</Network></SourceNetworks><Services><Service>Any</Service></Services>
+      <Exclusions><SourceNetworks><Network>web-srv</Network></SourceNetworks></Exclusions>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>sched-rule</Name><Status>Enable</Status><Position>Bottom</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy><Action>Accept</Action><LogTraffic>Enable</LogTraffic><Schedule>Work hours</Schedule>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>WAN</Zone></DestinationZones>
+      <SourceNetworks><Network>my "quoted" host</Network></SourceNetworks>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>to-local</Name><Status>Enable</Status><Position>Bottom</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy><Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>LOCAL</Zone></DestinationZones>
+    </NetworkPolicy>
+  </FirewallRule>
+  <IPHost transactionid=""><Name>unused-host</Name><IPFamily>IPv4</IPFamily><IPAddress>10.1.1.88</IPAddress><HostType>IP</HostType></IPHost>
+</Configuration>"""
+
+
+class ReviewFixes2(unittest.TestCase):
+    """Sophos -> FortiGate and app reviewer findings (2026-12-03): one regression test each."""
+    IM = {"Port1": {"port": "port1"}, "Port2": {"port": "wan1"}, "Port3": {"port": "dmz"}}
+
+    def sophos(self):
+        import sophos
+        with open(os.path.join(HERE, "fixtures", "sophos", "sfos-synthetic-full.xml"), encoding="utf-8") as f:
+            return sophos.read(f.read().replace("</Configuration>", SOPHOS_EXTRA))
+
+    def run_(self, m=None, keys=None, **opts):
+        import migrate
+        r = migrate.run(m or self.sophos(), "fortigate", self.IM, opts, keys)
+        text = r["files"][0]["content"]
+        d = closed_world(self, text, [v["port"] for v in self.IM.values()])
+        return r, text, {(x["kind"], x["name"]): x for x in r["ledger"]}, {e.get1("name"): e for e in d.get("firewall policy", [])}
+
+    def test_rule_the_reader_disabled_keeps_its_reason(self):
+        r, text, led, pol = self.run_()
+        row = led[("rule", "3")]                                     # excl2: enabled on Sophos, a deny rule
+        self.assertEqual(row["status"], "disabled")
+        self.assertIn("exclusions", row["reason"])
+        self.assertTrue(pol["excl2_id3"].get1("comments").startswith("Ark: SourceNetworks exclusions"))
+        self.assertRegex(text, r"# Error: Rule 3 \(excl2\) written DISABLED: [^\n]*exclusions[^\n]*deny rule")
+        self.assertNotIn("# Warning: disabled in the source", text)
+
+    def test_one_row_per_rule_with_a_schedule(self):
+        r, text, led, pol = self.run_()
+        self.assertEqual([k for k in led if k[0] == "rule" and "sched" in k[1]], [])     # keyed by id only
+        self.assertEqual(led[("rule", "4")]["status"], "disabled")
+
+    def test_rule_to_the_local_zone(self):
+        r, text, led, pol = self.run_()
+        self.assertIn("traffic to the firewall itself (Sophos zone LOCAL)", led[("rule", "5")]["reason"])
+        self.assertNotIn("not mapped", led[("rule", "5")]["reason"])
+
+    def test_typed_key_with_a_line_break_is_not_written(self):
+        m = self.sophos()
+        m["vpns"] = [{"name": "to_HQ", "interface": "Port2", "peer": "198.51.100.7", "ike": 2, "p1": ["aes256-sha256"],
+                      "p2": ["aes256-sha256"], "dh": ["14"], "local": ["10.1.1.0/24"], "remote": ["10.60.0.0/24"], "psk": True,
+                      "comment": ""}]
+        for bad in ("new\nline-key", "tab\there-key", "café-key-123"):
+            r, text, led, pol = self.run_(m, {"to_HQ": bad})
+            self.assertEqual(r["vpn_keys"], {"to_HQ": False})
+            self.assertNotIn(bad, text)
+            self.assertTrue(any("line break, a control character or a non-ASCII" in n["msg"] for n in r["notes"]))
+
+    def test_policy_index_start_has_a_ceiling(self):
+        import migrate
+        self.assertRaises(ValueError, migrate.check, {"policy_index_start": 4294967295})
+        out = F.write(self.sophos(), {"ifmap": self.IM, "policy_index_start": 4294967294})
+        self.assertFalse(re.search(r"^    edit 429496729\d$", out["files"][0]["content"], re.M))
+        self.assertTrue(any("leaves no room" in n["msg"] for n in out["notes"] if n["level"] == "error"))
+
+    def test_unwritten_vips_each_their_own_reason(self):
+        m = mk(interfaces=[model.iface("in", ip="10.0.0.1/24"), model.iface("out", ip="203.0.113.2/24")],
+               addresses=[model.addr("Pub", "host", "203.0.113.10"), model.addr("Pub2", "host", "203.0.113.11"),
+                          model.addr("Real", "host", "10.0.0.10"), model.addr("Real2", "host", "10.0.0.11")],
+               nat=[model.nat("fwd1", "dnat", in_if="out", orig_dst="Pub", trans_dst="Real", proto="tcp", orig_port="443"),
+                    model.nat("fwd2", "dnat", in_if="out", orig_dst="Pub2", trans_dst="Real2", proto="tcp", orig_port="80")])
+        im = {"in": {"port": "port1"}, "out": {"port": "wan1"}}
+        text = F.write(m, {"ifmap": im})["files"][0]["content"]
+        errs = re.findall(r"^# Error: (VIP .*)$", text, re.M)
+        self.assertEqual(len(errs), 2)
+        self.assertEqual(len(set(errs)), 2)
+        self.assertTrue(errs[0].startswith("VIP fwd1 not written") and errs[1].startswith("VIP fwd2 not written"))
+        text = F.write(m, {"ifmap": im, "skip_sections": ["interfaces"], "iface_disabled": True})["files"][0]["content"]
+        self.assertNotIn("switched off", text)                       # the interface section is not written at all
+
+    def test_unreferenced_objects_follow_the_options(self):
+        r, text, led, pol = self.run_()                              # default: discarded, 'Move to carried' offered
+        self.assertTrue(led[("address", "unused-host")]["reason"].startswith("not referenced"))
+        self.assertNotIn('edit "unused-host"', text)
+        r, text, led, pol = self.run_(force_keep=[["address", "unused-host"]])
+        self.assertIn('edit "unused-host"', text)
+        self.assertEqual(led[("address", "unused-host")]["status"], "converted")
+        r, text, led, pol = self.run_(discard_unref=False)
+        self.assertIn('edit "unused-host"', text)
+
+    def test_delta_writes_the_chosen_object_and_nothing_on_the_target(self):
+        import analyze, copy, migrate
+        a = self.sophos()
+        b = copy.deepcopy(a)
+        b["addresses"].append(model.addr("NEWHOST1", "host", "10.123.0.1"))
+        sub, dels = analyze.delta(a, b, [["address", "NEWHOST1"]])
+        r = migrate.run(sub, "fortigate", self.IM, {"discard_unref": False, "iface_disabled": True})
+        names = [f["name"] for f in r["files"]]
+        self.assertEqual(names[1:], ["04-firewall-address.txt", "README-load-order.txt"])
+        self.assertIn('edit "NEWHOST1"', r["files"][0]["content"])
+        self.assertFalse(re.search(r"^# (Error|Warning):", r["files"][0]["content"], re.M))
+        self.assertEqual({x["status"] for x in r["ledger"] if x["kind"] == "interface"}, {"skipped"})
 
 
 @unittest.skipUnless(SAMPLES, "real samples not present")

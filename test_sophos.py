@@ -169,7 +169,10 @@ class TestRead(unittest.TestCase):
 
     def test_sfoslint_rules(self):
         m = sophos.read(fixture("sfos-sfoslint-rules.xml"))
-        self.assertEqual(len(m["rules"]), 10)
+        self.assertEqual(len(m["rules"]), 11)                # F5: the rule whose only destination is unknown stays, disabled
+        r = next(x for x in m["rules"] if x["name"] == "Webcam da fuori")
+        self.assertEqual((r["enabled"], r["dst"]), (False, [ANY]))
+        self.assertIn("nothing was left in its dst list", r["disabled_why"])
         self.assertIn("Webcam da fuori", msgs(m["notes"], "error"))
         self.assertIn("GUEST", [z["name"] for z in m["zones"]])
 
@@ -329,7 +332,7 @@ class TestWrite(unittest.TestCase):
             self.assertEqual(t.getnames(), ["Entities.xml"])
             self.assertEqual(t.extractfile("Entities.xml").read().decode("utf-8"), f["Entities.xml"]["content"])
         self.assertTrue(xml.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<Configuration APIVersion="2105.1"'))
-        self.assertEqual(sophos.read(f["sophos-import.tar"]["content"])["rules"][0]["name"], "r1")   # reads back
+        self.assertEqual(sophos.read(f["sophos-import.tar"]["content"])["rules"][0]["name"], "r1_1")   # reads back
 
     def test_interfaces_only_mapped_and_off(self):
         out, xml = write(base())
@@ -358,22 +361,25 @@ class TestWrite(unittest.TestCase):
                       model.rule(7, name="part", src_if=["wan1"], dst_if=["port1"], src=["geo1", "pub"], action="deny")]
         out, xml = write(m)
         r = {e.findtext("Name"): e for e in els(xml, "FirewallRule")}
-        self.assertEqual(list(r), ["z", "neg", "sched", "usr", "part"])
-        self.assertEqual([x.text for x in r["z"].find(".//SourceZones")], ["LAN"])
-        self.assertEqual(r["z"].findtext(".//LogTraffic"), "Enable")
-        self.assertEqual((r["z"].findtext("Position"), r["neg"].findtext("Position"), r["neg"].findtext("After/Name")),
-                         ("Top", "After", "z"))
-        self.assertIsNone(r["neg"].find("NetworkPolicy/DestinationNetworks"))
-        self.assertEqual(r["neg"].findtext("NetworkPolicy/Exclusions/DestinationNetworks/Network"), "net2")
-        self.assertIsNone(r["z"].find(".//Services"))                    # any = element left out
-        for n in ("sched", "usr", "part"):
+        self.assertEqual(list(r), ["z_1", "neg_2", "gone_3", "geo_4", "sched_5", "usr_6", "part_7"])   # F5: <name>_<id>
+        self.assertEqual([x.text for x in r["z_1"].find(".//SourceZones")], ["LAN"])
+        self.assertEqual(r["z_1"].findtext(".//LogTraffic"), "Enable")
+        self.assertEqual((r["z_1"].findtext("Position"), r["neg_2"].findtext("Position"), r["neg_2"].findtext("After/Name")),
+                         ("Top", "After", "z_1"))
+        self.assertIsNone(r["neg_2"].find("NetworkPolicy/DestinationNetworks"))
+        self.assertEqual(r["neg_2"].findtext("NetworkPolicy/Exclusions/DestinationNetworks/Network"), "net2")
+        self.assertIsNone(r["z_1"].find(".//Services"))                  # any = element left out
+        for n in ("gone_3", "geo_4", "sched_5", "usr_6", "part_7"):       # F5: never dropped, written disabled
             self.assertEqual(r[n].findtext("Status"), "Disable", n)
-        self.assertEqual([x.text for x in r["part"].iter("Network")], ["pub"])
+            self.assertTrue(r[n].findtext("Description").startswith("Ark: written disabled: "), n)
+        self.assertEqual([x.text for x in r["part_7"].iter("Network")], ["pub"])
+        self.assertIsNone(r["gone_3"].find(".//SourceZones"))            # unmapped side: Any, rule disabled
+        self.assertIsNone(r["geo_4"].find(".//SourceNetworks"))          # no source left: Any, rule disabled
         e = msgs(out["notes"], "error")
-        self.assertIn("'geo' (id 4) not converted", e)
+        self.assertIn("'geo' (id 4) written DISABLED: objects not converted: geo1 (country object", e)
         self.assertIn("BLOCK rule", e)
-        self.assertIn("'gone' (id 3) not converted", msgs(out["notes"], "warn"))
-        self.assertEqual(out["stats"]["rules_skipped"], 2)
+        self.assertIn("'gone' (id 3) written DISABLED: none of its source interfaces (unused)", e)
+        self.assertEqual((out["stats"]["rules_skipped"], out["stats"]["rules_disabled"]), (0, 5))
 
     def test_shadow_after_zone_merge(self):
         m = base()
@@ -382,8 +388,8 @@ class TestWrite(unittest.TestCase):
                       model.rule(3, name="allow-p1", src_if=["port1"], dst_if=["wan1"], src=["net1"], action="accept")]
         out, xml = write(m)
         w = msgs(out["notes"], "warn")
-        self.assertIn("'deny-p1' now hides rule 'allow-p2'", w)
-        self.assertNotIn("hides rule 'allow-p1'", w)                      # already shadowed on the source
+        self.assertIn("'deny-p1_1' now hides rule 'allow-p2_2': merging interfaces into zones caused this", w)
+        self.assertNotIn("hides rule 'allow-p1_3'", w)                    # already shadowed on the source
         self.assertEqual(out["stats"]["shadowed_rules"], 1)
         out, xml = write(m, dict(IFMAP, port2={"port": "Port2", "zone": "LAN2"}))   # separate zones: no warning
         self.assertNotIn("hides", msgs(out["notes"]))
@@ -398,7 +404,8 @@ class TestWrite(unittest.TestCase):
         self.assertEqual((n["out"].findtext("TranslatedSource"), n["out"].findtext(".//OutboundInterfaces/Interface"),
                           n["out"].findtext(".//InboundInterfaces/Interface")), ("MASQ", "Port3", "Port1"))
         self.assertEqual(n["pool"].findtext("TranslatedSource"), "rng")
-        self.assertEqual((n["web_NAT"].findtext("LinkedFirewallrule"), n["web_NAT"].findtext("TranslatedSource")), ("web", "MASQ"))
+        self.assertEqual((n["web_1_NAT"].findtext("LinkedFirewallrule"), n["web_1_NAT"].findtext("TranslatedSource")),
+                         ("web_1", "MASQ"))
         for e in n.values():
             self.assertIsNone(e.find("NATMethod"))
             self.assertIsNone(e.find("HealthCheck"))
@@ -445,7 +452,7 @@ class TestWrite(unittest.TestCase):
                                             action="accept")]
         for dst in (["h_10.2.0.10"], ["h_10.2.0.10", "pub"]):          # writer adds pub / reader already added it
             m["rules"] = rule(dst, ["tcp_80"])
-            out, xml = write(m)
+            out, xml = write(m, nat_mode="safe")
             self.assertEqual([x.text for x in els(xml, "FirewallRule")[0].iter("Network")], dst)
             w = msgs(out["notes"], "warn")
             self.assertIn("'OUT-1' (id OUT:1) allows port forward 'WEB-nat' (tcp 8080 on pub -> 80 on the server)", w)
@@ -506,8 +513,10 @@ class TestWrite(unittest.TestCase):
         self.assertNotIn("Port3", [e.findtext("Hardware") for e in els(xml, "Interface")])
         self.assertIn("No Sophos zone given for 'wan1' (port Port3)", msgs(out["notes"], "error"))
         self.assertEqual(msgs(out["notes"], "info").count("Zone 'Guest Wifi' renamed 'Guest_Wifi'"), 1)
-        self.assertIn("'blk' (id 1) not converted: none of its source interfaces (unused) are mapped to a Sophos port. "
-                      "This is a BLOCK rule", msgs(out["notes"], "warn"))
+        e = msgs(out["notes"], "error")
+        self.assertIn("'blk' (id 1) written DISABLED: none of its source interfaces (unused) is mapped to a Sophos port "
+                      "(zone written as Any); none of its destination interfaces (wan1)", e)
+        self.assertIn("This is a BLOCK rule", e)
 
     def test_dnat_without_rule_and_refusals(self):
         m = base()
@@ -570,6 +579,195 @@ class TestWrite(unittest.TestCase):
 
 
 # =====================================================================================================================
+def full():
+    """base() plus one object of every kind, some of them not expressible on Sophos."""
+    m = base()
+    m["hostname"] = "FW1"
+    m["zones"] = [{"name": "inside", "interfaces": ["port1", "port2"]}, {"name": "old", "interfaces": ["unused"]}]
+    m["services"] = [model.svc("t80", "tcp", dst=[[80, 80]]), model.svc("sc", "sctp", dst=[[9, 9]])]
+    m["svc_groups"] = [{"name": "sg", "members": ["t80", "sc"], "comment": ""}]
+    m["addr_groups"] = [{"name": "g", "members": ["srv", "geo1"], "comment": ""}]
+    m["nat"] = [model.nat("vip", "dnat", in_if="wan1", orig_dst="pub", trans_dst="srv"),
+                model.nat("lb", "dnat", in_if="wan1", orig_dst="pub", trans_dst="rng")]
+    m["routes"] = [model.route("0.0.0.0/0", "203.0.113.1", "wan1"), model.route("10.60.0.0/16", "10.9.0.254", "unused")]
+    m["vpns"] = [{"name": "t1", "interface": "wan1", "peer": "198.51.100.1", "ike": 2, "p1": [], "p2": [], "dh": [],
+                  "local": [], "remote": [], "psk": True, "comment": ""}]
+    m["rules"] = [model.rule(1, name="ok", src_if=["inside"], dst_if=["wan1"], src=["net1"], services=["t80"], action="accept"),
+                  model.rule(2, name="geo", src_if=["wan1"], dst_if=["port1"], src=["geo1"], action="deny",
+                             comment="block a country"),
+                  model.rule(3, name="in", src_if=["wan1"], dst_if=["port2"], dst=["vip"], action="accept"),
+                  model.rule(4, name="off", src_if=["port1"], dst_if=["wan1"], enabled=False, action="accept")]
+    return m
+
+
+class TestFeatures(unittest.TestCase):
+    def test_ledger_has_one_row_per_object(self):
+        """F1: write() returns a ledger row for every rule, address, group, service, NAT, interface, zone, route, VPN."""
+        m = full()
+        out, xml = write(m)
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(len(led), len(out["ledger"]))
+        for lst, kind in model.LISTS.items():
+            for o in m[lst]:
+                self.assertIn((kind, model.key_of(kind, o)), led, (kind, o))
+        st = lambda k, n: led[(k, n)]["status"]
+        self.assertEqual([st("rule", x) for x in "1234"], ["converted", "disabled", "converted", "disabled"])
+        self.assertEqual(led[("rule", "4")]["reason"], "disabled in the source")
+        self.assertEqual((st("address", "geo1"), st("address", "srv"), st("addr_group", "g")), ("unsupported", "converted", "partial"))
+        self.assertEqual((st("service", "sc"), st("svc_group", "sg")), ("unsupported", "partial"))
+        self.assertEqual((st("nat", "vip"), st("nat", "lb")), ("converted", "unsupported"))
+        self.assertEqual((st("interface", "port1"), st("interface", "unused")), ("changed", "skipped"))
+        self.assertIn("imported switched off", led[("interface", "port1")]["reason"])
+        self.assertEqual((st("zone", "inside"), st("zone", "old")), ("changed", "skipped"))
+        self.assertEqual(led[("zone", "inside")]["target"], "LAN")
+        routes = {k[1]: v["status"] for k, v in led.items() if k[0] == "route"}
+        self.assertEqual(sorted(routes.values()), ["converted", "manual"])
+        self.assertEqual(st("vpn", "t1"), "manual")                       # IPsec is never written to Sophos
+        self.assertEqual(led[("rule", "1")]["target"], "ok_1")
+
+    def test_ipsec_is_manual_in_support_matrix(self):
+        import support
+        for pair in (("fortigate", "sophos"), ("sophos", "sophos")):
+            row = next(x for x in support.SUPPORT[pair] if x[0] == "IPsec site-to-site")
+            self.assertEqual(row[1], support.M, pair)
+
+    def test_marks_are_comments_before_the_element(self):
+        """F12: <!-- Ark: Error/Warning --> directly before the element; the tar and check() still hold."""
+        m = full()
+        m["addresses"].append(model.addr("x--y-", "host", "10.0.0.77", "dash--comment"))
+        out, xml = write(m)
+        lines = xml.split("\n")
+        self.assertTrue(out["marks"])
+        for k in out["marks"]:
+            self.assertEqual(k["file"], "Entities.xml")
+            self.assertIn(k["level"], ("error", "warning"))
+            self.assertIn(f"Ark: {k['level'].capitalize()}: {k['text']}", lines[k["line"] - 1])
+        geo = next(k for k in out["marks"] if k["text"].startswith("rule 2 'geo'"))
+        self.assertEqual(geo["level"], "error")
+        self.assertIn("<Name>geo_2</Name>", lines[geo["line"]] + lines[geo["line"] + 1])   # the very next element
+        self.assertTrue(any(k["text"].startswith("Address 'geo1' (geo SA) not converted") for k in out["marks"]))  # where it would be
+        self.assertTrue(any(k["text"].startswith("IPsec VPN 't1'") for k in out["marks"]))
+        self.assertNotIn("<!-- Ark", "".join(lines[:2]))
+        self.assertNotRegex(xml, r"<!--(?:(?!-->).)*--(?!>)")              # no '--' inside a comment
+        self.assertEqual(sophos.check(xml), [])
+        tar = next(f for f in out["files"] if f["name"] == "sophos-import.tar")["content"]
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            self.assertEqual(t.getnames(), ["Entities.xml"])
+        back = sophos.read(tar)
+        self.assertEqual(len(back["rules"]), 4)
+        self.assertFalse(msgs(back["notes"], "error"))
+
+    def test_disabled_rule_description(self):
+        """F5: 'Ark: <reason> [from <host> <vendor> rule <id>]', max 255, the reference is never cut."""
+        m = full()
+        m["rules"][1]["comment"] = "c" * 400
+        m["rules"][1]["users"] = ["u" * 30 + str(i) for i in range(12)]
+        out, xml = write(m)
+        r = {e.findtext("Name"): e for e in els(xml, "FirewallRule")}
+        d = r["geo_2"].findtext("Description")
+        self.assertLessEqual(len(d), 255)
+        self.assertTrue(d.startswith("Ark: written disabled: objects not converted: geo1"))
+        self.assertIn("[from FW1 fortigate rule 2]", d)
+        self.assertEqual(r["ok_1"].findtext("Description"), "Ark from FW1 fortigate rule 1")
+        self.assertEqual(r["geo_2"].findtext("Status"), "Disable")
+
+    def test_names_fit_and_keep_names(self):
+        """F3: every name goes through names.fit, renames come back in "renames"; F5 keep_names keeps rule names."""
+        m = full()
+        m["addresses"].append(model.addr("a,b/" + "x" * 70, "host", "10.0.0.9"))
+        m["rules"][0]["name"] = "R" * 70
+        out, xml = write(m)
+        new = out["renames"]["address"]["a,b/" + "x" * 70]
+        self.assertTrue(len(new) <= 60 and "," not in new and new in [e.findtext("Name") for e in els(xml, "IPHost")])
+        rule = els(xml, "FirewallRule")[0].findtext("Name")
+        self.assertTrue(len(rule) <= 60 and rule.endswith("_1"), rule)       # the id survives truncation
+        out, xml = write(full(), keep_names=True)
+        self.assertEqual([e.findtext("Name") for e in els(xml, "FirewallRule")], ["ok", "geo", "in", "off"])
+        self.assertIn("rule 2", els(xml, "FirewallRule")[1].findtext("Description"))   # the id goes in the description
+
+    def test_iface_disabled_option(self):
+        out, xml = write(base(), iface_disabled=False)
+        self.assertEqual({e.findtext("InterfaceStatus") for e in els(xml, "Interface") + els(xml, "VLAN")}, {"ON"})
+        self.assertIn("switched ON", msgs(out["notes"], "warn"))
+        out, xml = write(base())                                         # default: OFF
+        self.assertEqual({e.findtext("InterfaceStatus") for e in els(xml, "Interface") + els(xml, "VLAN")}, {"OFF"})
+
+    def test_nat_mode_linked_and_safe(self):
+        """linked: a rule naming the server port of a port-changing forward gets a rule for the public address and port."""
+        m = base()
+        m["vendor"] = "asa"
+        m["addresses"].append(model.addr("h_10.2.0.10", "host", "10.2.0.10"))
+        m["services"] = [model.svc("tcp_80", "tcp", dst=[[80, 80]])]
+        m["nat"] = [model.nat("WEB-nat", "dnat", in_if="wan1", out_if="port2", orig_dst="pub", trans_dst="srv", proto="tcp",
+                              orig_port="8080", trans_port="80")]
+        m["rules"] = [model.rule("OUT:1", name="OUT-1", src_if=["wan1"], dst_if=["port2"], dst=["h_10.2.0.10"],
+                                 services=["tcp_80"], action="accept")]
+        out, xml = write(m)
+        r = els(xml, "FirewallRule")
+        self.assertEqual([x.findtext("Name") for x in r], ["OUT-1_OUT:1", "OUT-1_OUT:1_fwd"])
+        self.assertEqual((r[1].findtext("After/Name"), [x.text for x in r[1].iter("Network")],
+                          [x.text for x in r[1].iter("Service")], r[1].findtext(".//Action")),
+                         ("OUT-1_OUT:1", ["pub"], ["NAT_TCP_8080"], "Accept"))
+        self.assertIn("Ark added rule 'OUT-1_OUT:1_fwd'", msgs(out["notes"], "info"))
+        self.assertNotIn("No firewall rule allows", msgs(out["notes"]))
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(led[("rule", "OUT:1")]["status"], "changed")
+        out, xml = write(m, nat_mode="safe")
+        self.assertEqual(len(els(xml, "FirewallRule")), 1)
+        self.assertIn("NAT strategy 'safe'", msgs(out["notes"], "info"))
+        self.assertIn("No firewall rule allows", msgs(out["notes"], "warn"))
+
+    def test_skip_interfaces_and_objects(self):
+        """F11 skip_sections: interfaces (ports and zones must exist on the box) / objects (rules that need them disabled)."""
+        m = full()
+        out, xml = write(m, dict(IFMAP, port2={"port": "Port2", "zone": "Branch"}), skip_sections=["interfaces"])
+        self.assertEqual([e.tag for e in ET.fromstring(xml) if e.tag in ("Interface", "VLAN", "Zone")], [])
+        self.assertTrue(sophos.check(xml))                               # the ports and the zone are not in the file...
+        self.assertEqual(sophos.check(xml, {"Port1", "Port2", "Port3", "Port1.10"}, {"Branch"}), [])   # ...but on the box
+        self.assertIn("Branch", [x.text for x in ET.fromstring(xml).iter("Zone")])     # rules still use the mapped zone
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(led[("interface", "port1")]["status"], "skipped")
+        self.assertTrue(led[("interface", "port1")]["reason"].startswith("not selected (interfaces unticked)"))
+        out, xml = write(full(), skip_sections=["objects"])
+        self.assertEqual([e.findtext("Name") for e in els(xml, "Services") + els(xml, "IPHostGroup")], [])
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual((led[("address", "net1")]["status"], led[("rule", "1")]["status"]), ("skipped", "disabled"))
+        self.assertIn("net1 (not selected)", led[("rule", "1")]["reason"])
+        self.assertEqual(led[("nat", "vip")]["status"], "manual")
+        self.assertIn("Not carried: pub (not selected), srv (not selected).", led[("nat", "vip")]["reason"])
+
+    def test_delta_objects_on_the_box_are_not_written(self):
+        """Compare delta: objects marked exists are used by name but not written again."""
+        m = full()
+        for o in m["interfaces"] + m["addresses"] + m["services"] + m["nat"]:
+            o["exists"] = True
+        out, xml = write(m)
+        self.assertEqual([e.tag for e in ET.fromstring(xml) if e.tag in ("Interface", "VLAN", "Zone", "Services")], [])
+        self.assertEqual([e.findtext("Name") for e in els(xml, "IPHost")], [])
+        self.assertEqual([e.findtext("Name") for e in els(xml, "NATRule")], [])
+        r = {e.findtext("Name"): e for e in els(xml, "FirewallRule")}
+        self.assertEqual([x.text for x in r["ok_1"].iter("Network")], ["net1"])        # still referenced by name
+        self.assertEqual([x.text for x in r["in_3"].iter("Network")], ["pub"])
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(led[("address", "srv")]["status"], "skipped")
+        self.assertIn("already on the target", led[("nat", "vip")]["reason"])
+
+    def test_options_declared_for_migrate(self):
+        import migrate
+        keys, secs = migrate.live("fortigate", "sophos")
+        self.assertTrue({"iface_disabled", "keep_names", "nat_mode"} <= keys)
+        self.assertTrue({"interfaces", "objects"} <= set(secs))
+        self.assertNotIn("dhcp", secs)                                    # Sophos output carries no DHCP: nothing to skip
+        use, warn = migrate.applied("fortigate", "sophos", {"keep_names": True, "iface_disabled": False, "nat_mode": "safe"})
+        self.assertEqual((use["keep_names"], use["iface_disabled"], use["nat_mode"], warn), (True, False, "safe", []))
+        r = migrate.run(full(), "sophos", IFMAP, {"discard_unref": False, "iface_disabled": False})
+        x = ET.fromstring(r["files"][0]["content"])
+        self.assertEqual({e.findtext("InterfaceStatus") for e in x.findall("Interface")}, {"ON"})
+        led = {(x["kind"], x["name"]): x for x in r["ledger"]}
+        self.assertEqual((led[("rule", "2")]["status"], led[("vpn", "t1")]["status"]), ("disabled", "manual"))
+
+
+# =====================================================================================================================
 def _ifmap_for(m):
     """Map every used source interface to PortN (as an engineer would) for end-to-end runs."""
     import migrate
@@ -629,6 +827,227 @@ class TestEndToEnd(unittest.TestCase):
                 m, out, xml = self.run_file(f, "fortigate")
                 self.assertNotIn("ENC ", xml)                     # no secrets travel into the import file
                 self.assertNotIn("PRIVATE KEY", xml)
+
+
+# =====================================================================================================================
+FGT_REVIEW = """#config-version=FG100F-7.2.10-FW-build1706-240808:opmode=0:vdom=0:user=admin
+config system global
+    set hostname "edge-fgt"
+end
+config system interface
+    edit "port1"
+        set ip 10.0.0.1 255.255.255.0
+    next
+    edit "wan1"
+        set ip 192.0.2.1 255.255.255.0
+    next
+    edit "lan"
+        set ip 10.1.0.1 255.255.255.0
+        set status down
+    next
+    edit "dmz"
+        set ip 10.2.0.1 255.255.255.0
+    next
+    edit "lo0"
+        set type loopback
+        set ip 10.99.0.1 255.255.255.255
+    next
+    edit "fortilink"
+        set fortilink enable
+        set ip 169.254.1.1 255.255.255.0
+        set type aggregate
+    next
+end
+config firewall address
+    edit "wild"
+        set type wildcard
+        set wildcard 10.0.0.0 255.0.255.0
+    next
+    edit "a"
+        set subnet 10.0.0.0 255.255.255.0
+    next
+    edit "srv1"
+        set subnet 10.2.0.5 255.255.255.255
+    next
+end
+config firewall addrgrp
+    edit "grp-ex"
+        set member "a"
+        set exclude enable
+        set exclude-member "srv1"
+    next
+end
+config firewall vip
+    edit "vip-web"
+        set extip 192.0.2.10
+        set mappedip "10.2.0.10"
+        set extintf "wan1"
+        set portforward enable
+        set extport 8443
+        set mappedport 443
+    next
+end
+config firewall service custom
+    edit "SCTP1"
+        set sctp-portrange 2905
+    next
+end
+config router static
+    edit 1
+        set dst 10.50.0.0 255.255.0.0
+        set gateway 192.0.2.254
+        set device "wan1"
+    next
+    edit 3
+        set dst 10.70.0.0 255.255.0.0
+        set gateway 192.0.2.254
+        set device "wan1"
+        set status disable
+    next
+    edit 4
+        set dst 10.200.0.0 255.255.0.0
+        set blackhole enable
+    next
+end
+config firewall policy
+    edit 10
+        set name "reject-it"
+        set srcintf "port1"
+        set dstintf "wan1"
+        set srcaddr "wild" "a"
+        set dstaddr "all"
+        set action deny
+        set service "ALL"
+    next
+    edit 6
+        set name "excl"
+        set srcintf "port1"
+        set dstintf "wan1"
+        set srcaddr "grp-ex"
+        set dstaddr "all"
+        set action accept
+        set service "ALL"
+    next
+    edit 1
+        set name "lan-out"
+        set srcintf "port1"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set service "ALL"
+    next
+    edit 2
+        set name "dmz-deny"
+        set srcintf "dmz"
+        set dstintf "wan1"
+        set srcaddr "srv1"
+        set dstaddr "all"
+        set action deny
+        set service "ALL"
+    next
+    edit 3
+        set name "web"
+        set srcintf "wan1"
+        set dstintf "dmz"
+        set srcaddr "all"
+        set dstaddr "vip-web"
+        set action accept
+        set service "HTTPS"
+    next
+    edit 7
+        set name "sctp-only"
+        set srcintf "port1"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set service "SCTP1"
+    next
+end
+"""
+REVIEW_MAP = {"port1": {"port": "Port1", "zone": "LAN"}, "wan1": {"port": "Port2", "zone": "WAN"},
+              "lan": {"port": "Port3", "zone": "LAN"}, "dmz": {"port": "Port4", "zone": "LAN"},
+              "lo0": {"port": "Port7", "zone": "LAN"}, "fortilink": {"port": "Port9", "zone": "LAN"}}
+
+
+class ReviewFixes(unittest.TestCase):
+    """FortiGate -> Sophos reviewer findings (2026-12-03): one regression test each."""
+
+    def run_(self, **opts):
+        import fortigate_ir, migrate
+        r = migrate.run(fortigate_ir.read(FGT_REVIEW), "sophos", REVIEW_MAP, dict({"iface_disabled": False}, **opts))
+        xml = r["files"][0]["content"]
+        self.assertFalse([n for n in r["notes"] if n["area"] == "check"], msgs(r["notes"]))
+        rules = {e.findtext("Name"): e for e in ET.fromstring(xml).findall("FirewallRule")}
+        return r, xml, {(x["kind"], x["name"]): x for x in r["ledger"]}, rules
+
+    def test_rule_the_reader_disabled_says_why(self):
+        r, xml, led, rules = self.run_()
+        self.assertEqual(led[("rule", "10")]["status"], "disabled")
+        self.assertIn("wild (wildcard masks have no equivalent)", led[("rule", "10")]["reason"])
+        self.assertTrue(rules["reject-it_10"].findtext("Description").startswith("Ark: written disabled: it uses wild"))
+        self.assertTrue(re.search(r"<!-- Ark: Error: [^\n]*wild[^\n]*-->\s*<FirewallRule[^>]*>\s*<Name>reject-it_10<", xml))
+        self.assertTrue(any(n["msg"].startswith("3 rules were written disabled") for n in r["notes"]))   # 10, 6, 7
+
+    def test_rule_with_nothing_left_is_written_disabled_not_dropped(self):
+        r, xml, led, rules = self.run_()
+        self.assertEqual(rules["excl_6"].findtext("Status"), "Disable")       # source list emptied: Any, disabled
+        self.assertIsNone(rules["excl_6"].find("NetworkPolicy/SourceNetworks"))
+        self.assertIn("written as any", led[("rule", "6")]["reason"])
+        self.assertEqual(rules["sctp-only_7"].findtext("Status"), "Disable")
+
+    def test_reader_drops_have_rows_with_the_real_kind(self):
+        r, xml, led, rules = self.run_()
+        for k in (("address", "wild"), ("addr_group", "grp-ex"), ("route", "10.200.0.0/16 via - on -")):
+            self.assertIn(k, led)
+        self.assertNotIn(("address", "group"), led)
+        self.assertNotIn(("route", "route"), led)
+
+    def test_interface_down_on_the_source_stays_off(self):
+        r, xml, led, rules = self.run_()
+        st = {e.findtext("Hardware"): e.findtext("InterfaceStatus") for e in ET.fromstring(xml).findall("Interface")}
+        self.assertEqual((st["Port3"], st["Port1"]), ("OFF", "ON"))
+        self.assertIn("down in the source (written OFF)", led[("interface", "lan")]["reason"])
+
+    def test_route_note_counts_only_routes_switched_on(self):
+        r, xml, led, rules = self.run_()
+        self.assertIn("1 static route(s) are imported switched on", msgs(r["notes"]))
+        self.assertIn("1 disabled on the source are written OFF", msgs(r["notes"]))
+
+    def test_rule_hidden_by_zone_merge_is_partial(self):
+        r, xml, led, rules = self.run_()
+        self.assertEqual(led[("rule", "2")]["status"], "partial")
+        self.assertIn("now hidden by rule lan-out_1", rules["dmz-deny_2"].findtext("Description"))
+
+    def test_safe_nat_port_forward_rule_is_partial_and_marked(self):
+        r, xml, led, rules = self.run_(nat_mode="safe")
+        self.assertEqual(led[("rule", "3")]["status"], "partial")
+        self.assertIn("does not pass port forward vip-web", led[("rule", "3")]["reason"])
+        self.assertTrue(re.search(r"<!-- Ark: Warning: [^\n]*vip-web[^\n]*-->\s*<FirewallRule[^>]*>\s*<Name>web_3<", xml))
+
+    def test_fortilink_and_loopback_notes(self):
+        r, xml, led, rules = self.run_()
+        self.assertNotIn("(members )", xml + msgs(r["notes"]))
+        self.assertEqual(led[("interface", "fortilink")]["status"], "skipped")
+        self.assertFalse([x for x in r["marks"] if "fortilink" in x["text"]])
+        lo = led[("interface", "lo0")]["reason"]
+        self.assertIn("Sophos has no loopback interface", lo)
+        self.assertNotIn("Port7", lo)
+
+    def test_no_typed_key_is_ever_reported_written(self):
+        import fortigate_ir, migrate
+        m = fortigate_ir.read(FGT_REVIEW)
+        m["vpns"] = [{"name": "t1", "interface": "wan1", "peer": "198.51.100.7", "ike": 2, "p1": [], "p2": [], "dh": [],
+                      "local": [], "remote": [], "psk": True, "comment": ""}]
+        r = migrate.run(m, "sophos", REVIEW_MAP, {}, {"t1": "Interface"})     # a word that is in Entities.xml
+        self.assertEqual(r["vpn_keys"], {"t1": False})
+
+    def test_objects_only_left_out_rules_used_say_so(self):
+        import fortigate_ir, migrate
+        r = migrate.run(fortigate_ir.read(FGT_REVIEW), "sophos", REVIEW_MAP, {}, decisions={"7": "skip"})
+        led = {(x["kind"], x["name"]): x for x in r["ledger"]}
+        self.assertEqual(led[("service", "SCTP1")]["reason"], "not referenced: only used by rule 7, which is not carried")
 
 
 if __name__ == "__main__":

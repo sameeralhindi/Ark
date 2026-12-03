@@ -439,6 +439,134 @@ class Convert(unittest.TestCase):
         self.assertEqual([i["name"] for i in s["interfaces"] if i["type"] == "physical"][:2], ["wan1", "dmz"])
 
 
+class Options(unittest.TestCase):
+    """skip_sections / discard_unref / force_keep / policy_index_start in convert.py (FortiGate -> FortiGate)."""
+    OLD2 = OLD.replace("config firewall address\n", '''config firewall address
+    edit "h-used"
+        set subnet 10.5.5.5 255.255.255.255
+    next
+    edit "old-host"
+        set subnet 10.6.6.6 255.255.255.255
+    next
+    edit "factory-obj"
+        set subnet 10.7.7.7 255.255.255.255
+    next
+''').replace("config firewall policy\n", '''config firewall addrgrp
+    edit "g-used"
+        set member "h-used"
+    next
+    edit "old-grp"
+        set member "old-host"
+    next
+end
+config firewall policy
+''').replace('set srcaddr "lan"', 'set srcaddr "lan" "g-used"')
+    NEW2 = NEW + 'config firewall address\n    edit "factory-obj"\n    next\nend\n'
+
+    def run_(self, opts, old=None, new=None):
+        r = convert.convert(old or self.OLD2, new or self.NEW2, MAP, dict(opts, header="source"))
+        return r, convert.load(r["conf"]), convert.load(r["conf_alt"])
+
+    def names(self, conf, table):
+        return [e.name for e in conf.entries(table)]
+
+    def test_defaults_change_nothing(self):
+        self.assertEqual(convert.convert(OLD, NEW, MAP, {})["conf"], convert.convert(OLD, NEW, MAP, {
+            "skip_sections": [], "discard_unref": False, "policy_index_start": 1, "keep_names": True})["conf"])
+
+    def test_skip_routes_and_vpn_in_files_and_cli(self):
+        r, a, b = self.run_({"skip_sections": ["routes", "vpn", "dhcp"]})
+        for c in (a, b):
+            self.assertEqual(self.names(c, "router static"), [])
+            self.assertEqual(self.names(c, "vpn ipsec phase1-interface"), [])     # no rule or route uses the tunnel
+            self.assertIsNotNone(c.table("system interface"))                   # never a system section
+        ids = [x["id"] for x in r["cli"]]
+        self.assertFalse([i for i in ids if i.startswith(("router ", "vpn "))])
+        self.assertNotIn("system dhcp server", next(x for x in r["cli"] if x["id"] == "prep")["text"])   # new box's own DHCP left alone
+        rows = {(x["kind"], x["name"]): x for x in r["ledger"]}
+        self.assertEqual(rows[("route", "1")]["status"], "skipped")
+        self.assertIn("files A and B too", rows[("vpn", "toHQ")]["reason"])
+
+    def test_used_section_is_kept_and_noted(self):
+        r, a, b = self.run_({"skip_sections": ["objects"]})
+        self.assertIn("lan", self.names(b, "firewall address"))
+        self.assertTrue(any(i["area"] == "Options" and i["msg"].startswith("firewall address ") for i in r["issues"]))
+        self.assertIn("firewall address", [x["id"] for x in r["cli"]])           # the CLI keeps it too: nothing dangles
+
+    def test_skip_decides_entry_by_entry_and_keeps_tunnels_whole(self):
+        # review 2026-12-03: one used name kept a whole table; a used tunnel kept its phase 1 but lost its phase 2
+        old = self.OLD2.replace("config router static\n", '''config vpn ipsec phase2-interface
+    edit "toHQ-p2"
+        set phase1name "toHQ"
+    next
+    edit "spare-p2"
+        set phase1name "spare"
+    next
+end
+config router static
+    edit 9
+        set dst 10.77.0.0 255.255.0.0
+        set device "toHQ"
+    next
+''').replace('''    edit "toHQ"''', '''    edit "spare"
+        set interface "wan1"
+        set remote-gw 198.51.100.9
+    next
+    edit "toHQ"''')
+        r, a, b = self.run_({"skip_sections": ["vpn", "objects"]}, old=old)
+        for c in (a, b):
+            self.assertEqual(self.names(c, "vpn ipsec phase1-interface"), ["toHQ"])        # the route uses it
+            self.assertEqual(self.names(c, "vpn ipsec phase2-interface"), ["toHQ-p2"])     # stays with its phase 1
+            self.assertIn("h-used", self.names(c, "firewall address"))                   # used through g-used
+            self.assertIn("factory-obj", self.names(c, "firewall address"))              # the new box's own: never removed
+            self.assertNotIn("old-host", self.names(c, "firewall address"))              # unused: left out
+            self.assertEqual(self.names(c, "firewall addrgrp"), ["g-used"])
+        rows = {(x["kind"], x["name"]): x for x in r["ledger"]}
+        self.assertEqual((rows[("address", "old-host")]["status"], rows[("vpn", "spare-p2")]["status"]), ("skipped", "skipped"))
+        self.assertTrue(any("1 other entry is left out" in i["msg"] for i in r["issues"] if i["area"] == "Options"))
+        self.assertFalse([i for i in r["issues"] if "not defined in the file" in i["msg"]])
+
+    def test_discard_unref_transitive_factory_and_force_keep(self):
+        r, a, b = self.run_({"discard_unref": True})
+        for c in (a, b):
+            self.assertEqual(self.names(c, "firewall addrgrp"), ["g-used"])
+            self.assertNotIn("old-host", self.names(c, "firewall address"))
+            self.assertTrue({"h-used", "factory-obj", "lan"} <= set(self.names(c, "firewall address")))
+        led = {(x["kind"], x["name"]): x["reason"] for x in r["ledger"]}
+        self.assertEqual((led[("addr_group", "old-grp")], led[("address", "old-host")]), ("not referenced", "not referenced"))
+        r, a, b = self.run_({"discard_unref": True, "force_keep": [["addr_group", "old-grp"]]})
+        self.assertIn("old-host", self.names(b, "firewall address"))              # moved to carried with its member
+        self.assertEqual(self.names(b, "firewall addrgrp"), ["g-used", "old-grp"])
+
+    def test_skip_rules_then_discard(self):
+        r, a, b = self.run_({"skip_sections": ["rules"], "discard_unref": True})
+        self.assertEqual(self.names(b, "firewall policy"), [])
+        self.assertNotIn("g-used", self.names(b, "firewall addrgrp"))            # only the dropped rules used it
+        self.assertIn("port1", self.names(b, "firewall address"))                # its name is still in use (an interface): kept
+
+    def test_policy_index_start(self):
+        r, a, b = self.run_({"policy_index_start": 100})
+        self.assertEqual(self.names(a, "firewall policy"), ["1", "2", "3"])        # file A keeps the old ids
+        self.assertEqual(self.names(b, "firewall policy"), ["100", "101", "102"])
+        self.assertEqual([e.get1("name") for e in b.entries("firewall policy")], ["out", "vlan20 out", "only ha1"])
+        self.assertIn("edit 100\n", next(x for x in r["cli"] if x["id"] == "firewall policy")["text"])
+        self.assertIn({"kind": "rule", "name": "1", "status": "changed", "reason": "policy id 1 -> 100 (file B and CLI)",
+                       "action": "", "target": "100", "line": None}, r["ledger"])
+
+    def test_options_add_no_undefined_reference(self):
+        undef = lambda r: sorted(i["msg"] for i in r["issues"] if "not defined in the file" in i["msg"])
+        base = undef(self.run_({})[0])
+        for o in ({"skip_sections": ["routes", "objects", "rules", "nat", "vpn", "users", "dhcp"]}, {"discard_unref": True},
+                  {"skip_sections": ["rules"], "discard_unref": True}):
+            self.assertEqual(undef(self.run_(o)[0]), base, o)
+
+    def test_engine_drops_are_ledger_rows(self):
+        r = convert.convert(OLD, NEW, dict(MAP, ha1="", port10=""), {})
+        rows = {(x["kind"], x["name"]): x for x in r["ledger"]}
+        self.assertEqual(rows[("rule", "3")]["status"], "skipped")                # removed: its only port is not mapped
+        self.assertEqual(rows[("route", "3")]["status"], "skipped")
+
+
 class Regressions(unittest.TestCase):
     """Bugs found by the review on 2026-12-03."""
 
@@ -553,6 +681,15 @@ class RealSamples(unittest.TestCase):
         self.assertNotIn("set visibility", txt)
         self.assertNotIn("uuid", txt)
         self.assertIn('set timezone "Asia/Riyadh"', txt)
+
+    def test_options_add_no_undefined_reference(self):
+        undef = lambda r: sorted(i["msg"] for i in r["issues"] if "not defined in the file" in i["msg"] or i["level"] == "error")
+        base = undef(self.r)
+        for o in ({"skip_sections": ["routes", "objects", "rules", "nat", "vpn", "users", "dhcp"], "discard_unref": True},
+                  {"skip_sections": ["rules"], "discard_unref": True}, {"policy_index_start": 1000}):
+            r = convert.convert(self.S, self.T, self.m, o)
+            self.assertTrue(undef(r) == base, o)                    # assertTrue: a failure must not print config text
+            self.assertTrue(any(x["status"] == "skipped" or x["reason"].startswith("policy id") for x in r["ledger"]))
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ Note   = {level: error|warn|info, area: str, msg: str}
 
 Extra rule keys: "guessed": bool (a destination/source interface was derived from routes, not stated in the file),
 "src_negate"/"dst_negate": bool, "line": int (position in the source file, for the report).
+"disabled_why": str (the reader switched an enabled source rule off because part of it cannot be carried; writers
+write it disabled with this reason, never as "disabled in the source").
 Extra NAT kinds: "static" (1:1 both ways, ASA 'static' object NAT / FortiGate VIP without port forward and with
 nat-source-vip; a FortiGate VIP without nat-source-vip is a one-way "dnat" with no ports),
 "identity" (no translation / NAT exemption, e.g. ASA 'source static X X destination static Y Y' for VPN).

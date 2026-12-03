@@ -3,7 +3,7 @@
 FortiGate -> FortiGate keeps the dedicated engine in convert.py (full config, hardware-aware). Every other pair goes
 through model.py: source module read() -> Model -> target module write().
 """
-import copy, html, importlib, re
+import copy, html, importlib, io, re, tarfile
 import model
 from model import ANY
 
@@ -157,41 +157,55 @@ def interface_rows(m):
 SECTIONS = ("interfaces", "routes", "objects", "rules", "nat", "vpn", "users", "dhcp")
 
 
-def options(src_vendor, tgt_vendor, opts=None):
-    """Conversion options (docs/features-api.md) with the pair's defaults for missing keys; unknown keys dropped."""
-    o, ff = dict(opts or {}), src_vendor == tgt_vendor == "fortigate"
+def _engine(src_vendor, tgt_vendor, engine):
+    """True when convert.py's FortiGate -> FortiGate engine runs (both backups loaded); the model path otherwise."""
+    return src_vendor == tgt_vendor == "fortigate" if engine is None else bool(engine)
+
+
+def options(src_vendor, tgt_vendor, opts=None, engine=None):
+    """Conversion options (docs/features-api.md) with the pair's defaults for missing keys; unknown keys dropped.
+    engine: see _engine (a FortiGate target chosen by vendor only goes through the model like any other pair)."""
+    o, ff = dict(opts or {}), _engine(src_vendor, tgt_vendor, engine)
     flag = lambda k, d: d if o.get(k) is None else bool(o[k])
     try:
         start = max(1, int(o.get("policy_index_start") or 1))
     except (TypeError, ValueError):
         start = 1
     sk = o.get("skip_sections") if isinstance(o.get("skip_sections"), list) else []
+    fk = o.get("force_keep") if isinstance(o.get("force_keep"), list) else []
     return {"skip_sections": [x for x in dict.fromkeys(map(str, sk)) if x in SECTIONS],
             "discard_unref": flag("discard_unref", not ff), "iface_disabled": flag("iface_disabled", not ff),
             "keep_names": flag("keep_names", False),
             "nat_mode": o.get("nat_mode") if o.get("nat_mode") in ("safe", "linked") else ("linked" if tgt_vendor == "sophos" else "safe"),
             "policy_index_start": start, "fallback_iface": str(o.get("fallback_iface") or "")[:60].strip(),
-            "hairpin_discard": flag("hairpin_discard", False)}
+            "hairpin_discard": flag("hairpin_discard", False),
+            "force_keep": [list(x) for x in dict.fromkeys(tuple(map(str, x)) for x in fk if isinstance(x, list) and len(x) == 2)]}
 
 
 OPTION_KEYS = set(options("", ""))
-LIVE = {"skip_sections", "discard_unref", "fallback_iface", "hairpin_discard"}   # prepare() / run() apply these for any writer
+FORCE_KINDS = ("address", "addr_group", "service", "svc_group", "schedule")      # "Move to carried" (F7)
+LIVE = {"skip_sections", "discard_unref", "fallback_iface", "hairpin_discard", "force_keep"}   # prepare() / run() apply these
 LIVE_SECTIONS = ("routes", "rules", "nat", "vpn", "users")                     # sections prepare() can leave out
+FGT_LIVE = {"skip_sections", "discard_unref", "policy_index_start", "force_keep"}   # convert.apply_options
 
 
-def live(src_vendor, tgt_vendor):
+def live(src_vendor, tgt_vendor, engine=None):
     """(option keys, sections) that change the output today. A writer adds its own with a module-level
-    OPTIONS = {"keep_names", "skip:interfaces", ...}. FortiGate -> FortiGate: convert.py honours only the CLI section skip."""
-    if src_vendor == tgt_vendor == "fortigate":
-        return {"skip_sections"}, list(SECTIONS)
+    OPTIONS = {"keep_names", "skip:interfaces", ...}. FortiGate -> FortiGate engine: convert.apply_options (interfaces
+    are never left out of files A and B, and everything uses them)."""
+    if _engine(src_vendor, tgt_vendor, engine):
+        return set(FGT_LIVE), [x for x in SECTIONS if x != "interfaces"]
     w = set(getattr(module(tgt_vendor), "OPTIONS", ()) or ())
     return LIVE | (w & OPTION_KEYS), [x for x in SECTIONS if x in LIVE_SECTIONS or "skip:" + x in w]
 
 
-def applied(src_vendor, tgt_vendor, opts):
+def applied(src_vendor, tgt_vendor, opts, engine=None):
     """-> (options that take effect, warn notes for the ones set away from their default that cannot apply yet)."""
-    o, d = options(src_vendor, tgt_vendor, opts), options(src_vendor, tgt_vendor)
-    keys, secs = live(src_vendor, tgt_vendor)
+    o, d = options(src_vendor, tgt_vendor, opts, engine), options(src_vendor, tgt_vendor, None, engine)
+    keys, secs = live(src_vendor, tgt_vendor, engine)
+    if _engine(src_vendor, tgt_vendor, engine):
+        keys.add("keep_names")                           # always true there: the file keeps every name
+        o["keep_names"] = d["keep_names"] = True
     off = [k for k in o if k not in keys and o[k] != d[k]] + [f"skip {x}" for x in o["skip_sections"] if x not in secs]
     o = {k: v for k, v in o.items() if k in keys}
     if "skip_sections" in o:
@@ -209,7 +223,10 @@ def check(opts):
             (k == "skip_sections" and (not isinstance(v, list) or any(x not in SECTIONS for x in v))) or
             (k in ("discard_unref", "iface_disabled", "keep_names", "hairpin_discard") and not isinstance(v, bool)) or
             (k == "nat_mode" and v not in ("safe", "linked")) or
-            (k == "policy_index_start" and (type(v) is not int or v < 1)) or (k == "fallback_iface" and not isinstance(v, str)))
+            (k == "policy_index_start" and (type(v) is not int or not 1 <= v <= 4294967294)) or (k == "fallback_iface" and not isinstance(v, str)) or
+            (k == "force_keep" and (not isinstance(v, list) or len(v) > 5000 or any(
+                not isinstance(x, list) or len(x) != 2 or x[0] not in FORCE_KINDS or not isinstance(x[1], str) or not 0 < len(x[1]) <= 200
+                for x in v))))
         if bad:
             raise ValueError(f"Option {k}: " + ("unknown option." if k not in OPTION_KEYS else "wrong value."))
 
@@ -234,7 +251,7 @@ def prepare(src_model, o, decisions=None):
                 r["enabled"] = False
                 model.ledger(m, "rule", rid, "disabled", "engineer chose: migrate disabled", "Enable it on the target when checked.")
             keep.append(r)
-    m["rules"] = keep
+    left, m["rules"] = [r for r in m["rules"] if r not in keep], keep
     for sec, lst, kind, why in (("routes", "routes", "route", "static routes"), ("nat", "nat", "nat", "NAT"),
                                 ("vpn", "vpns", "vpn", "VPN")):
         if sec in skip:
@@ -248,8 +265,20 @@ def prepare(src_model, o, decisions=None):
         for u in m["users"]:
             model.ledger(m, "user", u, "skipped", "not selected (users unticked)")
         m["users"] = []
-    if o["discard_unref"]:
-        analyze.discard(m, analyze.unreferenced(m), "not referenced")
+    if o["discard_unref"]:                               # force_keep: moved to carried, with every member it needs
+        ag, sg = analyze._groups(m)
+        fk = o.get("force_keep") or []
+        keep = {"a": analyze._closure([n for k, n in fk if k in ("address", "addr_group")], ag),
+                "s": analyze._closure([n for k, n in fk if k in ("service", "svc_group")], sg)}
+        users = {}                                       # object -> ids of the rules left out above that used it
+        for r in left:
+            for x in analyze._closure(r["src"] + r["dst"] + [r.get("pool")], ag) | analyze._closure(r["services"], sg):
+                users.setdefault(x, []).append(str(r["id"]))
+        for x in analyze.unreferenced(m):
+            if x["name"] not in keep["a" if x["kind"].startswith("addr") else "s"]:
+                ids = users.get(x["name"])               # the reason starts 'not referenced': Review offers 'Move to carried'
+                analyze.discard(m, [x], f"not referenced: only used by rule{'s' if len(ids) > 1 else ''} "
+                                f"{', '.join(ids[:10])}, which {'are' if len(ids) > 1 else 'is'} not carried" if ids else "not referenced")
     return m
 
 
@@ -269,8 +298,8 @@ def _mentions(notes, names):
 
 GONE = re.compile(r"not written|not converted|not created|cannot be written|could not be written|left out|was not applied", re.I)
 NO_EQUIV = re.compile(r"no equivalent|not supported|has no \S+ equivalent|IPv6", re.I)
-READER_TAG = re.compile(r"^(Policy|Rule|Address|Address group|Service|Service group|Interface|IPsec tunnel|IPsec connection|"
-                        r"Central SNAT rule|NAT rule|Route|IPv6 route|Blackhole route|VIP)\s+'?([^'\s:]+)'?")
+READER_TAG = re.compile(r"^(Policy|Rule|Address group|Address|Service group|Service|Interface|IPsec tunnel|IPsec connection|"
+                        r"Central SNAT rule|NAT rule|Route|IPv6 route|Blackhole route|VIP group|VIP)\s+(?:'([^']*)'|([^'\s:]+))")
 AREA_KIND = {"policy": "rule", "rules": "rule", "rule": "rule", "address": "address", "addresses": "address",
              "service": "service", "services": "service", "interface": "interface", "interfaces": "interface",
              "vpn": "vpn", "nat": "nat", "route": "route", "routes": "route", "zone": "zone", "zones": "zone",
@@ -284,9 +313,10 @@ def _emitted(files, tgt_vendor):
     return lambda n: f'edit "{n}"' in text or f"edit {n}\n" in text
 
 
-def infer_ledger(m, out, tgt_vendor, ifmap):
+def infer_ledger(m, out, tgt_vendor, ifmap, src=None):
     """Ledger rows for objects the writer did not report itself (until writers add rows): from the output text, the
-    writer's notes and the model. Stays honest: an object the output does not hold is never called converted."""
+    writer's notes and the model. Stays honest: an object the output does not hold is never called converted.
+    src: the source model (its reader's own rows and rules), so reader notes are not turned into rows twice."""
     rows, wn = [], out.get("notes") or []
     has = _emitted(out.get("files") or [], tgt_vendor)
     rule_tag = lambda r: (f"Rule {r['id']} ", f"Rule {r['id']}:", f"Rule '{r.get('name') or 'rule ' + str(r['id'])}'")
@@ -329,7 +359,7 @@ def infer_ledger(m, out, tgt_vendor, ifmap):
                 "Add the profiles on the target.")
         else:
             row("rule", r["id"], "converted" if r.get("enabled", True) else "disabled",
-                "" if r.get("enabled", True) else "disabled in the source")
+                "" if r.get("enabled", True) else r.get("disabled_why") or "disabled in the source")
     for kind, lst in (("address", "addresses"), ("addr_group", "addr_groups"), ("service", "services"),
                       ("svc_group", "svc_groups"), ("nat", "nat"), ("vpn", "vpns")):
         for o in m[lst]:
@@ -363,10 +393,18 @@ def infer_ledger(m, out, tgt_vendor, ifmap):
         row("route", k, "manual" if bad else "converted", bad[0]["msg"] if bad else "", "Add it on the target." if bad else "")
     for u in m.get("users") or []:
         row("user", u, "manual", "users and groups are not migrated (names only)", "Create them on the target.")
+    src = src or m
+    done = {x["reason"] for x in src.get("ledger") or []}          # the reader gave these drops their own row
+    rnames = {str(r.get(k)) for r in src["rules"] for k in ("id", "name") if r.get(k)}
     for n in m.get("notes") or []:                       # what the reader dropped before the model (no object to list)
-        if n.get("level") in ("error", "warn") and re.search(r"not converted|not read", n.get("msg", ""), re.I):
+        if n.get("level") in ("error", "warn") and re.search(r"not converted|not read", n.get("msg", ""), re.I) \
+                and n["msg"] not in done:
             t = READER_TAG.match(n["msg"])
-            row(AREA_KIND.get(n.get("area"), "other"), t.group(2) if t else n.get("area", ""),
+            if t and t.group(1) in ("Rule", "Policy") and (t.group(2) or t.group(3)) in rnames:
+                continue                                 # a rule the model holds: it has its own row, keyed by id
+            kind = {"Address group": "addr_group", "VIP group": "addr_group", "Service group": "svc_group"}.get(
+                t.group(1) if t else "", AREA_KIND.get(n.get("area"), "other"))
+            row(kind, (t.group(2) or t.group(3)) if t else n.get("area", ""),
                 "unsupported" if NO_EQUIV.search(n["msg"]) else "manual", n["msg"], "Recreate it on the target if needed.")
     return rows
 
@@ -418,8 +456,8 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
     if mod is None:
         raise ValueError(f"Writing {VENDORS[tgt_vendor][1]} files is not supported in this version yet.")
     raw = dict(opts or {})
-    opt = options(src_model.get("vendor", ""), tgt_vendor, raw)
-    use, extra = applied(src_model.get("vendor", ""), tgt_vendor, raw)
+    opt = options(src_model.get("vendor", ""), tgt_vendor, raw, engine=False)     # run() is the model path, always
+    use, extra = applied(src_model.get("vendor", ""), tgt_vendor, raw, engine=False)
     opt["skip_sections"] = use.get("skip_sections", [])
     m = prepare(src_model, opt, decisions)
     o = dict(raw, **opt)
@@ -444,7 +482,7 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
             seen.add(k)
             uniq.append(n)
     uniq.sort(key=lambda n: order.get(n.get("level"), 3))
-    led = merge_ledger(infer_ledger(m, out, tgt_vendor, o["ifmap"]), src_model.get("ledger"), out.get("ledger"),
+    led = merge_ledger(infer_ledger(m, out, tgt_vendor, o["ifmap"], src_model), src_model.get("ledger"), out.get("ledger"),
                        m["ledger"])
     dis = [x for x in led if x["kind"] == "rule" and x["status"] == "disabled"
            and x["reason"] not in ("disabled in the source", "engineer chose: migrate disabled")]
@@ -454,7 +492,41 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
                         "blocked is not covered. Add an explicit deny where the source relied on one."})
     return {"files": out.get("files", []), "notes": uniq, "stats": out.get("stats", {}), "problems": model.validate(src_model),
             "ledger": led, "renames": renames_from(m, out), "options": use, "unparsed": list(src_model.get("unparsed") or []),
-            "vpn_keys": written, "report_ready": True}
+            "vpn_keys": written, "report_ready": True, "marks": out.get("marks") or marks(out.get("files") or [])}
+
+
+MARK = re.compile(r"^[ \t]*[#!][ \t]*(?:Ark:[ \t]*)?(Error|Warning):[ \t]*(.*?)[ \t]*$"
+                  r"|<!--[ \t]*Ark:[ \t]*(Error|Warning):[ \t]*(.*?)[ \t]*-->", re.M | re.I)
+
+
+def marks(files):
+    """F12 lines the writer marked: '# Error:' / '! Warning:' in scripts, '<!-- Ark: Warning: -->' in XML (also inside
+    the Sophos .tar). -> [{file, line, level, text}]; the copy of a mark in a later file (the per-section copy of a combined
+    script, the tar's copy of Entities.xml) is listed once, at its first file; within one file every marked line is listed."""
+    out, seen = [], set()
+    for f in files:
+        c, texts = f.get("content"), []
+        if isinstance(c, str):
+            texts = [(f["name"], c)]
+        elif isinstance(c, bytes) and c[257:262] == b"ustar":
+            try:
+                with tarfile.open(fileobj=io.BytesIO(c)) as t:
+                    texts = [(f"{f['name']}/{i.name}", t.extractfile(i).read().decode("utf-8", "replace"))
+                             for i in t.getmembers() if i.isfile() and i.name.lower().endswith((".xml", ".txt"))]
+            except (tarfile.TarError, OSError):
+                pass
+        for name, text in texts:
+            pos, line, nth = 0, 1, {}
+            for x in MARK.finditer(text):
+                line += text.count("\n", pos, x.start())
+                pos = x.start()
+                k = ((x.group(1) or x.group(3)).lower(), x.group(2) or x.group(4))
+                nth[k] = nth.get(k, 0) + 1
+                k += (nth[k],)                           # the n-th line with this text: a copy only of an earlier n-th
+                if k not in seen:
+                    seen.add(k)
+                    out.append({"file": name, "line": line, "level": k[0], "text": k[1]})
+    return out
 
 
 def keys_written(out, keys):

@@ -1,5 +1,6 @@
 """Exports: Excel summary of a backup, the CLI script file, and a printable migration report (HTML)."""
 import csv, datetime, html as H, io, json, re
+import model
 
 
 def _j(v):
@@ -46,7 +47,6 @@ SHEETS = [
 def workbook(s):
     try:
         from openpyxl import Workbook
-        from openpyxl.styles import Alignment, Font, PatternFill
     except ImportError:
         return None
     wb = Workbook()
@@ -57,24 +57,59 @@ def workbook(s):
     for r in rows:
         ws.append(list(r))
     ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 22, 40
-    head = PatternFill("solid", fgColor="1F4E78")
     for title, key, cols in SHEETS:
         data = s.get(key) or []
-        ws = wb.create_sheet(title[:31])
-        ws.append([c for _, c in cols])
-        for cell in ws[1]:
-            cell.font, cell.fill = Font(bold=True, color="FFFFFF"), head
-        for d in data:
-            ws.append([_j(d.get(k)) for k, _ in cols])
-        for i, (k, c) in enumerate(cols, 1):
-            w = max([len(c)] + [len(str(_j(d.get(k)))) for d in data[:300]]) + 2
-            ws.column_dimensions[ws.cell(1, i).column_letter].width = min(max(w, 6), 60)
-        for row in ws.iter_rows(min_row=2):
-            for cell in row:
-                cell.alignment = Alignment(vertical="top", wrap_text=True)
-        ws.freeze_panes = "A2"
-        if data:
-            ws.auto_filter.ref = ws.dimensions
+        _sheet(wb.create_sheet(title[:31]), [c for _, c in cols], [[d.get(k) for k, _ in cols] for d in data])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _sheet(ws, head, rows):
+    """Header row (white on blue), rows made safe for Excel, sized columns, frozen header, filter."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    ws.append(list(head))
+    for cell in ws[1]:
+        cell.font, cell.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F4E78")
+    for r in rows:
+        ws.append([_j(x) for x in r])
+    for i, c in enumerate(head, 1):
+        w = max([len(c)] + [len(str(_j(r[i - 1]))) for r in rows[:300]]) + 2
+        ws.column_dimensions[ws.cell(1, i).column_letter].width = min(max(w, 6), 60)
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+    ws.freeze_panes = "A2"
+    if rows:
+        ws.auto_filter.ref = ws.dimensions
+
+
+FINDINGS = ("shadowed", "redundant", "disabled", "expired", "overlap", "mergeable", "empty")
+
+
+def analysis_workbook(an, m):
+    """F9 rule analysis: Summary (count per finding) and Detail (one row per finding, groups expanded to members)."""
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        return None
+    wb = Workbook()
+    cnt = an.get("counts") or {}
+    _sheet(wb.active, ("Finding", "Count"), [(k, cnt.get(k, 0)) for k in FINDINGS] +
+           [("rules in the source", cnt.get("rules_total", 0)), ("rules analysed", cnt.get("rules_analyzed", 0)),
+            ("limited", "yes" if cnt.get("limited") else "no"), ("note", CAVEAT)])
+    wb.active.title = "Summary"
+    rules = {str(r["id"]): r for r in m.get("rules") or []}
+    ag, sg = {g["name"]: g for g in m.get("addr_groups") or []}, {g["name"]: g for g in m.get("svc_groups") or []}
+    flat = lambda names, groups: " ".join(dict.fromkeys(y for x in names or [] for y in model.flatten(x, groups)))
+    rows = []
+    for f in an.get("rules") or []:
+        r = rules.get(f["rule"]) or {}
+        rows.append((f["rule"], f["rule_name"], f["type"], f["base"], f["why"], r.get("action", ""),
+                     "yes" if r.get("enabled", True) else "no", " ".join(r.get("src_if") or []), " ".join(r.get("dst_if") or []),
+                     flat(r.get("src"), ag), flat(r.get("dst"), ag), flat(r.get("services"), sg)))
+    _sheet(wb.create_sheet("Detail"), ("Rule", "Name", "Finding", "Base rule", "Why", "Action", "Enabled", "From", "To",
+                                       "Source", "Destination", "Services"), rows)
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -248,6 +283,12 @@ def sections(c):
     if c.get("ifmap"):
         out.append("<h2>Interface mapping</h2>" + _tbl(("Source", "Target", "Zone"),
                    [(k, v.get("port") or "left out", v.get("zone") or "") for k, v in c["ifmap"].items()], (0, 1)))
+        zc = {}
+        for k, v in c["ifmap"].items():                  # zones made by Auto-create zones (UI flag)
+            if v.get("auto_zone") and v.get("zone") and v.get("port"):
+                zc.setdefault(v["zone"], []).append(f"{v['port']} ({k})")
+        if zc:
+            out.append(f"<h2>Zones created ({len(zc)})</h2>" + _tbl(("Zone", "Members"), [(z, ", ".join(m)) for z, m in zc.items()], (0,)))
     rn = [(k, a, b) for k, d in (c.get("renames") or {}).items() for a, b in d.items()]
     if rn or c["kind"] == "post":
         out.append(f"<h2>Renamed objects ({len(rn)})</h2>" + _tbl(("Kind", "Old", "New"), rn, (1, 2)))

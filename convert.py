@@ -487,13 +487,18 @@ def suggest(src, tgt):
 # ---- conversion -------------------------------------------------------------------
 class Report:
     def __init__(self):
-        self.issues, self.changes = [], []
+        self.issues, self.changes, self.rows = [], [], []
 
     def add(self, level, area, msg, fix=""):
         self.issues.append({"level": level, "area": area, "msg": msg, "fix": fix})
 
     def change(self, where, field, old, new):
         self.changes.append({"where": where, "field": field, "old": old, "new": new})
+
+    def row(self, kind, name, status, reason, action="", target=""):
+        """Ledger row (docs/features-api.md) for one entry the engine dropped or changed."""
+        self.rows.append({"kind": kind, "name": str(name), "status": status, "reason": reason, "action": action,
+                          "target": target, "line": None})
 
 
 def _detach(node):
@@ -573,6 +578,7 @@ def remap(root, M, rep):
             _detach(ed)
             area = "Policies" if "policy" in cpath(ed.parent) else "Interfaces"
             rep.add("error", area, f"Removed {lbl}: {why}.", "Map that port on the Interfaces step, or accept that this entry is not migrated.")
+            rep.row(kind_of(cpath(ed.parent)), ed.name, "skipped", f"removed: {why}", "Map that port, or accept it is not migrated.")
     if gone_members:                                   # SD-WAN rules and health checks point at member numbers
         for sd in [n for n in root.walk() if n.kind == "config" and cpath(n) in ("system sdwan", "system virtual-wan-link")]:
             for sub, key in (("service", "priority-members"), ("health-check", "members"), ("service", "sla"), ("neighbor", "member")):
@@ -588,6 +594,7 @@ def remap(root, M, rep):
                     elif sub == "service":
                         _detach(e)
                         rep.add("error", "SD-WAN", f"Removed SD-WAN rule {e.name} \"{e.get1('name')}\": all its members were removed.", "Map the ports of its SD-WAN members.")
+                        rep.row("other", f"SD-WAN rule {e.name}", "skipped", "all its members were removed", "Map the ports of its SD-WAN members.")
                     else:
                         e.remove_line(key)
                         rep.add("warn", "SD-WAN", f"SD-WAN {sub} {e.name}: no members left in {key}.")
@@ -633,6 +640,7 @@ def rebuild_interfaces(out, tgt, F, rep):
             if si and si != ts and si != "auto":
                 e.remove_line("speed")
                 rep.add("info", "Interfaces", f"{te.name}: dropped 'speed {si}' from {s} (the new port runs {ts or 'auto'}). Set it again if the link needs it.")
+                rep.change(f"system interface {te.name}", "speed", si, "(removed)")
             for k in HW_KEYS:                             # the new port's own hardware settings win
                 tv = te.get(k)
                 if tv:
@@ -660,6 +668,8 @@ def rebuild_interfaces(out, tgt, F, rep):
         if e.name in tgt_by_name and tgt_by_name[e.name].get1("type") == "physical":
             rep.add("error", "Interfaces", f"Old logical interface {e.name} has the same name as a physical port on the new model.",
                     "Rename it on the old box first, or leave it out.")
+            rep.row("interface", e.name, "manual", "same name as a physical port on the new model: not written",
+                    "Rename it on the old box first.")
             continue
         te = tgt_by_name.get(e.name)
         if te is not None and e.get1("type") == te.get1("type") and not e.get("member") and te.get("member"):
@@ -706,6 +716,8 @@ def rebuild_switches(out, tgt, rep, F=None):
             _detach(i)
             rep.add("warn", "Interfaces", f"Removed hardware switch interface {i.name}: the new model has no free switch ports for it.",
                     "Use a software switch or a single port instead.")
+            rep.row("interface", i.name, "skipped", "hardware switch removed: the new model has no free switch ports for it",
+                    "Use a software switch or a single port instead.")
     for vs in out.entries("system virtual-switch"):
         if sw and vs.get1("physical-switch") and vs.get1("physical-switch") != sw:
             vs.set("physical-switch", [sw])
@@ -742,6 +754,7 @@ def swap_hardware(out, tgt, rep):
     for name in HARDWARE_BLOCKS:
         for t in out.tables(name):
             _detach(t)
+            rep.change(name, "settings", "old model's", "new model's" if tgt.table(name) else "(removed: not on the new model)")
         src = tgt.table(name)
         if src is None:
             continue
@@ -795,6 +808,7 @@ def version_rules(out, src_ver, tgt_ver, rep):
             else:
                 g.remove_line("timezone")
                 rep.add("warn", "System", f"Time zone {tz} could not be translated to the 7.4 name; removed. Set it on the new box.")
+                rep.change("system global", "timezone", tz, "(removed)")
         if g.get1("dst") and vnum(tgt_ver) >= vnum("7.2.1"):
             g.remove_line("dst")
             rep.change("system global", "dst", "set", "(removed; 7.2.1+ follows the time zone)")
@@ -816,9 +830,14 @@ def version_rules(out, src_ver, tgt_ver, rep):
                     e.remove_line("dlp-sensor")
                     rep.add("warn", "Policies", f"{name} {e.name}: DLP sensor '{d}' removed (DLP was rebuilt in 7.2 as 'dlp profile').",
                             "Create a DLP profile on the new box and add it to this policy.")
+                    rep.row(kind_of(name), e.name, "partial", f"DLP sensor '{d}' removed (7.2+ uses 'dlp profile')",
+                            "Create a DLP profile on the new box and add it to this policy.")
         for t in out.tables("dlp sensor"):
             _detach(t)
             rep.add("info", "Profiles", f"Old-style 'dlp sensor' objects ({len(t.edits())}) left out: 7.2+ uses a different DLP design.")
+            for e in t.edits():
+                rep.row("other", f"dlp sensor {e.name}", "unsupported", "7.2+ has no 'dlp sensor' (rebuilt as 'dlp profile')",
+                        "Create a DLP profile on the new box.")
     if vnum(tgt_ver) >= vnum("7.4.0") and vnum(src_ver) < vnum("7.4.0"):
         ls = out.table("log setting")
         if ls and ls.get1("log-invalid-packet"):
@@ -850,6 +869,7 @@ def version_rules(out, src_ver, tgt_ver, rep):
             dropped[(p, n.key)] += 1
     for (p, k), c in sorted(dropped.items()):
         rep.add("info", "Firmware", f"{p}: removed 'set {k}' ({plural(c, 'line')}); FortiOS {tgt_ver} no longer has it.")
+        rep.change(p, k, plural(c, "line"), f"(removed: not in FortiOS {tgt_ver})")
 
 
 def apply_global(out, tgt, opts, rep):
@@ -945,8 +965,222 @@ def check(out, tgt_ports, rep, tgt=None):
                 "It may be a built-in object of the new box; otherwise create it before loading.")
 
 
+# ---- options (F7, F11; docs/features-api.md) ----------------------------------------------------------------
+# skip_sections -> tables. The CLI scripts leave out every table listed; files A and B only the SAFE ones (never
+# system or hardware tables, nor local-in / DoS policies, which protect the box). A table something else still uses
+# stays everywhere, with a note, so nothing points at a missing object.
+SECTION_TABLES = {"interfaces": ("system interface", "system zone", "system virtual-switch", "system switch-interface",
+                                 "system virtual-wire-pair"),
+                  "routes": ("router ", "system sdwan", "system virtual-wan-link"),
+                  "objects": ("firewall address", "firewall addrgrp", "firewall service ", "firewall schedule ",
+                              "firewall wildcard-fqdn", "firewall multicast-address"),
+                  "rules": ("firewall policy", "firewall local-in-policy", "firewall shaping-policy", "firewall proxy-policy",
+                            "firewall DoS-policy", "firewall multicast-policy"),
+                  "nat": ("firewall vip", "firewall ippool", "firewall central-snat-map"), "vpn": ("vpn ",), "users": ("user ",),
+                  "dhcp": ("system dhcp ",)}
+SAFE_AB = {"router static", "router static6", "router policy", "router policy6",
+           "firewall address", "firewall address6", "firewall addrgrp", "firewall addrgrp6", "firewall service custom",
+           "firewall service group", "firewall schedule onetime", "firewall schedule recurring", "firewall schedule group",
+           "firewall wildcard-fqdn custom", "firewall wildcard-fqdn group", "firewall multicast-address",
+           "firewall policy", "firewall policy6", "firewall shaping-policy", "firewall proxy-policy", "firewall multicast-policy",
+           "firewall vip", "firewall vip6", "firewall vipgrp", "firewall ippool", "firewall ippool6", "firewall central-snat-map",
+           "vpn ipsec phase1-interface", "vpn ipsec phase2-interface", "vpn ipsec phase1", "vpn ipsec phase2",
+           "vpn ssl web portal", "vpn ssl settings", "user local", "user group", "user ldap", "user radius", "user tacacs+",
+           "user fsso", "user peer", "user peergrp", "user saml", "system dhcp server"}
+SECTION_LABEL = {"interfaces": "interfaces & zones", "routes": "routes", "objects": "addresses & services", "rules": "firewall rules",
+                 "nat": "NAT", "vpn": "VPN", "users": "users & groups", "dhcp": "DHCP"}
+OBJ_TABLES = ("firewall address", "firewall addrgrp", "firewall service custom", "firewall service group",
+              "firewall schedule onetime", "firewall schedule recurring", "firewall schedule group")   # discard_unref
+KINDS = (("firewall policy", "rule"), ("system interface", "interface"), ("system zone", "zone"), ("router static", "route"),
+         ("firewall addrgrp", "addr_group"), ("firewall address", "address"), ("firewall service group", "svc_group"),
+         ("firewall service", "service"), ("firewall schedule", "schedule"), ("firewall vip", "nat"), ("firewall ippool", "ippool"),
+         ("vpn ", "vpn"), ("user ", "user"), ("system dhcp", "dhcp"))
+QUIET = {"comment", "comments", "description", "name", "alias", "uuid"}     # free text, never a reference
+
+
+def kind_of(table):
+    return next((k for p, k in KINDS if table.startswith(p)), "other")
+
+
+def _blocks(conf):
+    """Every table-level config block (inside 'config global' / each VDOM too)."""
+    for c in conf.root.children:
+        if c.kind != "config":
+            continue
+        if c.name == "global":
+            yield from (g for g in c.children if g.kind == "config")
+        elif c.name == "vdom":
+            yield from (g for v in c.edits() for g in v.children if g.kind == "config")
+        else:
+            yield c
+
+
+def _used(conf, skip):
+    """Names the config uses outside the nodes in skip (ids): every set/append value except free text, plus tunnel
+    interfaces and port-list entries. Over-counts on purpose: a name that only looks used is kept, never left dangling."""
+    out, todo = set(), [conf.root]
+    while todo:
+        n = todo.pop()
+        if id(n) in skip:
+            continue
+        if n.kind == "line":
+            if n.cmd in ("set", "append") and n.key not in QUIET:
+                out.update(v for v, _ in n.vals)
+            continue
+        if n.kind == "edit" and (cpath(n.parent) in INTF_TABLES or (n.get1("type") == "tunnel" and cpath(n.parent) == "system interface")):
+            out.add(n.name)
+        todo += n.children
+    return out
+
+
+def _names(node):
+    """Names a table defines (nested ones too, e.g. SD-WAN zones); numbered entries ('edit 5') are not referenced by name."""
+    return {n.name for n in node.walk() if n.kind == "edit" and (n.quoted or not n.name.isdigit())}
+
+
+def section_of(table, skip):
+    return next((k for k in skip for p in SECTION_TABLES.get(k, ()) if table == p.strip() or table.startswith(p)), None)
+
+
+PHASE2 = {"vpn ipsec phase2-interface": "vpn ipsec phase1-interface", "vpn ipsec phase2": "vpn ipsec phase1"}
+
+
+def skipped_tables(out, tgt, skip, rep):
+    """skip_sections -> ({table: section} left out whole, [(table, entry)] left out one by one, {(table, name)} of the
+    new box's own entries). SAFE_AB tables with entries go entry by entry: an entry something carried over still uses
+    stays (and so does what it uses), a tunnel's phase 2 stays with its phase 1; one note per table. Entries the new box
+    has itself (factory objects) stay in files A and B and are left out of the CLI. The other tables (CLI only, or
+    settings without entries) stay or go whole, as before."""
+    tabs = {}
+    for b in _blocks(out):
+        sec = section_of(b.name, skip)
+        if sec:
+            tabs.setdefault(b.name, (sec, []))[1].append(b)
+    each = {t for t, (_, bs) in tabs.items() if t in SAFE_AB and any(b.edits() for b in bs)}
+    whole = {t: v for t, v in tabs.items() if t not in each}
+    names = {t: set().union(*map(_names, bs)) for t, (_, bs) in whole.items()}
+    cand, own = {}, set()
+    for t in each:
+        fac = {e.name for e in tgt.entries(t) if e.quoted or not e.name.isdigit()} | BUILTIN    # named: 'edit 1' is no name
+        own |= {(t, e.name) for b in tabs[t][1] for e in b.edits() if e.name in fac}
+        cand.update({id(e): (t, e) for b in tabs[t][1] for e in b.edits() if e.name not in fac})
+    kept = {}
+    while True:
+        used = _used(out, set(cand) | {id(b) for _, bs in whole.values() for b in bs})
+        p1 = {(t, e.name) for t in PHASE2.values() for e in out.entries(t) if id(e) not in cand}
+        hit = [k for k, (t, e) in cand.items() if (e.quoted or not e.name.isdigit()) and e.name in used
+               or t in PHASE2 and (PHASE2[t], e.get1("phase1name")) in p1]
+        hitw = {t: sorted(names[t] & used) for t in whole if names[t] & used}
+        if not hit and not hitw:
+            break
+        for k in hit:                                  # kept: something carried over uses it (or its phase 1 stays)
+            t, e = cand.pop(k)
+            kept.setdefault(t, []).append(e.name)
+        for t, n in hitw.items():
+            kept[t] = n
+            del whole[t]
+    for t, n in kept.items():
+        left = sum(1 for x, _ in cand.values() if x == t)
+        rep.add("warn", "Options", f"{t} is carried over although {SECTION_LABEL[tabs[t][0]]} is unticked: {_few(n)} still in use"
+                + (f"; {left} other entr{'y is' if left == 1 else 'ies are'} left out." if left else "."), "Untick what uses it as well, or keep it.")
+    return {t: s for t, (s, _) in whole.items()}, list(cand.values()), own
+
+
+def unreferenced(out, tgt, keep=()):
+    """[(table, entry)] of OBJ_TABLES that nothing uses, directly or through a used group. Factory objects (in the new
+    box's own file, or built in) count as used; keep: {(kind, name)} forced in, with everything they use."""
+    cand = {}
+    for t in OBJ_TABLES:
+        fac = {e.name for e in tgt.entries(t)} | BUILTIN
+        for e in out.entries(t):
+            if e.name not in fac and (kind_of(t), e.name) not in keep:
+                cand[id(e)] = (t, e)
+    while cand:
+        used = _used(out, set(cand))
+        hit = [k for k, (_, e) in cand.items() if e.name in used]
+        if not hit:
+            break
+        for k in hit:
+            del cand[k]
+    return list(cand.values())
+
+
+def renumber(conf, start, rep):
+    """Policy ids start, start+1, ... in the file's order (nothing else in FortiOS refers to a policy by its id)."""
+    for t in conf.tables("firewall policy"):
+        es = t.edits()
+        if start + len(es) - 1 > 4294967294:
+            rep.add("error", "Options", f"First policy id {start} leaves no room for {len(es)} policies; ids kept.")
+            continue
+        for i, e in enumerate(es):
+            new = str(start + i)
+            if e.name != new:
+                rep.row("rule", e.name, "changed", f"policy id {e.name} -> {new} (file B and CLI)", target=new)
+                e.name, e.raw, e.quoted = new, None, False
+
+
+def apply_options(results, tgt, opts, rep):
+    """skip_sections, discard_unref and policy_index_start on both result trees (ids: file B / CLI only).
+    -> (tables left out of the CLI scripts, {(table, name)} the CLI leaves to the new box). keep_names needs nothing here: FortiGate to FortiGate keeps every name."""
+    out = results["target"]
+    skip = opts.get("skip_sections") or []
+    drop, gone, own = skipped_tables(out, tgt, skip, rep)
+    for t, sec in drop.items():
+        why = f"not selected ({SECTION_LABEL[sec]} unticked)"
+        if t not in SAFE_AB:
+            rep.row("other", t, "skipped", why + ": left out of the CLI scripts only; files A and B keep it (the box needs it)")
+            continue
+        es = out.entries(t)
+        for e in es:
+            rep.row(kind_of(t), e.name, "skipped", why + "; files A and B too")
+        if not es:
+            rep.row("other", t, "skipped", why + "; files A and B too")
+        for res in results.values():
+            for b in res.tables(t):
+                _detach(b)
+    for t in dict.fromkeys(t for t, _ in gone):        # entry by entry: what nothing carried over uses
+        names = {e.name for x, e in gone if x == t}
+        for n in names:
+            rep.row(kind_of(t), n, "skipped", f"not selected ({SECTION_LABEL[section_of(t, skip)]} unticked); files A and B too")
+        for res in results.values():
+            for b in res.tables(t):
+                for e in b.edits():
+                    if e.name in names:
+                        _detach(e)
+                if not b.edits():                        # nothing left: the table goes, as when it is left out whole
+                    _detach(b)
+        if not out.tables(t):
+            drop[t] = section_of(t, skip)
+    if opts.get("discard_unref"):
+        gone = unreferenced(out, tgt, {tuple(x) for x in opts.get("force_keep") or []})
+        for t, e in gone:
+            rep.row(kind_of(t), e.name, "skipped", "not referenced", "Move it to carried if it is needed.")
+        for res in results.values():
+            for t in {t for t, _ in gone}:
+                names = {e.name for x, e in gone if x == t}
+                for e in res.entries(t):
+                    if e.name in names:
+                        _detach(e)
+    start = int(opts.get("policy_index_start") or 1)
+    if start > 1:                                      # 1 (the default) keeps the old ids
+        renumber(out, start, rep)
+    absent = {t for t in PREP_TABLES if section_of(t, opts.get("skip_sections") or []) and not out.tables(t)}
+    return {**drop, **dict.fromkeys(absent, "")}, own  # the CLI also leaves the new box's own entries there alone
+
+
+def ledger(m, rep):
+    """Every entry the engine dropped or changed; the rest of the file is copied as it is."""
+    row = lambda k, n, st, why, tgt="": {"kind": k, "name": n, "status": st, "reason": why, "action": "", "target": tgt, "line": None}
+    out = [row("interface", a, "changed" if b else "skipped", f"port {a} -> {b}" if b else "left out in the port map", b)
+           for a, b in m.items()]
+    out += [row(kind_of(c["where"]), c["where"], "changed", f"{c['field']}: {c['old']} -> {c['new']}")   # the entry is still carried
+            for c in rep.changes]
+    return out + rep.rows
+
+
 def convert(src_text, tgt_text, mapping, opts=None):
-    """mapping: {old physical port: new port or "" to leave it out}. opts: header ('source'|'target'), hostname."""
+    """mapping: {old physical port: new port or "" to leave it out}. opts: header ('source'|'target'), hostname,
+    skip_sections, discard_unref, force_keep [[kind, name]], policy_index_start (see apply_options)."""
     opts = opts or {}
     src, tgt = load(src_text, "source"), load(tgt_text, "target")
     rep = Report()
@@ -989,6 +1223,7 @@ def convert(src_text, tgt_text, mapping, opts=None):
             version_rules(out, sv, tv, r)
         set_header(out, tgt, mode, r)
         results[mode] = out
+    drop, own = apply_options(results, tgt, opts, rep)
     out = results["target"]
     check(out, tp, rep, tgt)
     lock_out(out, tgt, rep, F)
@@ -1004,9 +1239,11 @@ def convert(src_text, tgt_text, mapping, opts=None):
     mode = opts.get("header", "source")
     conf_text = fgt.write(results[mode].root)
     alt_text = fgt.write(results["target" if mode == "source" else "source"].root)
+    m = {s: (t if t else "") for s, t in M.items()}
     return {"conf": conf_text, "conf_alt": alt_text, "mode": mode, "header": results[mode].head,
-            "cli": cli_sections(results["target"], tgt, opts, sv), "issues": dedupe(rep.issues), "changes": rep.changes,
-            "map": {s: (t if t else "") for s, t in M.items()}, "src": src.head, "tgt": tgt.head}
+            "cli": [c for c in cli_sections(results["target"], tgt, opts, sv, drop, own) if c["id"] not in drop],
+            "issues": dedupe(rep.issues), "changes": rep.changes, "map": m, "src": src.head, "tgt": tgt.head,
+            "ledger": ledger(m, rep)}
 
 
 def dedupe(issues):
@@ -1124,16 +1361,17 @@ def covered(node, base, exact=False):
     return True
 
 
-def cli_sections(out, tgt, opts, sv=""):
+def cli_sections(out, tgt, opts, sv="", drop=(), own=()):
     """Copy-paste CLI blocks for a new box that runs its factory/baseline config.
     Entries the new box already has are left out; entries it has in another form are made to match the old box.
-    Order: certificates, then FortiOS's own order (dependencies first)."""
+    Order: certificates, then FortiOS's own order (dependencies first). drop: tables not carried (the new box's own
+    entries there are left alone). own: {(table, name)} of unticked sections the new box keeps as its own."""
     SV["v"] = sv
     sections = []
     tgt_tabs = {c.name: c for c in tgt.root.children if c.kind == "config"}
     if out.multivdom:
         return sections                                    # multi-VDOM: use file A or B (explained in the review)
-    prep = prep_section(out, tgt)
+    prep = prep_section(out, tgt, drop)
     if prep:
         sections.append(prep)
     blocks = [c for c in out.root.children if c.kind == "config"]
@@ -1156,7 +1394,7 @@ def cli_sections(out, tgt, opts, sv=""):
                 if b is not None and name in OWN_CERTS:     # the new box's own certificates and keys stay its own
                     same += 1
                     continue
-                if covered(e, b):                          # factory object the old box left as it was
+                if covered(e, b) or (name, e.name) in own:     # factory object the old box left as it was / unticked
                     same += 1
                     continue
                 keep.append((e, b))
@@ -1277,9 +1515,12 @@ def settings_cli(blk, base):
 KEEP_EXTRA = ("system global",)
 
 
-def prep_section(out, tgt):
+PREP_TABLES = ("firewall policy", "system dhcp server", "router static", "firewall vip", "firewall ippool")
+
+
+def prep_section(out, tgt, drop=()):
     """Before anything else: free the new box's ports from its factory switch/zones so they can be used on their own,
-    and remove factory DHCP servers / policies / routes that the old box does not have."""
+    and remove factory DHCP servers / policies / routes that the old box does not have (not in tables left out)."""
     lines = []
     want = {}
     for vs in out.entries("system virtual-switch"):
@@ -1299,7 +1540,9 @@ def prep_section(out, tgt):
             lines += [f"            delete {fgt.quote(x)}\n" for x in rm]
             lines.append("        end\n    next\nend\n")
     fac = []
-    for name in ("firewall policy", "system dhcp server", "router static", "firewall vip", "firewall ippool"):
+    for name in PREP_TABLES:
+        if name in drop:
+            continue
         mine = {e.name for e in out.entries(name)}
         theirs = [e for e in tgt.entries(name) if e.name not in mine]
         if theirs:

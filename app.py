@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, convert, report, sanitize, migrate, model, support
 
 APP = "Ark"
-VERSION = "2026.12.03.02"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.03.04"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
@@ -77,6 +77,11 @@ class H(BaseHTTPRequestHandler):
         data = text if isinstance(text, bytes) else text.encode("utf-8")
         disp = f"attachment; filename=\"{safe_name(name)}\"; filename*=UTF-8''{quote(name)}"
         self.send(data, ctype=ctype, extra=(("Content-Disposition", disp),))
+
+    def xlsx(self, data, name):
+        if data is None:
+            return self.send({"error": "Excel export needs the openpyxl package"}, 500)
+        return self.file(data, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
     def local(self):
         """Only this PC, and only pages served by this app (stops other web pages and DNS tricks)."""
@@ -157,10 +162,11 @@ class H(BaseHTTPRequestHandler):
         if what in ("report.json", "ledger.csv", "all.zip", "vpn-keys.csv") or (what == "report.html" and q.get("kind")):
             return self.feature_download(what, q)
         if what == "summary.xlsx" and src is not None:
-            data = report.workbook(convert.summary(src))
-            if data is None:
-                return self.send({"error": "Excel export needs the openpyxl package"}, 500)
-            return self.file(data, f"{host} summary.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            return self.xlsx(report.workbook(convert.summary(src)), f"{host} summary.xlsx")
+        if what == "analysis.xlsx":                     # F9: any source vendor
+            m = source_model()
+            return self.xlsx(report.analysis_workbook(analysis(), m),
+                             f"{host if src is not None else m.get('hostname') or 'firewall'} rule analysis.xlsx")
         if r is None:
             return self.send({"error": "convert first"}, 400)
         tm, tv = r["tgt"]["model"], r["tgt"]["version"]
@@ -246,6 +252,9 @@ class H(BaseHTTPRequestHandler):
                 c = convert.load(decode(data), name)
                 STATE.update(tgt=c)
                 out = {"vendor": vendor, "target": target_payload(c)}
+                if STATE["src"] is not None and STATE["merge_hist"]:   # FGT -> FGT engine copies the file: merges cannot apply
+                    out["merges_undone"] = len(STATE["merge_hist"])
+                    STATE.update(merge_hist=[], src_model=None)       # the model is read again, unmerged, when needed
                 if STATE["src"] is not None:
                     out["ports"] = ports_payload()
                 return self.send(out)
@@ -262,15 +271,18 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/mapinfo":                  # cross-vendor: what the port-mapping page needs
             m = source_model()
             tg = generic_target() if STATE["tgt"] is None else dict(target_payload(STATE["tgt"]), vendor="fortigate")
-            keys, secs = migrate.live(STATE["src_vendor"], STATE["tgt_vendor"])
+            keys, secs = migrate.live(STATE["src_vendor"], STATE["tgt_vendor"], engine=False)   # /api/migrate: model path
             return self.send({"rows": migrate.interface_rows(m), "default": migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]]),
                               "target": tg, "zones": migrate.SOPHOS_ZONES, "live": {"options": sorted(keys), "sections": secs}})
         if u.path == "/api/migrate":
             if not STATE["tgt_vendor"]:
                 raise ValueError("Choose the new firewall first.")
             body = json.loads(data or b"{}")
+            if not isinstance(body, dict) or not isinstance(body.get("ifmap") or {}, dict):
+                raise ValueError("ifmap must map interface names to {port, zone}.")
             ifmap = {str(k): {"port": str(v.get("port") or "")[:60], "zone": str(v.get("zone") or "")[:60],
-                              "nameif": str(v.get("nameif") or "")[:48], "level": int(v.get("level") or 0) if str(v.get("level") or "0").lstrip("-").isdigit() else 0}
+                              "nameif": str(v.get("nameif") or "")[:48], "level": int(v.get("level") or 0) if str(v.get("level") or "0").lstrip("-").isdigit() else 0,
+                              **({"auto_zone": True} if v.get("auto_zone") is True else {})}   # zone made by Auto-create zones
                      for k, v in (body.get("ifmap") or {}).items() if isinstance(v, dict)}
             opts = {k: body.get(k) for k in ("hostname", "implicit_permit", "any_mode") if k in body}
             raw = body.get("opts") if body.get("opts") is not None else {}
@@ -346,6 +358,8 @@ class H(BaseHTTPRequestHandler):
             keys = json.loads(data or b"{}").get("keys") or []
             if not isinstance(keys, list) or not all(isinstance(k, list) and len(k) == 2 for k in keys):
                 raise ValueError("keys must be a list of [kind, key].")
+            if not keys:
+                raise ValueError("Tick at least one change to export.")
             known = {(x["kind"], str(x["key"])) for x in cmp.get("diff") or []}
             miss = [f"{k} {v}" for k, v in keys if (k, str(v)) not in known]
             if miss:
@@ -359,10 +373,13 @@ class H(BaseHTTPRequestHandler):
             files = r["files"] + [{"name": "deletions.txt", "kind": "script",
                                    "content": analyze.deletions_text(dels, tv, b.get("hostname", ""))}]
             STATE["delta"] = files
-            note = {"level": "info", "area": "compare", "msg": "Objects the changed items use are written again with "
-                    "their current values; loading them over the existing ones changes nothing."}
+            note = {"level": "info", "area": "compare", "msg": "Only the ticked changes are written. What they use is taken "
+                    "to be on the target already (from the earlier run) and is not written again."}
+            picked = {str(v) for _, v in keys}               # notes and rows about the ticked items (and every error)
+            said = {id(n) for ns in migrate._mentions(r["notes"], picked).values() for n in ns}
             return self.send({"files": [dict(f, url=f"/api/download/{i}?delta=1") for i, f in enumerate(mig_payload(r | {"files": files})["files"])],
-                              "notes": [note] + r["notes"], "deleted": len(dels), "ledger": r["ledger"]})
+                              "notes": [note] + [n for n in r["notes"] if n["level"] == "error" or id(n) in said],
+                              "deleted": len(dels), "ledger": [x for x in r["ledger"] if not x["reason"].startswith("already on the target")]})
         if u.path == "/api/sanitize":                  # nothing is kept: the clean copy goes straight back to the page
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if data[257:262] == b"ustar":              # Sophos export .tar: clean its Entities.xml
@@ -390,11 +407,8 @@ class H(BaseHTTPRequestHandler):
             raw = body.get("opts") if body.get("opts") is not None else {}
             migrate.check(raw)
             co, warn = migrate.applied("fortigate", "fortigate", raw)
-            r = convert.convert(STATE["src"].text, STATE["tgt"].text, mapping, opts)
-            skip = [c for c in r["cli"] if skipped_section(c["id"], co["skip_sections"])]
-            r["cli"] = [c for c in r["cli"] if c not in skip]
+            r = convert.convert(STATE["src"].text, STATE["tgt"].text, mapping, {**co, **opts})
             r["issues"] = [dict(n, fix="") for n in warn] + r["issues"]
-            r["ledger"] = fgt_ledger(r, skip)
             STATE.update(result=r, request={"mapping": mapping, "hostname": opts["hostname"], "opts": co}, conv_opts=co, review=None)
             return self.send(result_payload(r))
         self.send({"error": "not found"}, 404)
@@ -425,15 +439,19 @@ def generic_target():
             "file": "", "generic": True}
 
 
+PREVIEW = 120000          # characters of each output file sent to the page (Copy fetches the whole file when longer)
+
+
 def mig_payload(r):
     files = []
     for f in r["files"]:
         c = f["content"]
-        prev = c[:120000] if isinstance(c, str) else ""
-        files.append({"name": f["name"], "kind": f.get("kind", ""), "size": len(c if isinstance(c, bytes) else c.encode("utf-8")), "preview": prev})
+        prev = c[:PREVIEW] if isinstance(c, str) else ""
+        files.append({"name": f["name"], "kind": f.get("kind", ""), "size": len(c if isinstance(c, bytes) else c.encode("utf-8")),
+                      "preview": prev, **({"truncated": True} if isinstance(c, str) and len(c) > PREVIEW else {})})
     return {"files": files, "notes": r["notes"], "stats": r["stats"], "problems": r["problems"][:200],
             "ledger": r.get("ledger", []), "renames": r.get("renames", {}), "options": r.get("options", {}),
-            "vpn_keys": r.get("vpn_keys", {}), "report_ready": bool(r.get("report_ready"))}
+            "vpn_keys": r.get("vpn_keys", {}), "report_ready": bool(r.get("report_ready")), "marks": r.get("marks", [])[:5000]}
 
 
 def result_payload(r):
@@ -450,7 +468,8 @@ def target_payload(c):
 
 def ports_payload():
     src, tgt = STATE["src"], STATE["tgt"]
-    return {"suggest": convert.suggest(src, tgt), "target": target_payload(tgt)}
+    keys, secs = migrate.live("fortigate", "fortigate")
+    return {"suggest": convert.suggest(src, tgt), "target": target_payload(tgt), "live": {"options": sorted(keys), "sections": secs}}
 
 
 # ---- official-tool features (docs/features-api.md) ------------------------------------------------------
@@ -516,44 +535,13 @@ def vpn_keys(raw):
         if not isinstance(k, str) or not k:
             continue
         t = str(t)[:64]
-        if len(k) < 5 or len(k) > 128 or k != k.strip():
-            raise ValueError(f"VPN key for {t}: 5 to 128 characters, no leading or trailing spaces.")
+        if len(k) < 5 or len(k) > 128 or k != k.strip() or re.search(r"[\x00-\x1f\x7f]", k):
+            raise ValueError(f"VPN key for {t}: 5 to 128 characters, no leading or trailing spaces, no line breaks or "
+                             "control characters.")
         if len(k) < 12:
             warn.append({"level": "warn", "area": "vpn", "msg": f"VPN key for {t} is shorter than 12 characters."})
         keys[t] = k
     return keys, warn
-
-
-SKIP_CLI = {"interfaces": ("system interface", "system zone", "system virtual-switch", "system switch-interface",
-                           "system virtual-wire-pair"),
-            "routes": ("router ", "system sdwan", "system virtual-wan-link"),
-            "objects": ("firewall address", "firewall addrgrp", "firewall service ", "firewall schedule ",
-                        "firewall wildcard-fqdn", "firewall multicast-address"),
-            "rules": ("firewall policy", "firewall local-in-policy", "firewall shaping-policy", "firewall proxy-policy",
-                      "firewall DoS-policy", "firewall multicast-policy"),
-            "nat": ("firewall vip", "firewall ippool", "firewall central-snat-map"), "vpn": ("vpn ",), "users": ("user ",),
-            "dhcp": ("system dhcp ",)}
-
-
-def skipped_section(sid, skip):
-    return any(sid == p.strip() or sid.startswith(p) for k in skip for p in SKIP_CLI.get(k, ()))
-
-
-def fgt_ledger(r, skip):
-    """FortiGate to FortiGate: ledger rows for what the engine changed or dropped (the file is otherwise a full copy)."""
-    kind = lambda w: next((k for p, k in (("firewall policy", "rule"), ("system interface", "interface"), ("system zone", "zone"),
-                                          ("router static", "route"), ("firewall addrgrp", "addr_group"),
-                                          ("firewall address", "address"), ("firewall service group", "svc_group"),
-                                          ("firewall service", "service"), ("vpn ", "vpn")) if w.startswith(p)), "other")
-    row = lambda k, n, st, why, tgt="": {"kind": k, "name": n, "status": st, "reason": why, "action": "", "target": tgt, "line": None}
-    out = [row("interface", a, "changed" if b else "skipped", f"port {a} -> {b}" if b else "left out in the port map", b)
-           for a, b in r["map"].items()]
-    for c in r["changes"]:
-        gone = c["new"] in ("", None) or str(c["new"]).startswith("(removed")
-        out.append(row(kind(c["where"]), c["where"], "skipped" if gone else "changed", f"{c['field']}: {c['old']} -> {c['new']}"))
-    out += [row("other", c["id"], "skipped", "not selected: left out of the CLI scripts only (files A and B are complete)")
-            for c in skip]
-    return out
 
 
 def last_ifmap(m):

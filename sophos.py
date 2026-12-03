@@ -11,7 +11,7 @@ positions, 'Any code' fallback, tar layout). Where the research notes disagree, 
 """
 import io, ipaddress, re, tarfile, time
 import xml.etree.ElementTree as ET
-import model
+import analyze, model, names
 from model import ANY
 
 API_VERSION = "2105.1"          # what Sophos's tool emits (migrate.pl $CONTRACT_BASELINE); imports into later firmware
@@ -582,16 +582,10 @@ class _Reader:
                     (got if y else miss).append(y or x)
                     if y in self.tainted:
                         why.append(f"group '{y}' lost members")
-                if miss:
-                    why.append("unknown " + ", ".join(f"'{x}' ({self.unsup.get(x) or self.why(x)})" for x in miss))
-                    if not got:
-                        r = None
-                        self.note("error", "rules", f"Rule '{n}' not converted: every {key} entry is unknown: "
-                                                    + ", ".join(miss) + "." + _block({"action": act}))
-                        break
+                if miss:                                 # F5: kept disabled; a list with nothing left is written as any
+                    why.append("unknown " + ", ".join(f"'{x}' ({self.unsup.get(x) or self.why(x)})" for x in miss)
+                               + ("" if got else f"; nothing was left in its {key} list, so it is read as any"))
                 r[key] = [ANY] if not got or ANY in got else got
-            if r is None:
-                continue
             ex = pol.find("Exclusions")
             if ex is not None:
                 for key, cont in (("src", "SourceNetworks"), ("dst", "DestinationNetworks")):
@@ -628,6 +622,8 @@ class _Reader:
                 self.note("error", "nat", f"Rule '{n}' carries pre-v18 NAT settings ({', '.join(legacy)}): that NAT is not "
                                           "converted. Re-export from SFOS v18 or later, or add the NAT by hand.")
             if why:
+                if r["enabled"]:                         # writers say why, not "disabled in the source"
+                    r["disabled_why"] = "; ".join(why)
                 r["enabled"] = False
                 self.note("error", "rules", f"Rule '{n}' read DISABLED: " + "; ".join(why) + "." + _block(r))
             m["rules"].append(r)
@@ -786,16 +782,35 @@ def _lst(container, item, names):
     return E(container, [E(item, x) for x in names]) if names else None
 
 
+OPTIONS = {"iface_disabled", "keep_names", "nat_mode", "skip:interfaces", "skip:objects"}   # what write() honours (migrate.live)
+LEVEL = {"manual": "Error", "unsupported": "Error", "disabled": "Error", "partial": "Warning", "changed": "Warning"}
+EXISTS = "already on the target (compare delta): not written again"
+
+
 def write(m, opts=None):
     return _Writer(m, opts or {}).run()
+
+
+def _comment(level, text):
+    """F12 '<!-- Ark: Error: ... -->' (an XML comment may not hold '--' or end in '-'; the importer ignores comments)."""
+    return ET.Comment(" " + re.sub(r"-(?=-)", "- ", f"Ark: {level}: {text}".replace("\n", " ")) + " ")
+
+
+def _desc(ref, why, comment):
+    """Rule Description, max 255: the source rule reference is never cut; the source comment is trimmed first."""
+    head = f"Ark: {why} [from {ref}]" if why else f"Ark from {ref}"
+    if len(head) > 255:
+        head = f"Ark: {why[:max(0, 239 - len(ref))]}... [from {ref}]"
+    return (head + (f": {comment}" if comment else ""))[:255]
 
 
 class _Writer:
     def __init__(self, m, opts):
         self.m, self.opts = m, opts
         self.ifmap = {k: v for k, v in (opts.get("ifmap") or {}).items() if v and str(v.get("port") or "").strip()}
-        self.notes, self.renames = [], []
+        self.notes, self.renames, self.rn, self.ledger = [], [], {}, []   # rn: F3 {kind: {old: new}}; ledger: F1 rows
         self.out = {t: [] for t in ORDER}
+        self.tail = []                # F12 comments after the last entity (IPsec: no entity is written)
         self.taken = {"net": set(RESERVED_NET), "svc": set(RESERVED_SVC), "rule": set(), "nat": set(), "zone": set()}
         self.host_type = {}           # Sophos network name -> IP | Network | IPRange | FQDN | group
         self.by_ip = {}               # "10.0.0.1" -> existing IPHost name of HostType IP
@@ -804,18 +819,68 @@ class _Writer:
         self.vip = {}                 # NAT name -> (public Sophos names, NAT rule name, port info) (FortiGate-style rules)
         self.real = {}                # real address model name -> [(public names, in_if, NAT rule name, port info)] (ASA)
         self.fwd_warned = set()
-        self.dnat_used, self.dnats = set(), []
+        self.dnat_used, self.dnats, self.dnat_el = set(), [], {}
         self.emitted, self.synth = [], {}
         self.stats = {}
+        self.skip = set(opts.get("skip_sections") or [])
+        self.off = opts.get("iface_disabled") is not False      # F11: imported switched off unless the option says no
+        self.keep = bool(opts.get("keep_names"))
+        self.linked = opts.get("nat_mode") != "safe"
+        self.hush = ""                # why the object in hand is not written (delta: on the box already; section unticked)
+        self.known = set()            # names used but not written: they must exist on the box (check() trusts them)
+        self.gone = {}                # model object -> why it was not written (rule reasons)
+        self.pending = []             # port forwards the rule in hand names by the server port
 
     def note(self, level, area, msg):
         self.notes.append({"level": level, "area": area, "msg": msg})
 
-    def name(self, ns, name, limit):
-        n = model.safe_name(str(name or "").strip().lstrip("#(,") or "obj", limit, self.taken[ns], bad=_BAD)
-        if n != name:
-            self.renames.append(f"{name} -> {n}")
-        return n
+    def name(self, ns, kind, name):
+        """names.fit for Sophos (also no leading '#', '(' or ','); every rename is recorded -> (name, reason or None)."""
+        old = str(name or "")
+        n, why = names.fit("sophos", kind, old.strip().lstrip("#(,"), self.taken[ns])
+        if n == old:
+            return n, None
+        self.renames.append(f"{old} -> {n}")
+        self.rn.setdefault(kind, {})[old] = n
+        return n, f"renamed {old} to {n}: " + (why.split(": ", 1)[1] if why else "leading character or space not allowed")
+
+    def put(self, tag, el):
+        """Add an entity, unless the object in hand is not to be written (its name is then trusted to exist)."""
+        if self.hush:
+            self.known.add(el.findtext("Name") or "")
+        else:
+            self.out[tag].append(el)
+        return el
+
+    def mark(self, tag, level, text, el=None):
+        """F12: an Ark comment just before `el` in its entity list, else where the item would have been."""
+        lst = self.tail if tag == "END" else self.out[tag]
+        k = len(lst) if el is None else len(lst) - 1 if lst and lst[-1] is el else \
+            next((j for j, x in enumerate(lst) if x is el), len(lst))
+        lst.insert(k, _comment(level, text))
+
+    def row(self, kind, name, status, reason="", action="", target="", line=None, tag=None, el=None, who=None, mark=True):
+        """F1 ledger row; with `tag` also the F12 comment. A written object in hand while self.hush is 'skipped'."""
+        if self.hush and status in ("converted", "changed", "partial"):
+            status, reason, action = "skipped", "; ".join(x for x in (self.hush, reason) if x), ""
+        r = {"kind": kind, "name": str(name), "status": status, "reason": reason, "action": action, "target": target,
+             "line": line}
+        self.ledger.append(r)
+        if tag and mark and status in LEVEL:            # a note text used as reason already names the object
+            self.mark(tag, LEVEL[status], reason if f"'{name}'" in reason else f"{kind} {who or repr(str(name))}: "
+                      f"{reason or status}", el)
+        return r
+
+    def lost(self, kind, name, area, level, msg, status="manual", action="Create it on the Sophos box by hand if it is "
+             "still needed.", tag=None, target="", line=None):
+        """An object that is not written: note + ledger row + a comment where it would have been."""
+        self.note(level, area, msg)
+        return self.row(kind, name, status, msg, action, target, line, tag)
+
+    def anyobj(self, src, kind, name):
+        if src:
+            self.row(kind, name, "converted", "the Sophos built-in Any", target="Any")
+        return ANY
 
     def run(self):
         self.interfaces()
@@ -828,13 +893,19 @@ class _Writer:
                 self.note("warn", "nat", f"No firewall rule allows traffic to the public address of DNAT '{n}': the "
                                          "port forward will not pass traffic until a rule allows it (destination = the "
                                          "public address, destination zone = the server's zone).")
+                self.mark("NATRule", "Warning", f"nat '{n}': no firewall rule allows traffic to its public address",
+                          self.dnat_el[n])
         if self.out["NATRule"]:
             self.note("info", "nat", "NAT rules are added at the bottom of the Sophos NAT list in source order. If the box "
                                      "already has masquerade rules (e.g. 'Default SNAT IPv4'), move the imported rules above them.")
+        if self.dnats and not self.linked:
+            self.note("info", "nat", "NAT strategy 'safe': only NAT rules were written. Ark adds no firewall rule for a "
+                                     "port forward; each one passes traffic only where a rule allows its public address and port.")
         self.routes()
-        for v in self.m.get("vpns", []):
-            self.note("warn", "vpn", f"IPsec VPN '{v['name']}' (peer {v.get('peer') or '?'}) was not converted: create it on "
-                                     "the Sophos box by hand (pre-shared keys and certificates are never in backups).")
+        for v in self.m.get("vpns", []):                 # IPsec stays Manual: never written to Sophos
+            self.lost("vpn", v["name"], "vpn", "warn", f"IPsec VPN '{v['name']}' (peer {v.get('peer') or '?'}) was not "
+                      "converted: create it on the Sophos box by hand (pre-shared keys and certificates are never in backups).",
+                      action="Build this IPsec connection on the Sophos box by hand.", tag="END")
         self.shadow()
         if self.renames:
             self.note("info", "names", f"Renamed {len(self.renames)} object(s) to fit Sophos name rules (no commas, "
@@ -843,16 +914,20 @@ class _Writer:
         root = E("Configuration", APIVersion=str(self.opts.get("api_version") or API_VERSION), IPS_CAT_VER="0")
         for t in ORDER:
             root.extend(self.out[t])
+        root.extend(self.tail)
         ET.indent(root, "  ")
         xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
-        for p in check(xml, self.ext_ports):
+        for p in check(xml, self.ext_ports | self.known, self.known):
             self.note("error", "check", "Internal reference check failed (please report): " + p)
         data = xml.encode("utf-8")
-        st = {t: len(v) for t, v in self.out.items()}
+        st = {t: sum(1 for e in v if e.tag == t) for t, v in self.out.items()}
         st.update(self.stats)
+        marks = [{"file": "Entities.xml", "line": k, "level": g.group(1).lower(), "text": g.group(2)}
+                 for k, ln in enumerate(xml.split("\n"), 1) for g in [re.match(r"\s*<!-- Ark: (Error|Warning): (.*) -->$", ln)] if g]
         return {"files": [{"name": "Entities.xml", "content": xml, "kind": "import"},
                           {"name": "sophos-import.tar", "content": tar_bytes(data), "kind": "import"}],
-                "notes": self.notes, "stats": st}
+                "notes": self.notes, "stats": st, "ledger": self.ledger, "renames": self.rn, "marks": marks,
+                "vpn_keys": []}                          # IPsec is never written: no typed key is in the output
 
     # ---- interfaces and zones ----
     def zone_name(self, z):
@@ -869,26 +944,30 @@ class _Writer:
     def interfaces(self):
         by = {i["name"]: i for i in self.m["interfaces"]}
         self.if_zone, self.if_port, owner, zone_type, zmembers, access = {}, {}, {}, {}, {}, []
-        renamed, manual, written, vlan_on = set(), {}, set(), {}     # manual: port -> source iface not created here
-        n_if = 0
+        renamed, manual, written, vlan_on, new_zone = set(), {}, set(), {}, set()     # manual: port -> source iface not created here
+        sel = "not selected (interfaces unticked): it must already exist on the Sophos box" if "interfaces" in self.skip else ""
+        n_on = n_off = 0
         for name, row in self.ifmap.items():
             i = by.get(name)
             port = str(row["port"]).strip()
             if i is None:
                 self.note("warn", "interfaces", f"The interface map names '{name}', which is not in the source config; ignored.")
                 continue
+            self.hush = sel or (EXISTS if i.get("exists") else "")
+            bad = lambda msg: self.lost("interface", name, "interfaces", "error", msg, action="Fix this row of the "
+                                        "interface map.", tag="Interface", target=port)
             if re.search(r"['\"<>#%/\\,]", port) or len(port) > 58:
-                self.note("error", "interfaces", f"Target port name '{port}' (for {name}) is not a valid Sophos interface "
-                                                 "name; the interface and everything on it are left out.")
+                bad(f"Target port name '{port}' (for {name}) is not a valid Sophos interface name; the interface and "
+                    "everything on it are left out.")
                 continue
             if not str(row.get("zone") or "").strip():
-                self.note("error", "interfaces", f"No Sophos zone given for '{name}' (port {port}); the interface and "
-                                                 "everything on it are left out. Pick a zone in the interface map.")
+                bad(f"No Sophos zone given for '{name}' (port {port}); the interface and everything on it are left out. "
+                    "Pick a zone in the interface map.")
                 continue
             zone = self.zone_name(row.get("zone"))
             if zone is None:
-                self.note("error", "interfaces", f"'{row.get('zone')}' cannot be an interface zone on Sophos ({name}); "
-                                                 "the interface and everything on it are left out.")
+                bad(f"'{row.get('zone')}' cannot be an interface zone on Sophos ({name}); the interface and everything on "
+                    "it are left out.")
                 continue
             if zone not in BUILTIN_ZONES.values() and zone != str(row.get("zone")).strip() and zone not in renamed:
                 renamed.add(zone)
@@ -899,8 +978,10 @@ class _Writer:
                     self.note("error", "interfaces", f"Port {port} is mapped from both '{first}' and '{name}' with different "
                                                      f"zones; '{name}' uses zone {self.if_zone[first]}.")
                     zone = self.if_zone[first]
-                self.note("warn", "interfaces", f"Port {port} is mapped from both '{first}' and '{name}'; only the "
-                                                f"address of '{first}' is written.")
+                msg = f"Port {port} is mapped from both '{first}' and '{name}'; only the address of '{first}' is written."
+                self.note("warn", "interfaces", msg)
+                self.row("interface", name, "partial", msg, "Give it its own port, or add its address on the Sophos box.",
+                         port, tag="Interface")
                 self.if_zone[name], self.if_port[name] = zone, port
                 zmembers.setdefault(zone, []).append(name)
                 continue
@@ -909,44 +990,73 @@ class _Writer:
             zmembers.setdefault(zone, []).append(name)
             if zone not in BUILTIN_ZONES.values():
                 zone_type.setdefault(zone, "DMZ" if (i.get("role") or "").lower() == "dmz" else "LAN")
+                if not self.hush:
+                    new_zone.add(zone)
             if i.get("access"):
                 access.append(f"{name}: {' '.join(i['access'])}")
             vm = re.fullmatch(r"(.+)\.(\d{1,4})", port)
             kind = i.get("kind", "physical")
             if kind in ("aggregate", "tunnel", "loopback", "other"):
-                self.note("warn", "interfaces", f"'{name}' ({i.get('description') or kind}) is not created on Sophos: create {port} by hand"
-                          + (f" (members {', '.join(i.get('members') or [])})" if kind == "aggregate" else "")
-                          + (f" with {i['ip']}" if i.get("ip") else "") + f". Rules still use its zone {zone}.")
                 manual[port] = f"'{name}' is a {kind} on the source"
+                if i.get("fortilink"):                   # FortiSwitch control link: nothing to build on Sophos
+                    msg = f"'{name}' is the FortiSwitch link (FortiLink); Sophos has no equivalent, so it is not created."
+                    self.note("info", "interfaces", msg)
+                    self.row("interface", name, "skipped", msg, target=port)
+                elif kind == "loopback":
+                    self.lost("interface", name, "interfaces", "warn", f"'{name}' (loopback) is not created: Sophos has no "
+                              "loopback interface" + (f"; put {i['ip']} on an alias of a port, or use a host object for it"
+                                                      if i.get("ip") else "") + f". Rules still use its zone {zone}.",
+                              tag="Interface", target=port)
+                else:
+                    self.lost("interface", name, "interfaces", "warn", f"'{name}' ({i.get('description') or kind}) is not created "
+                              f"on Sophos: create {port} by hand"
+                              + (f" (members {', '.join(i['members'])})" if kind == "aggregate" and i.get("members") else "")
+                              + (f" with {i['ip']}" if i.get("ip") else "") + f". Rules still use its zone {zone}.",
+                              tag="Interface", target=port)
                 continue
-            ipv4 = self.ipv4(i)
+            down = not self.off and not i.get("enabled", True)      # never switch on what the source had down
+            state = "OFF" if self.off or down else "ON"
+            ipv4, part = self.ipv4(i)
+            chg = []
             if vm or kind == "vlan":
                 parent, vid = (vm.group(1), int(vm.group(2))) if vm else (self.if_port.get(i.get("parent"), ""), i.get("vlan"))
                 if not parent or not vid or not 1 <= int(vid) <= 4094:
-                    self.note("error", "interfaces", f"VLAN '{name}': no parent port or VLAN id for {port}; left out.")
+                    bad(f"VLAN '{name}': no parent port or VLAN id for {port}; left out.")
                     del self.if_port[name], owner[port.lower()]     # routes/NAT on it then get their own note
                     continue
                 hw = f"{parent}.{vid}"
                 if kind == "vlan" and i.get("vlan") and int(i["vlan"]) != int(vid):
                     self.note("warn", "interfaces", f"VLAN '{name}' had tag {i['vlan']} on the source; it becomes tag {vid} ({hw}).")
-                self.out["VLAN"].append(E("VLAN", E("Zone", zone), E("Interface", parent), E("Hardware", hw), E("Name", hw),
-                                          E("InterfaceStatus", "OFF"), E("VLANID", str(vid)), ipv4,
-                                          E("IPv6Configuration", "Disable"), E("IPv6Assignment", "Static"),
-                                          E("Status", "Disabled"), transactionid=""))
+                    chg.append(f"VLAN tag {i['vlan']} becomes {vid}")
+                tag, el = "VLAN", self.put("VLAN", E(
+                    "VLAN", E("Zone", zone), E("Interface", parent), E("Hardware", hw), E("Name", hw),
+                    E("InterfaceStatus", state), E("VLANID", str(vid)), ipv4, E("IPv6Configuration", "Disable"),
+                    E("IPv6Assignment", "Static"), E("Status", "Disabled"), transactionid=""))
                 self.if_port[name] = hw
-                vlan_on.setdefault(parent, []).append(hw)
+                if not self.hush:
+                    vlan_on.setdefault(parent, []).append(hw)
             else:
                 if kind == "vlan":
                     self.note("warn", "interfaces", f"VLAN '{name}' (tag {i.get('vlan')}) is mapped to untagged port {port}.")
-                self.out["Interface"].append(E(
-                    "Interface", E("Hardware", port), E("Name", port), E("InterfaceStatus", "OFF"), E("NetworkZone", zone),
+                    chg.append(f"VLAN (tag {i.get('vlan')}) on untagged port {port}")
+                tag, el = "Interface", self.put("Interface", E(
+                    "Interface", E("Hardware", port), E("Name", port), E("InterfaceStatus", state), E("NetworkZone", zone),
                     ipv4, E("IPv6Configuration", "Disable"), E("IPv6Assignment", "Static"),
                     E("InterfaceSpeed", "Auto Negotiate"), E("AutoNegotiation", "Enable"), E("FEC", "Off"),
                     E("BreakoutMembers", "0"), E("BreakoutSource", ""), E("MTU", "1500"),
                     E("MSS", E("OverrideMSS", "Disable"), E("MSSValue", "1460")), E("Status", "Disabled"),
                     E("MACAddress", "Default"), transactionid=""))
-                written.add(port)
-            n_if += 1
+                if not self.hush:
+                    written.add(port)
+            if not self.hush:
+                n_on, n_off = n_on + (state == "ON"), n_off + (state == "OFF")
+            tgt = self.if_port[name]
+            self.row("interface", name, "partial" if part else "changed" if chg or tgt != name or self.off else "converted",
+                     "; ".join([f"mapped to {tgt}, zone {zone}"] + part + chg + (["imported switched off"] if self.off else [])
+                               + (["down in the source (written OFF)"] if down else [])),
+                     "Check it, then turn it on in Network > Interfaces." if self.off else "Check it on the Sophos box." if part else "",
+                     tgt, tag=tag, el=el, mark=bool(part or chg))
+        self.hush = ""
         self.ext_ports = set(manual)              # ports this file uses but does not create (check() trusts them)
         for parent, vl in vlan_on.items():
             if parent in written:
@@ -957,6 +1067,9 @@ class _Writer:
                          ": it must already exist on the Sophos box") +
                       ", or these VLANs and every route and NAT rule on them fail to import.")
         for z, t in zone_type.items():
+            if z not in new_zone:                 # every member is on the box already / interfaces not selected
+                self.known.add(z)
+                continue
             self.out["Zone"].append(E("Zone", E("Name", z), E("Type", t), E("Description", "Created by Ark migration"),
                                       E("ApplianceAccess", E("AdminServices", E("HTTPS", "Disable"), E("SSH", "Disable")),
                                         E("NetworkServices", E("DNS", "Enable"), E("Ping", "Enable"))), transactionid=""))
@@ -965,10 +1078,14 @@ class _Writer:
         if "WiFi" in zmembers:
             self.note("warn", "zones", "Zone 'WiFi' is assumed to be the built-in wireless zone; its exact name is not "
                                        "confirmed by Sophos documentation. Check it exists on the target before import.")
-        if n_if:
-            self.note("warn", "interfaces", f"{n_if} interface(s)/VLAN(s) are imported switched OFF (as Sophos's own "
+        if n_off and self.off:
+            self.note("warn", "interfaces", f"{n_off} interface(s)/VLAN(s) are imported switched OFF (as Sophos's own "
                                             "migration tool does). Check address and zone, then turn each one on in "
                                             "Network > Interfaces. Changing the port that carries management can lock you out.")
+        elif n_on:
+            self.note("warn", "interfaces", f"{n_on} interface(s)/VLAN(s) are imported switched ON (option): each takes its "
+                                            "address at import. Changing the port that carries management can lock you out."
+                                            + (f" {n_off} that were down on the source stay OFF." if n_off else ""))
         for z, mem in zmembers.items():
             if len(mem) > 1:
                 self.note("warn", "zones", f"Sophos zone {z} holds {', '.join(mem)}, which were separate interfaces on the "
@@ -978,92 +1095,123 @@ class _Writer:
             self.note("info", "interfaces", "Device access (ping/https/ssh...) is set per zone on Sophos and was not "
                                             "converted: " + "; ".join(access) + ".")
         self.zmembers = zmembers
+        for i in self.m["interfaces"]:
+            if i["name"] not in self.ifmap:
+                self.row("interface", i["name"], "skipped", "left out in the port map")
+        for z in self.m["zones"]:
+            got = sorted({self.if_zone[x] for x in z["interfaces"] if x in self.if_zone})
+            self.hush = sel
+            self.row("zone", z["name"], "converted" if got == [z["name"]] else "changed" if got else "skipped",
+                     f"rules use Sophos zone {', '.join(got)} (chosen per interface in the map)" if got else
+                     "no member interface is mapped", target=", ".join(got))
+        self.hush = ""
 
     def ipv4(self, i):
+        """-> (IPv4 elements, [what could not be carried])"""
         mode = i.get("mode", "static")
         if mode == "dhcp":
-            return [E("IPv4Configuration", "Enable"), E("IPv4Assignment", "DHCP")]
+            return [E("IPv4Configuration", "Enable"), E("IPv4Assignment", "DHCP")], []
         if mode == "pppoe":
             self.note("warn", "interfaces", f"'{i['name']}' uses PPPoE: set it up by hand (credentials are not in backups).")
-            return [E("IPv4Configuration", "Disable")]
+            return [E("IPv4Configuration", "Disable")], ["PPPoE not carried: set it up by hand"]
         if i.get("ip"):
             try:
                 ip = ipaddress.IPv4Interface(i["ip"])
                 return [E("IPv4Configuration", "Enable"), E("IPv4Assignment", "Static"), E("IPAddress", str(ip.ip)),
-                        E("Netmask", str(ip.netmask))]
+                        E("Netmask", str(ip.netmask))], []
             except ValueError:
                 self.note("warn", "interfaces", f"'{i['name']}': address '{i['ip']}' is not IPv4; written without an address.")
-        return [E("IPv4Configuration", "Disable")]
+                return [E("IPv4Configuration", "Disable")], [f"address {i['ip']} is not IPv4: written without it"]
+        return [E("IPv4Configuration", "Disable")], []
 
-    # ---- addresses ----
+    # ---- addresses and services ----
+    def objects(self, kind, lst, table, fn):
+        """Write every model object of one kind; F7 'objects' unticked: none (dependants are written disabled);
+        delta: objects already on the box are not written again."""
+        for o in lst:
+            if "objects" in self.skip:
+                table[o["name"]] = None
+                self.gone[o["name"]] = "not selected"
+                self.row(kind, o["name"], "skipped", "not selected (objects unticked)")
+                continue
+            self.hush = EXISTS if o.get("exists") else ""
+            table[o["name"]] = fn(o)
+        self.hush = ""
+
     def addresses(self):
         self.addr = {a["name"]: a for a in self.m["addresses"]}
         self.agroups = {g["name"]: g for g in self.m["addr_groups"]}
-        for a in self.m["addresses"]:
-            self.net[a["name"]] = self.host(a)
-        for g in self.m["addr_groups"]:
-            self.net[g["name"]] = self.addr_group(g)
+        self.objects("address", self.m["addresses"], self.net, lambda a: self.host(a, True))
+        self.objects("addr_group", self.m["addr_groups"], self.net, self.addr_group)
 
-    def host(self, a):
+    def host(self, a, src=False):
+        """Model address -> [Sophos name], ANY or None. src: a source object (ledger row); else made for NAT."""
         t, v = a.get("type"), str(a.get("value") or "").strip()
         nm, desc = a["name"], (a.get("comment") or "")[:255]
+        tag = "FQDNHost" if t == "fqdn" else "IPHost"
         try:
             if t == "any":
-                return ANY
+                return self.anyobj(src, "address", nm)
             if t in ("host", "subnet", "range") and ":" in v:
                 raise ValueError("IPv6 (Ark writes IPv4 only)")
             if t == "subnet":
                 net = ipaddress.IPv4Network(v, strict=False)
                 if net.prefixlen == 0:
-                    return ANY
+                    return self.anyobj(src, "address", nm)
                 if net.prefixlen == 32:
                     t, v = "host", str(net.network_address)
             if t == "host":
                 ip = str(ipaddress.IPv4Address(v.split("/")[0]))
-                s = self.name("net", nm, 60)
-                self.out["IPHost"].append(E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                                            E("IPAddress", ip), E("HostType", "IP"), transactionid=""))
+                s, rn = self.name("net", "address", nm)
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"), E("IPAddress", ip),
+                       E("HostType", "IP"), transactionid="")
                 self.host_type[s] = "IP"
                 self.by_ip.setdefault(ip, s)
             elif t == "subnet":
-                s = self.name("net", nm, 60)
-                self.out["IPHost"].append(E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                                            E("IPAddress", str(net.network_address)), E("Subnet", str(net.netmask)),
-                                            E("HostType", "Network"), transactionid=""))
+                s, rn = self.name("net", "address", nm)
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
+                       E("IPAddress", str(net.network_address)), E("Subnet", str(net.netmask)), E("HostType", "Network"),
+                       transactionid="")
                 self.host_type[s] = "Network"
             elif t == "range":
                 lo, hi = [ipaddress.IPv4Address(x.strip()) for x in v.split("-")]
                 if lo > hi:
                     raise ValueError("start after end")
-                s = self.name("net", nm, 60)
-                self.out["IPHost"].append(E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                                            E("StartIPAddress", str(lo)), E("EndIPAddress", str(hi)), E("HostType", "IPRange"),
-                                            transactionid=""))
+                s, rn = self.name("net", "address", nm)
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"), E("StartIPAddress", str(lo)),
+                       E("EndIPAddress", str(hi)), E("HostType", "IPRange"), transactionid="")
                 self.host_type[s] = "IPRange"
             elif t == "fqdn":
                 if not sfos_fqdn(v):
                     raise ValueError("Sophos accepts only names with at least one dot, labels of letters, digits, '_' "
                                      "and inner '-', and an optional leading '*.'")
-                s = self.name("net", nm, 60)
-                self.out["FQDNHost"].append(E("FQDNHost", E("Name", s), E("Description", desc), E("FQDN", v), transactionid=""))
+                s, rn = self.name("net", "address", nm)
+                el = E("FQDNHost", E("Name", s), E("Description", desc), E("FQDN", v), transactionid="")
                 self.host_type[s] = "FQDN"
             elif t == "geo":
                 raise ValueError("country object (Sophos country groups use their own country names)")
             else:
                 raise ValueError(f"type '{t}' has no Sophos equivalent")
-            return [s]
         except (ValueError, IndexError) as ex:
-            self.note("warn", "addresses", f"Address '{nm}' ({t} {v}) not converted: {ex}.")
+            msg = f"Address '{nm}' ({t} {v}) not converted: {ex}."
+            if not src:
+                self.note("warn", "addresses", msg)
+                return None
+            self.gone[nm] = str(ex)
+            self.lost("address", nm, "addresses", "warn", msg, "unsupported", "Recreate it by hand if it is still needed.",
+                      tag, line=a.get("line"))
             return None
+        self.put(tag, el)
+        if src:
+            self.row("address", nm, "changed" if rn else "converted", rn or "", "", s, a.get("line"), tag, el)
+        return [s]
 
     def addr_group(self, g):
-        ip, fq, miss = [], [], []
-        for leaf in model.flatten(g["name"], self.agroups):
-            if leaf == ANY:
-                return ANY
-            r = self.net.get(leaf) if leaf in self.addr else None
+        nm, ip, fq, miss = g["name"], [], [], []
+        for leaf in model.flatten(nm, self.agroups):
+            r = ANY if leaf == ANY else self.net.get(leaf) if leaf in self.addr else None
             if r == ANY:
-                return ANY
+                return self.anyobj(True, "addr_group", nm)
             if not r:
                 miss.append(leaf)
                 continue
@@ -1071,44 +1219,53 @@ class _Writer:
                 (fq if self.host_type.get(s) == "FQDN" else ip).append(s)
         ip, fq = list(dict.fromkeys(ip)), list(dict.fromkeys(fq))
         if miss:
-            self.tainted.add(g["name"])
-            self.note("warn", "addresses", f"Group '{g['name']}': member(s) {', '.join(miss)} not converted, written without them.")
+            self.tainted.add(nm)
+            self.note("warn", "addresses", f"Group '{nm}': member(s) {', '.join(miss)} not converted, written without them.")
         if not ip and not fq:
-            self.note("warn", "addresses", f"Group '{g['name']}' not written: no member could be converted (Sophos "
-                                           "groups cannot be empty).")
+            self.gone[nm] = "no member could be converted"
+            self.lost("addr_group", nm, "addresses", "warn", f"Group '{nm}' not written: no member could be converted "
+                      "(Sophos groups cannot be empty).", action="Create its members on the Sophos box, then the group.",
+                      tag="IPHostGroup", line=g.get("line"))
             return None
-        out, desc = [], (g.get("comment") or "")[:255]
+        out, els, why, desc = [], [], [], (g.get("comment") or "")[:255]
         if ip:
-            s = self.name("net", g["name"], 60)
-            self.out["IPHostGroup"].append(E("IPHostGroup", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                                             _lst("HostList", "Host", ip), transactionid=""))
+            s, rn = self.name("net", "addr_group", nm)
+            els.append(("IPHostGroup", E("IPHostGroup", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
+                                         _lst("HostList", "Host", ip), transactionid="")))
             self.host_type[s] = "group"
             out.append(s)
+            why += [rn] if rn else []
         if fq:
-            s = self.name("net", g["name"] + ("_fqdn" if ip else ""), 60)
-            self.out["FQDNHostGroup"].append(E("FQDNHostGroup", E("Name", s), E("Description", desc),
-                                               _lst("FQDNHostList", "FQDNHost", fq), transactionid=""))
+            s, rn = self.name("net", "addr_group", nm + ("_fqdn" if ip else ""))
+            els.append(("FQDNHostGroup", E("FQDNHostGroup", E("Name", s), E("Description", desc),
+                                           _lst("FQDNHostList", "FQDNHost", fq), transactionid="")))
             self.host_type[s] = "group"
             out.append(s)
+            why += [rn] if rn else []
             if ip:
-                self.note("info", "addresses", f"Group '{g['name']}' mixes IP and FQDN members: written as IP group "
+                self.note("info", "addresses", f"Group '{nm}' mixes IP and FQDN members: written as IP group "
                                                f"'{out[0]}' and FQDN group '{s}' (Sophos keeps them apart).")
+                why.append(f"split into IP group {out[0]} and FQDN group {s}")
+        if any(x in self.agroups for x in g["members"]):
+            why.append("nested groups flattened (Sophos groups cannot nest)")
+        for t, e in els:
+            self.put(t, e)
+        self.row("addr_group", nm, "partial" if miss else "changed" if why else "converted",
+                 "; ".join(([f"written without member(s) {', '.join(miss)}, which were not converted"] if miss else []) + why),
+                 "Add the missing members on the Sophos box." if miss else "", ", ".join(out), g.get("line"), *els[0])
         return out
 
-    # ---- services ----
     def services(self):
         self.svcs = {s["name"]: s for s in self.m["services"]}
         self.sgroups = {g["name"]: g for g in self.m["svc_groups"]}
-        for s in self.m["services"]:
-            self.svc[s["name"]] = self.service(s)
-        for g in self.m["svc_groups"]:
-            self.svc[g["name"]] = self.svc_group(g)
+        self.objects("service", self.m["services"], self.svc, lambda s: self.service(s, True))
+        self.objects("svc_group", self.m["svc_groups"], self.svc, self.svc_group)
 
-    def service(self, s):
+    def service(self, s, src=False):
         p, nm = s.get("proto"), s["name"]
         try:
             if p == "any" or (p == "ip" and not s.get("ipproto")):
-                return ANY
+                return self.anyobj(src, "service", nm)
             if p in ("tcp", "udp", "tcp-udp"):
                 def rngs(lst, what):
                     out = []
@@ -1119,10 +1276,10 @@ class _Writer:
                             raise ValueError(f"{what} port range {x}")
                         out.append(f"{lo}" if lo == hi else f"{lo}:{hi}")
                     return out
-                dst, src = rngs(s.get("dst"), "destination"), rngs(s.get("src"), "source")
+                dst, src_p = rngs(s.get("dst"), "destination"), rngs(s.get("src"), "source")
                 protos = ["TCP", "UDP"] if p == "tcp-udp" else [p.upper()]
                 det = [E("ServiceDetail", E("SourcePort", sp), E("DestinationPort", dp), E("Protocol", pr))
-                       for pr in protos for dp in dst for sp in src]
+                       for pr in protos for dp in dst for sp in src_p]
                 typ = "TCPorUDP"
             elif p in ("icmp", "icmp6"):
                 v6 = p == "icmp6"
@@ -1144,30 +1301,45 @@ class _Writer:
             else:
                 raise ValueError(f"protocol '{p}' has no Sophos service type")
         except (ValueError, TypeError, KeyError) as ex:
-            self.note("warn", "services", f"Service '{nm}' not converted: {ex}.")
+            msg = f"Service '{nm}' not converted: {ex}."
+            if not src:
+                self.note("warn", "services", msg)
+                return None
+            self.gone[nm] = str(ex)
+            self.lost("service", nm, "services", "warn", msg, "unsupported", "Recreate it by hand if it is still needed.",
+                      "Services", line=s.get("line"))
             return None
-        n = self.name("svc", nm, 50)
-        self.out["Services"].append(E("Services", E("Name", n), E("Type", typ), E("ServiceDetails", det), transactionid=""))
+        n, rn = self.name("svc", "service", nm)
+        el = self.put("Services", E("Services", E("Name", n), E("Type", typ), E("ServiceDetails", det), transactionid=""))
+        if src:
+            self.row("service", nm, "changed" if rn else "converted", rn or "", "", n, s.get("line"), "Services", el)
         return [n]
 
     def svc_group(self, g):
-        mem, miss = [], []
-        for leaf in model.flatten(g["name"], self.sgroups):
+        nm, mem, miss = g["name"], [], []
+        for leaf in model.flatten(nm, self.sgroups):
             r = ANY if leaf == ANY else self.svc.get(leaf) if leaf in self.svcs else None
             if r == ANY:
-                return ANY
+                return self.anyobj(True, "svc_group", nm)
             (mem.extend(r) if r else miss.append(leaf))
         mem = list(dict.fromkeys(mem))
         if miss:
-            self.tainted.add(g["name"])
-            self.note("warn", "services", f"Service group '{g['name']}': member(s) {', '.join(miss)} not converted, "
+            self.tainted.add(nm)
+            self.note("warn", "services", f"Service group '{nm}': member(s) {', '.join(miss)} not converted, "
                                           "written without them.")
         if not mem:
-            self.note("warn", "services", f"Service group '{g['name']}' not written: no member could be converted.")
+            self.gone[nm] = "no member could be converted"
+            self.lost("svc_group", nm, "services", "warn", f"Service group '{nm}' not written: no member could be converted.",
+                      action="Create its members on the Sophos box, then the group.", tag="ServiceGroup", line=g.get("line"))
             return None
-        n = self.name("svc", g["name"], 50)
-        self.out["ServiceGroup"].append(E("ServiceGroup", E("Name", n), E("Description", (g.get("comment") or "")[:255]),
-                                          _lst("ServiceList", "Service", mem), transactionid=""))
+        n, rn = self.name("svc", "svc_group", nm)
+        el = self.put("ServiceGroup", E("ServiceGroup", E("Name", n), E("Description", (g.get("comment") or "")[:255]),
+                                        _lst("ServiceList", "Service", mem), transactionid=""))
+        why = ([f"written without member(s) {', '.join(miss)}, which were not converted"] if miss else []) + \
+            ([rn] if rn else []) + (["nested groups flattened (Sophos groups cannot nest)"]
+                                    if any(x in self.sgroups for x in g["members"]) else [])
+        self.row("svc_group", nm, "partial" if miss else "changed" if why else "converted", "; ".join(why),
+                 "Add the missing members on the Sophos box." if miss else "", n, g.get("line"), "ServiceGroup", el)
         return [n]
 
     # ---- shared lookups ----
@@ -1251,9 +1423,9 @@ class _Writer:
     # ---- NAT ----
     def natrule(self, name, enabled, comment, src=ANY, dst=ANY, svcs=ANY, ins=None, outs=None, ts="Original",
                 td="Original", tsv="Original", link="None"):
-        n = self.name("nat", name, 60)
+        n, _ = self.name("nat", "nat", name)
         lst = lambda c, i, v: None if v in (ANY, None) else _lst(c, i, v)
-        self.out["NATRule"].append(E(
+        self.nat_el = self.put("NATRule", E(
             "NATRule", E("Name", n), E("Description", (comment or "")[:255]), E("IPFamily", "IPv4"),
             E("Status", "Enable" if enabled else "Disable"), E("Position", "Bottom"), E("LinkedFirewallrule", link),
             lst("OriginalSourceNetworks", "Network", src), lst("OriginalDestinationNetworks", "Network", dst),
@@ -1262,15 +1434,25 @@ class _Writer:
             E("TranslatedService", tsv), E("OverrideInterfaceNATPolicy", "Disable"), transactionid=""))
         return n
 
+    def dnat(self, dn):
+        if not self.hush:                          # a DNAT already on the box is not checked for its allowing rule
+            self.dnats.append(dn)
+            self.dnat_el[dn] = self.nat_el
+
     def nat(self):
         vendor = self.m.get("vendor", "")
         for n in self.m.get("nat", []):
             kind, nm = n.get("kind"), n.get("name") or "nat"
             tag = f"NAT '{nm}'"
+            self.hush = EXISTS if n.get("exists") else ""
+            gone = [f"{x} ({self.gone[x]})" for x in map(n.get, ("orig_src", "orig_dst", "trans_src", "trans_dst")) if x in self.gone]
+            fail = lambda msg, level="error", st="unsupported": self.lost(
+                "nat", nm, "nat", level, msg + (f" Not carried: {', '.join(gone)}." if gone else ""), "manual" if gone else st,
+                "Create this NAT rule on the Sophos box by hand.", "NATRule", line=n.get("line"))
             ins, outs = self.ports_for(n.get("in_if")), self.ports_for(n.get("out_if"))
             if ins == [] or outs == []:
-                self.note("warn", "nat", f"{tag} not converted: its interface ({n.get('in_if') if ins == [] else n.get('out_if')}) "
-                                         "is not mapped to a Sophos port.")
+                fail(f"{tag} not converted: its interface ({n.get('in_if') if ins == [] else n.get('out_if')}) is not "
+                     "mapped to a Sophos port.", "warn", "manual")
                 continue
             if kind == "static":
                 if n.get("orig_src") not in ("", ANY, None) and n.get("trans_src") not in ("", None):
@@ -1280,48 +1462,55 @@ class _Writer:
                     pub, real, pub_if, real_if = n["orig_dst"], n["trans_dst"], n.get("in_if"), n.get("out_if")
                     pport, rport = n.get("orig_port"), n.get("trans_port")
                 else:
-                    self.note("error", "nat", f"{tag} (static) not converted: cannot tell the real and public address apart.")
+                    fail(f"{tag} (static) not converted: cannot tell the real and public address apart.", st="manual")
                     continue
                 pubn, realn = self.one(pub, ("IP",), pub_if), self.one(real, ("IP",), real_if)
                 if not pubn or not realn:
-                    self.note("error", "nat", f"{tag} (static) not converted: Sophos 1:1 NAT here needs single IP hosts "
-                                              f"({pub} -> {real}); ranges and networks would load-balance instead.")
+                    fail(f"{tag} (static) not converted: Sophos 1:1 NAT here needs single IP hosts ({pub} -> {real}); "
+                         "ranges and networks would load-balance instead.")
                     continue
                 osv, tsv = self.nat_svc(n.get("proto"), pport), self.nat_svc(n.get("proto"), rport) if rport else ANY
                 if osv is None or tsv is None:
-                    self.note("error", "nat", f"{tag} (static) not converted: port mapping {n.get('proto')} {pport}->{rport} "
-                                              "cannot be expressed.")
+                    fail(f"{tag} (static) not converted: port mapping {n.get('proto')} {pport}->{rport} cannot be expressed.")
                     continue
                 pin = self.ports_for(pub_if)
                 dn = self.natrule(f"{nm}_in", n.get("enabled", True), n.get("comment"), dst=[pubn], svcs=osv, ins=pin,
                                   td=realn, tsv="Original" if tsv == ANY or tsv == osv else tsv[0])
-                self.dnats.append(dn)
+                first = self.nat_el
+                self.dnat(dn)
                 if rport:
                     self.note("info", "nat", f"{tag} (static with ports) written as a port forward only; the reverse "
                                              "source NAT for that port is not created.")
+                    st, why, tgt = "partial", "written as a port forward only; the reverse source NAT for that port is not created", dn
                 else:
                     sn = self.natrule(f"{nm}_out", n.get("enabled", True), n.get("comment"), src=[realn], outs=pin, ts=pubn)
                     self.note("info", "nat", f"{tag} (1:1 static) written as two Sophos NAT rules: '{dn}' (DNAT) and "
                                              f"'{sn}' (SNAT for traffic the server starts).")
-                self.remember(nm, n, [pubn], real, pub_if, vendor, pport, rport)
+                    st, why, tgt = "changed", f"written as two NAT rules: {dn} (DNAT) and {sn} (SNAT)", f"{dn}, {sn}"
+                self.remember(nm, n, [pubn], real, pub_if, vendor, dn, pport, rport)
+                self.row("nat", nm, st, why, "Add the reverse source NAT by hand if the server starts connections." if
+                         st == "partial" else "", tgt, n.get("line"), "NATRule", first)
             elif kind == "dnat":
                 pubr = self.net_ref(n.get("orig_dst"), n.get("in_if"))
                 realn = self.one(n.get("trans_dst"), ("IP",), n.get("out_if"))
                 if not pubr or pubr == ANY or not realn:
-                    self.note("error", "nat", f"{tag} (DNAT) not converted: it needs a public address and ONE internal "
-                                              f"IP host ({n.get('orig_dst')} -> {n.get('trans_dst')}).")
+                    fail(f"{tag} (DNAT) not converted: it needs a public address and ONE internal IP host "
+                         f"({n.get('orig_dst')} -> {n.get('trans_dst')}).")
                     continue
                 osv = self.nat_svc(n.get("proto"), n.get("orig_port"))
                 tsv = self.nat_svc(n.get("proto"), n.get("trans_port")) if n.get("trans_port") and n.get("trans_port") != n.get("orig_port") else ANY
                 src = self.net_ref(n.get("orig_src"))
                 ts = "Original" if not n.get("trans_src") else "MASQ" if n["trans_src"] == "interface" else self.one(n["trans_src"], ("IP", "IPRange"))
                 if osv is None or tsv is None or src is None or ts is None:
-                    self.note("error", "nat", f"{tag} (DNAT) not converted: service/source/translated-source cannot be expressed.")
+                    fail(f"{tag} (DNAT) not converted: service/source/translated-source cannot be expressed.")
                     continue
                 # no OutboundInterfaces on a DNAT: Sophos's own NAT template sets it only for source NAT
-                self.dnats.append(self.natrule(nm, n.get("enabled", True), n.get("comment"), src=src, dst=pubr, svcs=osv,
-                                               ins=ins, ts=ts, td=realn, tsv="Original" if tsv == ANY else tsv[0]))
-                self.remember(nm, n, pubr, n.get("trans_dst"), n.get("in_if"), vendor, n.get("orig_port"), n.get("trans_port"))
+                dn = self.natrule(nm, n.get("enabled", True), n.get("comment"), src=src, dst=pubr, svcs=osv, ins=ins, ts=ts,
+                                  td=realn, tsv="Original" if tsv == ANY else tsv[0])
+                self.dnat(dn)
+                self.remember(nm, n, pubr, n.get("trans_dst"), n.get("in_if"), vendor, dn, n.get("orig_port"), n.get("trans_port"))
+                self.row("nat", nm, "converted" if dn == nm else "changed", "" if dn == nm else f"renamed {nm} to {dn}",
+                         "", dn, n.get("line"), "NATRule", self.nat_el)
             elif kind in ("snat", "identity"):
                 src, dst = self.net_ref(n.get("orig_src")), self.net_ref(n.get("orig_dst"))
                 svcs = self.nat_svc(n.get("proto"), n.get("orig_port"))
@@ -1331,46 +1520,52 @@ class _Writer:
                 else:
                     ts = "Original"
                 if src is None or dst is None or svcs is None or ts is None:
-                    self.note("error", "nat", f"{tag} ({kind}) not converted: an address/service/pool cannot be expressed "
-                                              f"(source {n.get('orig_src')}, translated {n.get('trans_src') or '-'}).")
+                    fail(f"{tag} ({kind}) not converted: an address/service/pool cannot be expressed "
+                         f"(source {n.get('orig_src')}, translated {n.get('trans_src') or '-'}).")
                     continue
-                if kind == "snat" and n.get("trans_port"):
+                part = kind == "snat" and bool(n.get("trans_port"))
+                if part:
                     self.note("warn", "nat", f"{tag}: source port translation ({n['trans_port']}) is not converted.")
-                self.natrule(nm, n.get("enabled", True), n.get("comment"), src=src, dst=dst, svcs=svcs, ins=ins, outs=outs, ts=ts)
+                x = self.natrule(nm, n.get("enabled", True), n.get("comment"), src=src, dst=dst, svcs=svcs, ins=ins,
+                                 outs=outs, ts=ts)
                 if kind == "identity":
                     self.note("warn", "nat", f"{tag} (no-NAT / exemption) written as a rule that translates nothing. "
                                              "Sophos applies the first matching NAT rule: keep it above masquerade rules.")
+                why = ([f"source port translation ({n['trans_port']}) not carried"] if part else []) + \
+                    ([f"renamed {nm} to {x}"] if x != nm else [])
+                self.row("nat", nm, "partial" if part else "changed" if why else "converted", "; ".join(why),
+                         "Set the port translation on the Sophos box by hand." if part else "", x, n.get("line"),
+                         "NATRule", self.nat_el)
             else:
-                self.note("warn", "nat", f"{tag}: NAT kind '{kind}' is not supported; not converted.")
+                fail(f"{tag}: NAT kind '{kind}' is not supported; not converted.", "warn")
+        self.hush = ""
 
-    def remember(self, nm, n, pub, real, in_if, vendor, pport="", rport=""):
+    def remember(self, nm, n, pub, real, in_if, vendor, dn, pport="", rport=""):
         info = (str(n.get("proto") or "tcp").lower(), str(pport), str(rport or pport)) if pport else None
-        self.vip[nm] = (pub, self.dnats[-1], info)
+        self.vip[nm] = (pub, dn, info)
         if vendor == "asa" and real:                   # ASA ACLs name the real address, by object or by 'host IP'
             for k in (real, self.host_key(real)):
                 if k:
-                    self.real.setdefault(k, []).append((pub, in_if, self.dnats[-1], info))
+                    self.real.setdefault(k, []).append((pub, in_if, dn, info))
 
     def fwd(self, rule, dn, pub, info):
         """Does the rule pass port forward `dn` on Sophos, which matches the PUBLIC address and port? -> 'ok', 'no' (the
-        rule is about other ports) or 'bad' (it names the server port of a forward that changes the port: warned)."""
+        rule is about other ports) or 'bad' (it names the server port of a forward that changes the port: the rules
+        loop then adds an allowing rule (nat_mode linked) or warns)."""
         if not info or rule["svc"] == ANY:
             return "ok"
-        have = self.sset(rule["services"])
+        have = analyze.sset(rule["services"], self.svcs, self.sgroups)
 
         def cov(port):
             r = _rng(port)
-            return bool(r) and self.scov(have, ({"_p"}, [model.svc("_p", info[0], dst=[list(r)])]))
+            return bool(r) and analyze.scov(have, ({"_p"}, [model.svc("_p", info[0], dst=[list(r)])]))
         if cov(info[1]):
             return "ok"
         if info[2] == info[1] or not cov(info[2]):
             return "no"
         if (rule["tag"], dn) not in self.fwd_warned:
             self.fwd_warned.add((rule["tag"], dn))
-            self.note("warn", "rules", f"{rule['tag']} allows port forward '{dn}' ({info[0]} {info[1]} on {', '.join(pub)} -> "
-                                       f"{info[2]} on the server) but names the server port. Sophos matches rules on the "
-                                       f"public address and port, so this rule does not pass the forwarded traffic: add "
-                                       f"a rule for destination {', '.join(pub)} with {info[0]} {info[1]} by hand.")
+            self.pending.append((dn, pub, info))
         return "bad"
 
     def host_key(self, name):
@@ -1411,32 +1606,34 @@ class _Writer:
         return list(dict.fromkeys(out)), miss, bad
 
     def rules(self):
-        prev, skipped, profiled, dis, guessed = None, 0, [], 0, []
-        vendor = self.m.get("vendor", "")
+        prev, dis, profiled, guessed = None, 0, [], []
+        vendor, host = self.m.get("vendor", ""), self.m.get("hostname", "")
         for r in self.m["rules"]:
-            label = r.get("name") or f"rule {r.get('id')}"
-            tag = f"Rule '{label}'" + (f" (id {r.get('id')})" if r.get("name") and r.get("id") else "")
+            rid = str(r.get("id"))
+            label = r.get("name") or f"rule {rid}"
+            tag = f"Rule '{label}'" + (f" (id {rid})" if r.get("name") and r.get("id") else "")
             zs, os_, ms = self.zones_for(r.get("src_if"))
             zd, od, md = self.zones_for(r.get("dst_if"))
-            if zs == set() or zd == set():
-                self.note("warn", "rules", f"{tag} not converted: none of its {'source' if zs == set() else 'destination'} "
-                                           f"interfaces ({', '.join(ms if zs == set() else md)}) are mapped to a Sophos port."
-                                           + _block(r))
-                skipped += 1
-                continue
-            if ms or md:
-                self.note("info", "rules", f"{tag}: unmapped interface(s) {', '.join(ms + md)} left out of the rule.")
+            why, part, chg = [], [], []
+            for side, z, miss in (("source", zs, ms), ("destination", zd, md)):
+                if z == set():                         # F5: written disabled, that side's zone left as Any
+                    why.append(f"none of its {side} interfaces ({', '.join(miss)}) is mapped to a Sophos port (zone written as Any)")
+            some = [x for z, miss in ((zs, ms), (zd, md)) if z for x in miss]
+            zs, zd = zs or None, zd or None
+            if some:
+                self.note("info", "rules", f"{tag}: unmapped interface(s) {', '.join(some)} left out of the rule.")
+                part.append(f"unmapped interface(s) {', '.join(some)} left out")
+            self.pending = []
             src, m1, b1 = self.refs(r.get("src"), self.net)
             svc, m3, b3 = self.refs(r.get("services"), self.svc)
             dst, m2, b2 = self.refs(r.get("dst"), self.net, {"zs": zs, "svc": svc, "tag": tag, "services": r.get("services")})
-            why = []
             if m1 or m2 or m3:
-                if (m1 and src == []) or (m2 and dst == []) or (m3 and svc == []):
-                    self.note("error", "rules", f"{tag} not converted: every entry of a source/destination/service list is "
-                                                f"missing on the target ({', '.join(m1 + m2 + m3)})." + _block(r))
-                    skipped += 1
-                    continue
-                why.append("objects not converted: " + ", ".join(m1 + m2 + m3))
+                why.append("objects not converted: " + ", ".join(f"{x} ({self.gone[x]})" if x in self.gone else x
+                                                                 for x in m1 + m2 + m3))
+                for what, got, miss in (("source networks", src, m1), ("destination networks", dst, m2), ("services", svc, m3)):
+                    if miss and got == []:
+                        why.append(f"no {what} left (written as Any)")
+                src, dst, svc = src or ANY, dst or ANY, svc or ANY
             if b1 or b2 or b3:
                 why.append("groups written without some members: " + ", ".join(b1 + b2 + b3))
             excl = []
@@ -1456,31 +1653,70 @@ class _Writer:
                 why.append(f"user/group matching ({', '.join(r['users'])}) is not converted; recreate as a Sophos user rule")
             if r.get("guessed"):
                 guessed.append(label)
+                chg.append("destination zone taken from the routing table")
             if r.get("profiles"):
                 profiled.append(label)
-            enabled = bool(r.get("enabled", True))
-            if why and enabled:
-                enabled = False
+                part.append("security profiles not carried: " + ", ".join(map(str, r["profiles"].values())))
+            dw = r.get("disabled_why")                 # the reader switched it off: not "disabled in the source"
+            if dw:
+                why.insert(0, dw)
+            src_on = bool(r.get("enabled", True) or dw)
+            enabled = src_on and not why
+            if why and src_on:
                 dis += 1
-                self.note("error", "rules", f"{tag} written DISABLED: " + "; ".join(why) + ". Fix it, then enable it." + _block(r))
-            n = self.name("rule", label, 60)
-            desc = " ".join(x for x in (f"[{vendor} {r.get('id')}]" if r.get("id") else "", r.get("comment") or "") if x)[:255]
+                if why != [dw]:                        # the reader's own note already says it
+                    self.note("error", "rules", f"{tag} written DISABLED: " + "; ".join(why) + ". Fix it, then enable it." + _block(r))
+            base = r.get("name") or ""
+            want = base or f"rule {rid}" if self.keep or base.endswith(f"_{rid}") else \
+                (base or "rule")[:max(1, 60 - len(rid) - 1)] + f"_{rid}"     # F5: <name>_<id> ('#' is not a safe Sophos character)
+            n, rn = self.name("rule", "rule", want)
+            ref = " ".join(x for x in (host, vendor, f"rule {rid}") if x) + \
+                (f" line {r['line']}" if r.get("line") and str(r["line"]) != rid else "")
+            dwhy = ("written disabled: " if src_on else "disabled in the source; before enabling: ") + "; ".join(why) if why else ""
             act = {"accept": "Accept", "reject": "Reject"}.get(r.get("action"), "Drop")
-            self.out["FirewallRule"].append(E(
-                "FirewallRule", E("Name", n), E("Description", desc), E("Status", "Enable" if enabled else "Disable"),
-                E("Position", "After" if prev else "Top"), E("PolicyType", "Network"),
-                E("After", E("Name", prev)) if prev else None,
-                E("NetworkPolicy", E("Action", act), E("LogTraffic", "Enable" if r.get("log") else "Disable"),
-                  _lst("SourceZones", "Zone", sorted(zs or [])), _lst("DestinationZones", "Zone", sorted(zd or [])),
+            zones = (_lst("SourceZones", "Zone", sorted(zs or [])), _lst("DestinationZones", "Zone", sorted(zd or [])))
+            el = self.put("FirewallRule", E(
+                "FirewallRule", E("Name", n), E("Description", _desc(ref, dwhy, r.get("comment") or "")),
+                E("Status", "Enable" if enabled else "Disable"), E("Position", "After" if prev else "Top"),
+                E("PolicyType", "Network"), E("After", E("Name", prev)) if prev else None,
+                E("NetworkPolicy", E("Action", act), E("LogTraffic", "Enable" if r.get("log") else "Disable"), *zones,
                   None if src == ANY else _lst("SourceNetworks", "Network", src),
                   None if dst == ANY else _lst("DestinationNetworks", "Network", dst),
                   None if svc == ANY else _lst("Services", "Service", svc),
                   E("Exclusions", excl) if excl else None), transactionid=""))
             prev = n
+            for dn, pub, info in self.pending:         # the rule names the server port of a forward that changes the port
+                say = (f"{tag} allows port forward '{dn}' ({info[0]} {info[1]} on {', '.join(pub)} -> {info[2]} on the "
+                       "server) but names the server port. Sophos matches rules on the public address and port")
+                fsvc = self.nat_svc(info[0], info[1]) if self.linked else None
+                if not fsvc or fsvc == ANY:
+                    self.note("warn", "rules", say + f", so this rule does not pass the forwarded traffic: add a rule for "
+                                                     f"destination {', '.join(pub)} with {info[0]} {info[1]} by hand.")
+                    part.append(f"does not pass port forward {dn}: add a rule for {', '.join(pub)} {info[0]} {info[1]} by hand")
+                    continue
+                fn, _ = self.name("rule", "rule", f"{n[:54]}_fwd")
+                self.put("FirewallRule", E(
+                    "FirewallRule", E("Name", fn), E("Description", _desc(ref, f"passes port forward {dn} (NAT strategy linked)", "")),
+                    E("Status", "Enable" if enabled else "Disable"), E("Position", "After"), E("PolicyType", "Network"),
+                    E("After", E("Name", prev)),
+                    E("NetworkPolicy", E("Action", "Accept"), E("LogTraffic", "Enable" if r.get("log") else "Disable"),
+                      *zones, None if src == ANY else _lst("SourceNetworks", "Network", src),
+                      _lst("DestinationNetworks", "Network", pub), _lst("Services", "Service", fsvc)), transactionid=""))
+                prev = fn
+                self.dnat_used.add(dn)
+                self.note("info", "rules", say + f": Ark added rule '{fn}' right after it for destination {', '.join(pub)} "
+                                                 f"with {info[0]} {info[1]} (NAT strategy linked).")
+                chg.append(f"rule {fn} added after it to pass port forward {dn}")
             self.emitted.append({"name": n, "rule": r, "enabled": enabled, "zs": zs, "zd": zd, "os": os_, "od": od,
-                                 "neg": bool(excl), "block": act != "Accept"})
-            if r.get("nat"):
-                self.linked_nat(r, n, enabled, src, dst, svc, bool(excl), tag)
+                                 "neg": bool(excl), "block": act != "Accept", "el": el, "who": f"{rid} '{label}'", "ref": ref})
+            if r.get("nat") and not self.linked_nat(r, n, enabled, src, dst, svc, bool(excl), tag):
+                part.append(f"source NAT pool {r.get('pool')} not written")
+            st = "disabled" if why or not src_on else "partial" if part else "changed" if chg or rn else "converted"
+            reason = "disabled in the source" if not src_on else "; ".join(why + part + chg + ([rn] if rn else []))
+            self.emitted[-1]["row"] = self.row(
+                "rule", rid, st, reason, ("Before enabling it: " + "; ".join(why) if not src_on else "Fix it, then enable it.")
+                if why else "Check it on the Sophos box." if part else "", n, r.get("line"), "FirewallRule", el,
+                f"{rid} '{label}'", mark=bool(why or part or chg or rn))
         if guessed:
             self.note("warn", "rules", f"{len(guessed)} rule(s) got their destination zone from the routing table, not from "
                                        "the source config (ASA ACLs have no destination interface): " + ", ".join(guessed[:30])
@@ -1489,7 +1725,7 @@ class _Writer:
             self.note("warn", "rules", f"Security profiles (antivirus, web filter, IPS, app control) were not carried over "
                                        f"for {len(profiled)} rule(s): " + ", ".join(profiled[:30])
                                        + ("..." if len(profiled) > 30 else "") + ". Set inspection on the Sophos rules.")
-        self.stats.update(rules_skipped=skipped, rules_disabled=dis)
+        self.stats.update(rules_skipped=0, rules_disabled=dis)
 
     def linked_nat(self, r, rname, enabled, src, dst, svc, neg, tag):
         pool = r.get("pool") or ""
@@ -1497,20 +1733,24 @@ class _Writer:
         if ts is None:
             self.note("error", "nat", f"{tag}: source NAT pool '{pool}' cannot be written as one Sophos IP host or range; "
                                       "the rule is written WITHOUT its NAT.")
-            return
+            return False
         outs = None
         if r.get("dst_if") and ANY not in r["dst_if"]:
             outs = list(dict.fromkeys(p for x in r["dst_if"] for p in (self.ports_for(x) or [])))
         self.natrule(f"{rname}_NAT", enabled, f"source NAT of rule {rname}", src=ANY if neg else src, dst=ANY if neg else dst,
                      svcs=ANY if neg else svc, outs=outs or None, ts=ts, link=rname)
+        return True
 
     def shadow(self):
-        """Warn when merging interfaces into one zone lets an earlier rule hide a later one with the other action."""
+        """Warn when merging interfaces into one zone lets an earlier rule hide a later one with the other action
+        (containment from analyze.py, the same test as the F9 rule analysis)."""
         R = [x for x in self.emitted if x["enabled"] and not x["neg"]]
+        vips = {n.get("name") for n in self.m.get("nat", [])}
         for x in R:                                   # leaf sets once per rule; pair checks are then set/int work
             r = x["rule"]
-            x["a"] = (self.aset(r.get("src")), self.aset(r.get("dst")))
-            x["s"] = self.sset(r.get("services"))
+            x["a"] = (analyze.aset(r.get("src"), self.addr, self.agroups, vips),
+                      analyze.aset(r.get("dst"), self.addr, self.agroups, vips))
+            x["s"] = analyze.sset(r.get("services"), self.svcs, self.sgroups)
         cov = lambda a, b: a is None or (b is not None and b <= a)
         hits = 0
         for j, b in enumerate(R):
@@ -1519,86 +1759,36 @@ class _Writer:
                     continue
                 if cov(a["os"], b["os"]) and cov(a["od"], b["od"]):
                     continue                                   # same on the source: not caused by the migration
-                if self.acov(a["a"][0], b["a"][0]) and self.acov(a["a"][1], b["a"][1]) and self.scov(a["s"], b["s"]):
+                if analyze.acov(a["a"][0], b["a"][0]) and analyze.acov(a["a"][1], b["a"][1]) and analyze.scov(a["s"], b["s"]):
                     hits += 1
-                    self.note("warn", "rules", f"Rule '{a['name']}' now hides rule '{b['name']}': on the source they were "
-                                               "on different interfaces, on Sophos they share zones "
-                                               f"({', '.join(sorted(b['zs'] or ['Any']))} -> {', '.join(sorted(b['zd'] or ['Any']))}) "
-                                               f"and '{a['name']}' ({'drop' if a['block'] else 'accept'}) comes first and "
-                                               f"matches all of '{b['name']}' ({'drop' if b['block'] else 'accept'}) traffic. "
+                    zones = f"{', '.join(sorted(b['zs'] or ['Any']))} -> {', '.join(sorted(b['zd'] or ['Any']))}"
+                    self.note("warn", "rules", f"Rule '{a['name']}' now hides rule '{b['name']}': merging interfaces into "
+                                               "zones caused this. On the source they were on different interfaces, on "
+                                               f"Sophos they share zones ({zones}) and '{a['name']}' "
+                                               f"({'drop' if a['block'] else 'accept'}) comes first and matches all of "
+                                               f"'{b['name']}' ({'drop' if b['block'] else 'accept'}) traffic. "
                                                "Reorder the rules or use separate zones.")
+                    why = f"now hidden by rule {a['name']} (merging interfaces into zones {zones} caused this)"
+                    row = b["row"]
+                    row["reason"] = "; ".join(x for x in (row["reason"], why) if x)
+                    row["status"] = "partial" if row["status"] in ("converted", "changed") else row["status"]
+                    row["action"] = row["action"] or "Reorder the rules or use separate zones."
+                    b["el"].find("Description").text = _desc(b["ref"], why, b["rule"].get("comment") or "")
+                    self.mark("FirewallRule", "Warning", f"rule {b['who']}: {why}", b["el"])
                     break
         self.stats["shadowed_rules"] = hits
 
-    def aset(self, names):
-        """Addresses -> None (any) or (leaf names, {leaf: (lo, hi) int range or None}, [(lo, hi) of host/subnet leaves])."""
-        if not names or ANY in names:
-            return None
-        leaves, rng = {y for x in names for y in model.flatten(x, self.agroups)}, {}
-        for y in leaves:
-            a = self.addr.get(y)
-            if y == ANY or (a and a["type"] == "any"):
-                return None
-            n = model.network_of(a) if a else None       # a range becomes its covering network: safe for the hidden rule
-            rng[y] = (int(n.network_address), int(n.broadcast_address)) if n else None
-        return leaves, rng, [rng[y] for y in leaves if rng[y] and self.addr[y]["type"] in ("host", "subnet")]
-
-    @staticmethod
-    def acov(A, B):
-        if A is None:
-            return True
-        if B is None:
-            return False
-        for y in B[0]:
-            r = B[1][y]
-            if y not in A[0] and not (r and any(lo <= r[0] and r[1] <= hi for lo, hi in A[2])):
-                return False
-        return True
-
-    def sset(self, names):
-        """Services -> None (any) or (leaf names, [leaf service dicts])."""
-        if not names or ANY in names:
-            return None
-        leaves = {y for x in names for y in model.flatten(x, self.sgroups)}
-        objs = [self.svcs[y] for y in leaves if y in self.svcs]
-        if ANY in leaves or any(s["proto"] == "any" or (s["proto"] == "ip" and not s.get("ipproto")) for s in objs):
-            return None
-        return leaves, objs
-
-    @staticmethod
-    def scov(A, B):
-        if A is None:
-            return True
-        if B is None:
-            return False
-
-        def inside(b, a):
-            pa = {"tcp", "udp"} if a["proto"] == "tcp-udp" else {a["proto"]}
-            pb = {"tcp", "udp"} if b["proto"] == "tcp-udp" else {b["proto"]}
-            if not pb <= pa:
-                return False
-            if b["proto"] in ("tcp", "udp", "tcp-udp"):
-                ra, rb = a.get("dst") or [[1, 65535]], b.get("dst") or [[1, 65535]]
-                return (not a.get("src") or a.get("src") == b.get("src")) and                     all(any(x[0] <= y[0] and y[-1] <= x[-1] for x in ra) for y in rb)
-            if b["proto"] in ("icmp", "icmp6"):
-                return a.get("icmp_type") is None or (a["icmp_type"] == b.get("icmp_type") and
-                                                       (a.get("icmp_code") is None or a["icmp_code"] == b.get("icmp_code")))
-            return a.get("ipproto") == b.get("ipproto")
-        by = {s["name"]: s for s in B[1]}
-        for y in B[0]:
-            if y not in A[0] and not (y in by and any(inside(by[y], a) for a in A[1])):
-                return False
-        return True
-
     # ---- routes ----
     def routes(self):
-        n = 0
+        n = off = 0
         for r in self.m.get("routes", []):
-            tag = f"Route {r.get('dst')}"
+            tag, key = f"Route {r.get('dst')}", model.key_of("route", r)
+            fail = lambda msg: self.lost("route", key, "routes", "warn", msg, action="Add this route on the Sophos box by "
+                                         "hand.", tag="UnicastRoute", line=r.get("line"))
             try:
                 net = ipaddress.IPv4Network(str(r.get("dst")), strict=False)
             except ValueError:
-                self.note("warn", "routes", f"{tag} not converted: not an IPv4 destination.")
+                fail(f"{tag} not converted: not an IPv4 destination.")
                 continue
             gw = str(r.get("gateway") or "").strip()
             if gw in ("0.0.0.0",):
@@ -1607,27 +1797,28 @@ class _Writer:
                 try:
                     ipaddress.IPv4Address(gw)
                 except ValueError:
-                    self.note("warn", "routes", f"{tag} not converted: gateway '{gw}' is not an IPv4 address.")
+                    fail(f"{tag} not converted: gateway '{gw}' is not an IPv4 address.")
                     continue
             ports = self.ports_for(r.get("interface"))
             if ports == []:
-                self.note("warn", "routes", f"{tag} via {r.get('interface')} not converted: that interface is not mapped "
-                                            "to a Sophos port.")
+                fail(f"{tag} via {r.get('interface')} not converted: that interface is not mapped to a Sophos port.")
                 continue
             if not gw and (not ports or len(ports) != 1):
-                self.note("warn", "routes", f"{tag} not converted: it has no gateway and no single mapped interface.")
+                fail(f"{tag} not converted: it has no gateway and no single mapped interface.")
                 continue
             dist = r.get("distance")
-            self.out["UnicastRoute"].append(E(
+            el = self.put("UnicastRoute", E(
                 "UnicastRoute", E("IPFamily", "IPv4"), E("DestinationIP", str(net.network_address)), E("Netmask", str(net.netmask)),
                 E("Gateway", gw), E("Interface", "" if gw else ports[0]), E("Distance", "0"),
                 E("AdministrativeDistance", str(dist if isinstance(dist, int) and 0 <= dist <= 255 else 1)),
                 E("Description", (r.get("comment") or "")[:255]), E("Status", "ON" if r.get("enabled", True) else "OFF"),
                 E("Blackhole", "Disable"), transactionid=""))
-            n += 1
+            self.row("route", key, "converted", "" if r.get("enabled", True) else "disabled in the source (written OFF)", "",
+                     f"{net} via {gw or ports[0]}", r.get("line"), "UnicastRoute", el)
+            n, off = n + bool(r.get("enabled", True)), off + (not r.get("enabled", True))
         if n:
             self.note("info", "routes", f"{n} static route(s) are imported switched on; a default route takes effect as soon "
-                                        "as its interface is up.")
+                                        "as its interface is up." + (f" {off} disabled on the source are written OFF." if off else ""))
 
 
 # =====================================================================================================================
@@ -1643,14 +1834,16 @@ def tar_bytes(xml_bytes):
     return buf.getvalue()
 
 
-def check(xml_text, ports=()):
+def check(xml_text, ports=(), known=()):
     """Closed-world check of a written Entities.xml: every name an entity uses is defined earlier in the file or is a
-    verified built-in. `ports`: interfaces used but not created by the file (they must exist on the box beforehand).
-    Also name limits. Returns a list of problems (empty = fine)."""
+    verified built-in. `ports`: interfaces used but not created by the file (they must exist on the box beforehand);
+    `known`: other names the file uses but does not create (delta / unticked sections: already on the box).
+    Also name limits. Returns a list of problems (empty = fine). XML comments (Ark marks) are ignored."""
     root = ET.fromstring(xml_text)
-    nets, svcs, zones, rules, prob = set(), set(), {"LAN", "WAN", "DMZ", "VPN", "WiFi"}, set(), []
+    known = set(known)
+    nets, svcs, zones, rules, prob = set(known), set(known), {"LAN", "WAN", "DMZ", "VPN", "WiFi"} | known, set(known), []
     ports = set(ports)
-    hosts_ip, hosts_fq, plain_svcs = set(), set(), set()
+    hosts_ip, hosts_fq, plain_svcs = set(known), set(known), set(known)
 
     def need(kind, have, names, who):
         prob.extend(f"{who}: unknown {kind} '{x}'" for x in names if x not in have)

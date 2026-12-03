@@ -11,3 +11,4 @@ release/
 __pycache__/
 .ark-key
 build.log
+!fixtures/**/*.conf

@@ -9,8 +9,9 @@ How FortiGate objects land in the model (see also model.py):
   IP pool  -> an address with an extra key "pool" (its FortiGate type); policy NAT stays on the rule (rule nat/pool).
   service  -> one Svc per protocol; a FortiGate service that mixes protocols or source ports becomes a group of Svcs.
 """
-import ipaddress, re, secrets
+import ipaddress, re, secrets, sys
 import fgt, model
+import names as _names
 from convert import cidr
 from model import ANY, note
 from refs import PROFILE_FIELDS
@@ -200,6 +201,12 @@ def _addr(e, ifaces):
 
 
 # ---- read -----------------------------------------------------------------------------------------------
+def _gone(m, level, area, kind, name, msg, status="unsupported"):
+    """A source object the reader does not carry: its note, and its ledger row (F1) with the note as the reason."""
+    note(m, level, area, msg)
+    model.ledger(m, kind, name, status, msg, "Recreate it on the target if needed.")
+
+
 def detect(text):
     t = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text)[:20000].lstrip("﻿ \r\n\t")
     return t.startswith("#config-version=FG") or bool(re.search(r"^config (system|firewall|router|vpn) ", t, re.M)
@@ -278,7 +285,8 @@ def _read_interfaces(m, T, S, vdom):
             parent=e.get1("interface") if kind in ("vlan", "tunnel") else "",
             members=e.get("member") or vsw.get(e.name) or sw.get(e.name) or [], description=e.get1("description"),
             enabled=e.get1("status", "up") != "down", access=e.get("allowaccess") or [],
-            role=e.get1("role") if e.get1("role") in ("lan", "wan", "dmz") else "", alias=e.get1("alias")))
+            role=e.get1("role") if e.get1("role") in ("lan", "wan", "dmz") else "", alias=e.get1("alias"),
+            **({"fortilink": True} if e.get1("fortilink") == "enable" else {})))
         sec = [cidr(x.get("ip")) for x in e.sub("secondaryip") if x.get("ip")]
         if sec:
             note(m, "warn", "interface", f"Interface {e.name}: secondary addresses {', '.join(sec)} are not converted.")
@@ -319,9 +327,11 @@ def _read_addresses(m, T, ifs, amap, bad):
         typ, v = _addr(e, ifs)
         if typ is None:
             bad[e.name] = v
-            note(m, "info", "address", f"Address {e.name} not converted: {v}.")
+            _gone(m, "info", "address", "address", e.name, f"Address {e.name} not converted: {v}.")
         elif typ == "any":
             amap[e.name] = ANY
+            model.ledger(m, "address", e.name, "converted" if e.name == "all" else "changed",
+                         "" if e.name == "all" else "it matches every address: rules use the target's built-in any")
         else:
             if e.get1("type") == "interface-subnet":
                 note(m, "info", "address", f"Address {e.name} (subnet of interface {e.get1('interface')}) was fixed to {v}.")
@@ -349,7 +359,7 @@ def _read_vips(m, T, amap, bad, central):
                 why = f"external '{ext}' / mapped '{mapped[0]}' address is not understood"
         if why:
             bad[e.name] = why
-            note(m, "warn", "nat", f"VIP {e.name} not converted: {why}.")
+            _gone(m, "warn", "nat", "nat", e.name, f"VIP {e.name} not converted: {why}.")
             continue
         pf, nsv = e.get1("portforward") == "enable", e.get1("nat-source-vip") == "enable"
         if pf and nsv:
@@ -366,7 +376,7 @@ def _read_vips(m, T, amap, bad, central):
         mem = [x for x in e.get("member") or [] if x in amap]
         if not mem:
             bad[e.name] = "none of its VIPs could be converted"
-            note(m, "warn", "nat", f"VIP group {e.name} not converted: none of its VIPs could be converted.")
+            _gone(m, "warn", "nat", "addr_group", e.name, f"VIP group {e.name} not converted: none of its VIPs could be converted.")
             continue
         m["addr_groups"].append({"name": e.name, "members": mem, "comment": e.get1("comments") or e.get1("comment")})
         amap[e.name] = e.name
@@ -385,7 +395,7 @@ def _read_pools(m, T, amap):
         a, b, typ = e.get1("startip"), e.get1("endip"), e.get1("type", "overload")
         t, v = model.classify(f"{a}-{b}" if a != b else a)
         if t not in ("host", "range"):
-            note(m, "warn", "nat", f"IP pool {e.name} not converted: range '{a} - {b}' is not understood.")
+            _gone(m, "warn", "nat", "address", e.name, f"IP pool {e.name} not converted: range '{a} - {b}' is not understood.", "manual")
             continue
         if typ not in ("overload", "one-to-one"):
             note(m, "warn", "nat", f"IP pool {e.name}: type '{typ}' is kept as a plain address range on other vendors.")
@@ -401,7 +411,8 @@ def _read_groups(m, T, amap, bad):
     for e in T("firewall addrgrp"):
         if e.get1("exclude") == "enable":
             bad[e.name] = "address groups with exclusions have no equivalent"
-            note(m, "warn", "address", f"Address group {e.name} not converted: it excludes members, which has no equivalent.")
+            _gone(m, "warn", "address", "addr_group", e.name,
+                  f"Address group {e.name} not converted: it excludes members, which has no equivalent.")
         else:
             raw[e.name] = e
 
@@ -422,6 +433,7 @@ def _read_groups(m, T, amap, bad):
                  "left out (rules using this group match less; for deny rules that means more traffic is allowed).")
         if not mem:
             bad[name] = "none of its members could be converted"
+            _gone(m, "warn", "address", "addr_group", name, f"Address group {name} not converted: none of its members could be converted.")
             return None
         m["addr_groups"].append({"name": name, "members": mem, "comment": e.get1("comment")})
         amap[name] = name
@@ -436,6 +448,8 @@ def _read_services(m, T, smap, sbad):
     for name, e in svcs.items():
         if name not in smap:
             _add_svc(m, name, e, smap, sbad, names)
+        else:                                            # ALL: the built-in any service
+            model.ledger(m, "service", name, "converted")
     groups = {e.name: e for e in T("firewall service group")}
 
     def res(name, stack):
@@ -451,6 +465,7 @@ def _read_services(m, T, smap, sbad):
         e = groups[name]
         if e.get1("proxy") == "enable":
             sbad[name] = "it is an explicit-proxy service group"
+            _gone(m, "info", "service", "svc_group", name, f"Service group {name} not converted: {sbad[name]}.")
             return None
         mem, drop = [], []
         for x in e.get("member") or []:
@@ -463,6 +478,7 @@ def _read_services(m, T, smap, sbad):
                  "out (rules using this group match less; for deny rules that means more traffic is allowed).")
         if not mem:
             sbad[name] = "none of its members could be converted"
+            _gone(m, "warn", "service", "svc_group", name, f"Service group {name} not converted: none of its members could be converted.")
             return None
         m["svc_groups"].append({"name": name, "members": mem, "comment": e.get1("comment")})
         smap[name] = name
@@ -476,10 +492,12 @@ def _add_svc(m, name, e, smap, sbad, names):
     parts, why = _svc(name, e)
     if parts is None:
         sbad[name] = why
-        note(m, "info", "service", f"Service {name} not converted: {why}.")
+        _gone(m, "info", "service", "service", name, f"Service {name} not converted: {why}.")
         return None
     if len(parts) == 1 and parts[0]["proto"] == "any":
         smap[name] = ANY
+        model.ledger(m, "service", name, "converted" if name == "ALL" else "changed",
+                     "" if name == "ALL" else "it matches every service: rules use the target's built-in any")
         return ANY
     if len(parts) > 1:
         for p in parts:
@@ -506,22 +524,23 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
         lose = (" It was a deny rule: traffic it blocked may now be allowed by a later rule."
                 if action != "accept" else "")
         lvl = "error" if action != "accept" else "warn"
+        drop = lambda level, msg: _gone(m, level, "policy", "rule", e.name, msg)
         if e.get1("internet-service") == "enable" or e.get1("internet-service-src") == "enable":
-            note(m, lvl, "policy", f"{tag} not converted: it matches Internet Service (ISDB) objects, which have no equivalent.{lose}")
+            drop(lvl, f"{tag} not converted: it matches Internet Service (ISDB) objects, which have no equivalent.{lose}")
             continue
         s4, d4 = e.get("srcaddr") or [], e.get("dstaddr") or []
         v6 = e.get("srcaddr6") or e.get("dstaddr6")
         if not s4 or not d4:
-            note(m, "info" if v6 and not lose else lvl, "policy", f"{tag} not converted: " + (
+            drop("info" if v6 and not lose else lvl, f"{tag} not converted: " + (
                 "it is IPv6 only (IPv6 is not supported)." if v6 else "it has no source or destination address.") + lose)
             continue
         if v6:
             note(m, "warn", "policy", f"{tag}: its IPv6 part was not converted; the IPv4 part was.")
         if action == "ipsec":
-            note(m, "error", "policy", f"{tag} not converted: policy-based IPsec has no equivalent; use a route-based tunnel.")
+            drop("error", f"{tag} not converted: policy-based IPsec has no equivalent; use a route-based tunnel.")
             continue
         if e.get1("service-negate") == "enable":
-            note(m, lvl, "policy", f"{tag} not converted: negated services have no equivalent.{lose}")
+            drop(lvl, f"{tag} not converted: negated services have no equivalent.{lose}")
             continue
         if action == "deny" and e.get1("send-deny-packet") == "enable":
             action = "reject"
@@ -551,12 +570,15 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
                 if x != ANY and x not in known_if:
                     missing.append(f"{x} (interface not in this VDOM)")
             ifl[k] = [x for x in v if x == ANY or x in known_if]
-        if missing:
-            if not (src and dst and svcs and ifl["srcintf"] and ifl["dstintf"]):
-                note(m, lvl, "policy", f"{tag} not converted: it uses {', '.join(missing)}.{lose}")
-                continue
-            note(m, lvl, "policy", f"{tag} converted DISABLED: it uses {', '.join(missing)}, which could not be converted "
-                 f"and was left out of the rule. Review it before enabling.{lose}")
+        why = ""
+        if missing:                                      # F5: written disabled, never dropped; an emptied list becomes any
+            empty = [k for k, v in (("source", src), ("destination", dst), ("service", svcs), ("source interface",
+                     ifl["srcintf"]), ("destination interface", ifl["dstintf"])) if not v]
+            src, dst, svcs = src or [ANY], dst or [ANY], svcs or [ANY]
+            ifl = {k: v or [ANY] for k, v in ifl.items()}
+            why = f"it uses {', '.join(missing)}, which could not be converted and was left out of the rule" + (
+                f"; nothing was left in its {' and '.join(empty)} list, so it is written as any" if empty else "")
+            note(m, lvl, "policy", f"{tag} converted DISABLED: {why}. Review it before enabling.{lose}")
         users = (e.get("groups") or []) + (e.get("users") or []) + (e.get("fsso-groups") or [])
         pool = ""
         if e.get1("nat") == "enable" and e.get1("ippool") == "enable" and e.get("poolname"):
@@ -574,8 +596,9 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
         sc = e.get1("schedule", "always")
         if sc != "always":
             used_sched.setdefault(sc, []).append(e.name)
+        on = e.get1("status", "enable") != "disable"
         m["rules"].append(model.rule(
-            e.name, name=nm, enabled=e.get1("status", "enable") != "disable" and not missing,
+            e.name, name=nm, enabled=on and not missing, **({"disabled_why": why} if on and why else {}),
             src_if=ifl["srcintf"], dst_if=ifl["dstintf"], src=src, dst=dst, services=svcs, action=action,
             log=e.get1("logtraffic") == "all", nat=e.get1("nat") == "enable" and not central, pool=pool if not central else "",
             users=users, schedule="" if sc == "always" else sc, comment=e.get1("comments"),
@@ -589,15 +612,16 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
 def _read_central_snat(m, T, amap, pools):
     for e in T("firewall central-snat-map"):
         tag = f"Central SNAT rule {e.name}"
+        drop = lambda msg: _gone(m, "warn", "nat", "nat", f"central-snat-{e.name}", msg, "manual")
         ins, outs = e.get("srcintf") or ["any"], e.get("dstintf") or ["any"]
         oa, da = e.get("orig-addr") or ["all"], e.get("dst-addr") or ["all"]
         if len(ins) > 1 or len(outs) > 1 or len(oa) > 1 or len(da) > 1 or any(x not in amap for x in oa + da):
-            note(m, "warn", "nat", f"{tag} not converted: it lists several interfaces/addresses or unknown addresses; recreate it by hand.")
+            drop(f"{tag} not converted: it lists several interfaces/addresses or unknown addresses; recreate it by hand.")
             continue
         pn = e.get("nat-ippool") or []
         trans = pools.get(pn[0], "") if pn else "interface"
         if not trans:
-            note(m, "warn", "nat", f"{tag} not converted: IP pool {pn[0]} could not be converted.")
+            drop(f"{tag} not converted: IP pool {pn[0]} could not be converted.")
             continue
         proto = {"6": "tcp", "17": "udp", "132": "sctp"}.get(e.get1("protocol", "0"), "")
         port = e.get1("orig-port", "0")
@@ -613,23 +637,25 @@ def _read_routes(m, T, ifs, amap, sdwan):
     addrs = {a["name"]: a for a in m["addresses"]}
     for e in T("router static"):
         tag = f"Static route {e.name}"
+        gw, dev = (e.get1("gateway") if e.get1("gateway") != "0.0.0.0" else ""), e.get1("device")
         dst = cidr(e.get("dst")) if e.get("dst") else "0.0.0.0/0"
+        drop = lambda msg: _gone(m, "warn", "route", "route", model.key_of("route", {"dst": dst or e.get1("dstaddr") or e.name,
+                                 "gateway": gw, "interface": dev}), msg, "manual")
         if e.get1("dstaddr"):
             a = addrs.get(e.get1("dstaddr"))
             dst = a["value"] if a and a["type"] in ("host", "subnet") else ""
         try:
             dst = str(ipaddress.IPv4Network(dst, strict=False))
         except ValueError:
-            note(m, "warn", "route", f"{tag} not converted: its destination is not a plain subnet.")
+            drop(f"{tag} not converted: its destination is not a plain subnet.")
             continue
         if e.get1("blackhole") == "enable":
-            note(m, "warn", "route", f"{tag} ({dst}) is a blackhole route and was not converted; add a null/blackhole "
+            drop(f"{tag} ({dst}) is a blackhole route and was not converted; add a null/blackhole "
                  "route on the target or that traffic follows a less specific route.")
             continue
         if e.get1("internet-service") or e.get1("internet-service-custom"):
-            note(m, "warn", "route", f"{tag} matches Internet Service objects and was not converted.")
+            drop(f"{tag} matches Internet Service objects and was not converted.")
             continue
-        gw = e.get1("gateway") if e.get1("gateway") != "0.0.0.0" else ""
         d, pr = e.get1("distance", "10"), e.get1("priority")
         dist, on, com = int(d) if d.isdigit() else 10, e.get1("status", "enable") != "disable", e.get1("comment")
         rt = lambda *a: dict(model.route(*a), **({"priority": int(pr)} if pr.isdigit() else {}))
@@ -637,7 +663,7 @@ def _read_routes(m, T, ifs, amap, sdwan):
         if zones:
             mem = [x for z in zones for x in sdwan.get(z, []) if x[0]]
             if not mem:
-                note(m, "warn", "route", f"{tag} ({dst}) goes through SD-WAN zone {', '.join(zones)}, which has no members; not converted.")
+                drop(f"{tag} ({dst}) goes through SD-WAN zone {', '.join(zones)}, which has no members; not converted.")
                 continue
             for p, mgw, mon in mem:
                 m["routes"].append(rt(dst, mgw or gw, p, dist, on and mon, com))
@@ -647,9 +673,8 @@ def _read_routes(m, T, ifs, amap, sdwan):
                      "over only when a port goes down (no health checks)" if len(mem) > 1 else "") +
                  ". SD-WAN rules, health checks and member priorities are not kept; set distances by hand for a primary/backup link.")
             continue
-        dev = e.get1("device")
         if dev and dev not in ifs:
-            note(m, "warn", "route", f"{tag} ({dst}) uses interface {dev}, which is not in this VDOM; not converted.")
+            drop(f"{tag} ({dst}) uses interface {dev}, which is not in this VDOM; not converted.")
             continue
         m["routes"].append(rt(dst, gw, dev, dist, on, com))
 
@@ -672,8 +697,9 @@ def _read_vpns(m, T, amap):
         extra = "dial-up (dynamic peer)" if typ == "dynamic" else "with no remote gateway" if not peer else ""
         note(m, "warn", "vpn", f"IPsec tunnel {e.name} read as a summary only {('(' + extra + ') ') if extra else ''}"
              "- pre-shared keys and certificates are never carried over.")
-    if T("vpn ipsec phase1"):
-        note(m, "warn", "vpn", f"{len(T('vpn ipsec phase1'))} policy-based IPsec tunnels not converted.")
+    for e in T("vpn ipsec phase1"):
+        _gone(m, "warn", "vpn", "vpn", e.name, f"IPsec tunnel {e.name} not converted: policy-based IPsec has no equivalent; "
+              "use a route-based tunnel.", "manual")
 
 
 def _note_left_out(m, T, S):
@@ -729,6 +755,20 @@ STAT = {"system interface": "interfaces", "vpn ipsec phase1-interface": "vpns", 
         "system zone": "zones", "firewall address": "addresses", "firewall addrgrp": "addr_groups",
         "firewall service custom": "services", "firewall service group": "svc_groups", "firewall ippool": "pools",
         "firewall vip": "vips", "firewall vipgrp": "vip_groups", "router static": "routes", "firewall policy": "rules"}
+MAX_POLICY_ID = 4294967294                       # highest FortiOS policy id
+OPTIONS = {"keep_names", "policy_index_start", "iface_disabled", "nat_mode", "skip:interfaces", "skip:objects"}  # migrate.live
+VENDOR = {"fortigate": "FortiGate", "sophos": "Sophos", "asa": "ASA"}
+SEV = ("converted", "changed", "partial", "disabled", "manual", "unsupported", "skipped")   # ledger: most serious last
+OBJ_SECS = ("firewall address", "firewall addrgrp", "firewall service custom", "firewall service group")
+# Section files in paste order (F12). VPN before zones/routes/policies: they use its tunnel interfaces. The writer has no
+# schedules or central SNAT (policy NAT only), so the plan's 06-schedule and 11-central-snat files never occur.
+PARTS = (("01-system-interface", ("system interface",)),
+         ("02-vpn-ipsec", ("vpn ipsec phase1-interface", "vpn ipsec phase2-interface")),
+         ("03-system-zone", ("system zone",)), ("04-firewall-address", ("firewall address",)),
+         ("05-firewall-addrgrp", ("firewall addrgrp",)),
+         ("06-firewall-service", ("firewall service custom", "firewall service group")),
+         ("07-firewall-ippool", ("firewall ippool",)), ("08-firewall-vip", ("firewall vip", "firewall vipgrp")),
+         ("09-router-static", ("router static",)), ("10-firewall-policy", ("firewall policy",)))
 
 
 def _q(v):
@@ -781,18 +821,36 @@ def _pre_sigs():
 PRE_SIG = _pre_sigs()
 
 
+def _version():
+    """Ark's version for script headers: app.VERSION, '' when app cannot be imported."""
+    main = sys.modules.get("__main__")
+    if getattr(main, "APP", "") == "Ark":                # python app.py: do not import a second copy of it
+        return main.VERSION
+    try:
+        import app
+        return app.VERSION
+    except Exception:
+        return ""
+
+
 def write(m, opts=None):
+    """-> {"files": [combined script, NN-section files..., README-load-order.txt] (all kind "script"), "notes", "stats",
+    "ledger": one row per source object, "renames": {kind: {old: new}} (also in m["renames"]), "vpn_keys": [tunnels whose
+    typed key is in the output]}."""
     try:
         return _Writer(m, opts or {}).run()
     except Exception as e:                               # contract: odd input gives a note, not a crash
-        return {"files": [{"name": "fortigate.txt", "content": "", "kind": "script"}], "stats": {},
+        return {"files": [{"name": "fortigate.txt", "content": "", "kind": "script"}], "stats": {}, "ledger": [],
                 "notes": [{"level": "error", "area": "output", "msg": f"The FortiGate script could not be written "
                            f"({type(e).__name__}: {e}). Nothing was produced; report this file."}]}
 
 
 class _Writer:
     def __init__(self, m, opts):
-        self.m, self.notes = m, []
+        self.m, self.src, self.opts, self.notes = m, m, opts, []    # self.m may become a copy (vpns() adds routes)
+        self.L, self.rows, self.keyed, self.inside, self.vip_fail = {"ledger": []}, {}, [], {}, []
+        self.skip, self.keys = set(opts.get("skip_sections") or ()), opts.get("vpn_keys") or {}
+        self.exists = {(k, model.key_of(k, o)) for lst, k in model.LISTS.items() for o in m.get(lst) or [] if o.get("exists")}
         self.ifmap = {k: v for k, v in (opts.get("ifmap") or {}).items() if v and str(v.get("port", "")).strip()}
         self.A, self.S = model.index(m)
         self.agroups = {g["name"]: g for g in m["addr_groups"]}
@@ -803,36 +861,160 @@ class _Writer:
         self.port_of, self.zone_of, self.in_zone = {}, {}, {}
         self.aname, self.sname, self.pname, self.vip_of = {}, {}, {}, {}
         self.cli, self.objs, self.vip_lines, self.vip_used, self.nat_failed = {}, {}, {}, set(), set()
-        self.vip_by_nat, self.vip_info, self.vipgrp, self.tunnels = {}, {}, {}, {}
+        self.vip_by_nat, self.vip_info, self.vipgrp, self.tunnels, self.omitted = {}, {}, {}, {}, set()
 
-    def say(self, level, area, msg):
+    def say(self, level, area, msg, lk=None, status="", action="", target=""):
+        """A note; with lk = (kind, source name) and a status also that object's ledger row (reason = the note)."""
         self.notes.append({"level": level, "area": area, "msg": msg})
+        if lk and status:
+            self.add(lk, status, msg, action, target)
+
+    def add(self, lk, status, reason="", action="", target="", line=None):
+        """A ledger row for source object lk (F1); run() keeps the most serious row per object."""
+        row = model.ledger(self.L, lk[0], lk[1], status, reason, action, target, line)
+        self.rows.setdefault((lk[0], row["name"]), []).append(row)
+
+    def fit(self, kind, name, taken, lk=None, pre=None):
+        """FortiGate name for an emitted object (F3); a change goes to m["renames"] and the object's ledger rows."""
+        src = str(name)
+        n, why = _names.fit("fortigate", kind, re.sub(pre, "_", src) if pre else src, taken)
+        if n != src and lk:
+            whys = ([why.rsplit(": ", 1)[1]] if why else []) + (["forbidden characters"] if pre and re.search(pre, src) else [])
+            model.rename(self.src, lk[0], src, n)
+            self.add(lk, "changed", f"renamed {src} to {n}: {', '.join(dict.fromkeys(whys))}", target=n)
+        return n
+
+    def omit(self, sec, lk):
+        """Why an object that could be written is left out (options, delta export), or ''."""
+        if sec == "system interface" and "interfaces" in self.skip:
+            return "not selected (interfaces unticked): the port must exist on the target as named"
+        if sec in OBJ_SECS and "objects" in self.skip:
+            return "not selected (objects unticked): it must exist on the target with this name"
+        return "already on the target (delta export): not written" if lk in self.exists else ""
+
+    def marks(self, lk, seen):
+        """'# Error:' / '# Warning:' lines for one object's ledger rows, once per file (F12)."""
+        if lk is None or lk in seen or lk in self.omitted:
+            return []
+        seen.add(lk)
+        out = []
+        for r in self.rows.get(lk, []):
+            if r["status"] not in ("converted", "skipped"):
+                warn = r["status"] in ("changed", "partial") or r["reason"] == "disabled in the source"
+                out.append(f"# {'Warning' if warn else 'Error'}: " + re.sub(r"\s+", " ", r["reason"].replace("?", "")).strip())
+        return list(dict.fromkeys(out))
+
+    def block(self, sec, seen):
+        body, out = self.cli.get(sec) or [], []
+        if body and (sec == "system interface" and "interfaces" in self.skip or sec in OBJ_SECS and "objects" in self.skip):
+            out.append(f"# Warning: config {sec} is left out (not selected in the options): what the script uses from it "
+                       "must already exist on the target." + (" Only objects whose name changes are written."
+                                                              if any(k is not None for k, _, _ in body) else ""))
+        for k, lines, lk in body:
+            out += self.marks(lk, seen)                  # also where an object that was not written would have been
+            if k is not None:
+                out += [f"    edit {k}"] + [f"        {l}" for l in lines] + ["    next"]
+        if any(k is not None for k, _, _ in body):
+            out = [f"config {sec}"] + out + ["end"]
+        return "".join(l + "\n" for l in out)
 
     def run(self):
         self.interfaces()
         self.vpns()
         self.zones_()
         self.vips()
-        rules = self.rules()
+        self.cli["firewall policy"] = self.rules()
         self.routes()
+        self.carry()
         self.objects()
-        order = ["system interface", "vpn ipsec phase1-interface", "vpn ipsec phase2-interface", "system zone",
-                 "firewall address", "firewall addrgrp", "firewall service custom", "firewall service group",
-                 "firewall ippool", "firewall vip", "firewall vipgrp", "router static", "firewall policy"]
-        self.cli["firewall policy"] = rules
-        text = ""
-        for sec in order:
-            body = self.cli.get(sec) or []
-            if body:
-                text += f"config {sec}\n" + "".join(
-                    f"    edit {k}\n" + "".join(f"        {l}\n" for l in lines) + "    next\n" for k, lines in body) + "end\n"
-        stats = {STAT[k]: len(v) for k, v in self.cli.items() if v}
-        stats["rules_disabled"] = sum(1 for _, l in rules if "set status disable" in l)
-        host = re.sub(r"[^\w.-]", "_", self.m.get("hostname") or "") or self.m.get("vendor", "source")
-        if not text:
+        renamed = []
+        for sec, body in self.cli.items():               # left out by an option or the delta export, each with a row
+            for j, (k, lines, lk) in enumerate(body):
+                why = k is not None and self.omit(sec, lk)
+                if why and sec in OBJ_SECS and lk and lk not in self.exists and k != _q(lk[1]):
+                    renamed.append(f"{lk[1]} -> {k.strip(chr(34))}")
+                    continue                             # a new name cannot be on the target yet: written anyway
+                if why:
+                    body[j] = (None, None, lk)
+                    self.omitted.add(lk)                 # not written on purpose: no '# Error:' line in its place
+                    if lk:
+                        self.add(lk, "skipped", why)
+        if renamed:
+            self.say("warn", "objects", f"Objects are unticked, but {len(renamed)} get a new name on FortiGate, so the target "
+                     f"cannot have them yet: they are written anyway ({', '.join(renamed[:20])}{' ...' if len(renamed) > 20 else ''}).")
+        self.fill()
+        stats = {STAT[k]: sum(1 for e in v if e[0] is not None) for k, v in self.cli.items()}
+        stats = {k: v for k, v in stats.items() if v}
+        stats["rules_disabled"] = sum(1 for k, l, _ in self.cli["firewall policy"] if k is not None and "set status disable" in l)
+        host = re.sub(r"[^\w.-]", "_", self.src.get("hostname") or "") or self.src.get("vendor", "source")
+        if not any(e[0] is not None for v in self.cli.values() for e in v):
             self.say("error", "output", "Nothing could be written: map at least one interface.")
-        return {"files": [{"name": f"{host}-to-fortigate.txt", "content": text, "kind": "script"}],
-                "notes": self.notes, "stats": stats}
+        led = []
+        for rs in self.rows.values():
+            r = max(rs, key=lambda x: SEV.index(x["status"]))
+            led.append(dict(r, target=r["target"] or next((x["target"] for x in rs if x["target"]), ""),
+                            line=r["line"] if r["line"] is not None else next((x["line"] for x in rs if x["line"] is not None), None)))
+        return {"files": self.files(host, stats), "notes": self.notes, "stats": stats, "ledger": led,
+                "renames": self.src.get("renames") or {}, "vpn_keys": list(self.keyed)}
+
+    def fill(self):
+        """A row for every source object no step reported on (F1: nothing is dropped silently)."""
+        for x, vs in self.vip_of.items():                # NAT public addresses are written as the VIPs
+            lk = ("addr_group" if x in self.agroups else "address", x)
+            if lk not in self.rows and any(v in self.vip_used for v in vs):
+                self.add(lk, "changed", f"written as VIP {', '.join(vs)}", target=", ".join(vs))
+        for lst, kind in model.LISTS.items():
+            for o in self.src.get(lst) or []:
+                lk, act = (kind, model.key_of(kind, o)), ""
+                if lk in self.rows:
+                    continue
+                if lk in self.exists:
+                    st, why = "skipped", "already on the target (delta export): not written"
+                elif kind == "interface":
+                    st, why = "skipped", ("tunnel interface of an IPsec tunnel that was not written" if o.get("kind") == "tunnel"
+                                          else "left out in the port map")
+                elif kind == "address" and o["name"] in self.inside:
+                    st, why = "changed", f"carried inside VIP {self.inside[o['name']]} (no address object needed)"
+                elif kind in ("address", "addr_group", "service", "svc_group", "zone"):
+                    st, why = "skipped", "not used by any written rule (the FortiGate script carries only what written rules use)"
+                elif kind == "nat" and not o.get("enabled", True):
+                    st, why = "skipped", "disabled in the source: not written"
+                else:
+                    st, why, act = "manual", "not in the output; see the notes", "Create it on the target if needed."
+                self.add(lk, st, why, act)
+
+    def header(self, stats, err, warn):
+        s, o = self.src, self.opts
+        src = " ".join(str(x) for x in (s.get("hostname"), VENDOR.get(s.get("vendor"), s.get("vendor")), s.get("version")) if x)
+        val = lambda v: "/".join(map(str, v)) or "none" if isinstance(v, list) else {True: "on", False: "off"}.get(v, v)
+        opt = [f"{k}={val(o[k])}"
+               for k in ("skip_sections", "keep_names", "policy_index_start", "iface_disabled", "nat_mode") if k in o]
+        lines = [f"Ark {_version()} - FortiGate CLI script (FortiOS 7.x, one VDOM)", f"Source: {src or 'unknown'}"] + \
+                ([f"Date: {o['date']}"] if o.get("date") else []) + (["Options: " + ", ".join(opt)] if opt else []) + \
+                ["Contents: " + ", ".join(f"{k} {v}" for k, v in stats.items() if v),
+                 f"{err} errors and {warn} warnings are marked in the files.",
+                 "Search this file for lines starting with # Error: and # Warning: before loading."]
+        return "".join(f"# {_txt(l, 1000)}\n" for l in lines) + "\n"
+
+    def files(self, host, stats):
+        """The combined script, one file per section in paste order and README-load-order.txt (F12)."""
+        parts = [(n, "".join(self.block(s, seen) for s in secs), sum(1 for s in secs for e in self.cli.get(s) or [] if e[0] is not None))
+                 for n, secs in PARTS for seen in [set()]]
+        parts = [p for p in parts if p[1]]
+        text, main = "".join(b for _, b, _ in parts), f"{host}-to-fortigate.txt"
+        if not text:
+            return [{"name": main, "content": "", "kind": "script"}]
+        head = self.header(stats, len(re.findall(r"^# Error:", text, re.M)), len(re.findall(r"^# Warning:", text, re.M)))
+        readme = [f"Ark {_version()} - FortiGate script for {host}".replace("Ark  ", "Ark "), "",
+                  f"Paste {main} in one go, or the parts below one by one in this order (each part only after the one before",
+                  "it loaded without errors):"] + [f"  {k}. {n}.txt ({c} entries)" for k, (n, _, c) in enumerate(parts, 1)] + [
+                  "", "Before loading: search the files for lines starting with # Error: and # Warning:.",
+                  "Paste from the console or from a port the script does not change.",
+                  "After each part run: diagnose debug config-error-log read   (lists the lines the FortiGate refused)."]
+        return [{"name": main, "content": head + text, "kind": "script"}] + \
+            [{"name": f"{n}.txt", "content": head + f"# Part {n}: load the parts in the order of README-load-order.txt.\n\n" + b,
+              "kind": "script"} for n, b, _ in parts] + \
+            [{"name": "README-load-order.txt", "content": "\n".join(readme) + "\n", "kind": "script"}]
 
     # -- interfaces, zones ------------------------------------------------------------------------------
     def interfaces(self):
@@ -841,13 +1023,14 @@ class _Writer:
             row = self.ifmap.get(i["name"])
             if not row:
                 continue
-            p = str(row["port"]).strip()
+            p, lk = str(row["port"]).strip(), ("interface", i["name"])
             if i["kind"] == "tunnel":                    # the engineer pointed it at an interface the target already has
                 self.port_of[i["name"]] = p
+                self.add(lk, "changed", f"uses the target's existing interface {p} (not created)", target=p)
                 continue
             if p in owner:
                 self.say("warn", "interface", f"{i['name']} and {owner[p]} both map to {p}: only {owner[p]}'s address is "
-                         f"written and rules of both use {p}.")
+                         f"written and rules of both use {p}.", lk, "partial", target=p)
                 self.port_of[i["name"]] = p
                 continue
             lines = []
@@ -857,7 +1040,9 @@ class _Writer:
             if creates and (len(p) > 15 or i["kind"] == "vlan" and (not parent or i["vlan"] is None)):
                 self.say("error", "interface", f"{kind} {i['name']} not written: " + (
                     f"the name {p} is longer than 15 characters" if len(p) > 15 else "its parent interface is not mapped"
-                    if not parent else "it has no VLAN ID") + ". Rules and routes that use it are left out.")
+                    if not parent else "it has no VLAN ID") + ". Rules and routes that use it are left out.",
+                    lk, "manual", "Create it on the target by hand.")
+                out.append((None, None, lk))
                 continue
             if i["kind"] == "vlan":
                 lines += ['set vdom "root"', f"set interface {_q(parent)}", f"set vlanid {i['vlan']}"]
@@ -870,25 +1055,28 @@ class _Writer:
                          "(no address, not in a switch, zone or policy) on the target.")
             elif i["kind"] in ("aggregate", "switch"):
                 self.say("info", "interface", f"{i['name']} ({i['kind']} of {', '.join(i['members']) or 'no ports'}) is "
-                         f"written onto {p} as one interface; its member ports are not recreated.")
+                         f"written onto {p} as one interface; its member ports are not recreated.", lk, "changed", target=p)
             if i["mode"] in ("dhcp", "pppoe"):
                 lines.append(f"set mode {i['mode']}")
                 if i["mode"] == "pppoe":
-                    self.say("warn", "interface", f"{p}: PPPoE username and password must be entered on the target.")
+                    self.say("warn", "interface", f"{p}: PPPoE username and password must be entered on the target.", lk,
+                             "partial", "Enter the PPPoE account on the target.", p)
             elif i["ip"]:
                 try:
                     n = ipaddress.IPv4Interface(i["ip"])
                     lines += ["set mode static", f"set ip {n.ip} {n.netmask}"]
                 except ValueError:
-                    self.say("warn", "interface", f"{i['name']}: address '{i['ip']}' is not valid and was left out.")
+                    self.say("warn", "interface", f"{i['name']}: address '{i['ip']}' is not valid and was left out.", lk,
+                             "partial", "Set the address on the target.", p)
             acc = list(dict.fromkeys(ACCESS[a.lower()] for a in i["access"] if a.lower() in ACCESS))
             drop = [a for a in i["access"] if a.lower() not in ACCESS]
             if drop:
-                self.say("info", "interface", f"{p}: management access {', '.join(drop)} has no FortiGate equivalent.")
+                self.say("info", "interface", f"{p}: management access {', '.join(drop)} has no FortiGate equivalent.", lk,
+                         "partial", target=p)
             if "telnet" in acc and self.m.get("vendor") != "fortigate":
                 acc.remove("telnet")
                 self.say("warn", "interface", f"{p}: telnet management access (cleartext) was not enabled; use SSH, or add "
-                         "telnet to allowaccess by hand if it is really needed.")
+                         "telnet to allowaccess by hand if it is really needed.", lk, "partial", target=p)
             mg = [a for a in acc if a in ("ssh", "https", "http")]
             if mg and self.m.get("vendor") == "asa":
                 self.say("warn", "interface", f"{p}: management access {', '.join(mg)} is open to every address that reaches "
@@ -903,16 +1091,22 @@ class _Writer:
                 lines.append(f"set alias {_q(_txt(alias, 25))}")
             if i["description"]:
                 lines.append(f"set description {_q(_txt(i['description'], 255))}")
-            if not i["enabled"]:
+            down = self.opts.get("iface_disabled") and not re.match(r"mgmt|management", p, re.I)   # never lock out the admin port
+            if not i["enabled"] or down:
                 lines.append("set status down")
+            if down and i["enabled"] and not self.omit("system interface", lk):
+                self.add(lk, "changed", f"{p} is written switched off (set status down): option 'import interfaces switched "
+                         "off'.", "Bring it up at cutover (set status up).", p)
             owner[p] = i["name"]
             self.port_of[i["name"]] = p
             self.taken_if.add(p.lower())
+            self.add(lk, "converted", target=p)
             if lines:
-                out.append((_q(p), lines))
-        out.sort(key=lambda x: any(l.startswith("set vlanid") for l in x[1]))      # VLANs after their parents
-        if out:
-            self.say("warn", "interface", "The script changes interfaces " + ", ".join(k.strip('"') for k, _ in out) + ". Paste "
+                out.append((_q(p), lines, lk))
+        out.sort(key=lambda x: any(l.startswith("set vlanid") for l in x[1] or []))   # VLANs after their parents
+        shown = [k.strip('"') for k, _, lk in out if k and not self.omit("system interface", lk)]
+        if shown:
+            self.say("warn", "interface", "The script changes interfaces " + ", ".join(shown) + ". Paste "
                      "it from the console or a port it does not change, and first take these ports out of the target's "
                      "built-in switch or zones.")
         self.cli["system interface"] = out
@@ -920,11 +1114,11 @@ class _Writer:
     def vpns(self):
         out1, out2 = [], []
         for v in self.m["vpns"]:
-            why = []
+            why, lk = [], ("vpn", v["name"])
             port = self.port_of.get(v["interface"])
             if v["name"] in self.port_of:
                 self.say("info", "vpn", f"IPsec tunnel {v['name']} not written: its tunnel interface is mapped to "
-                         f"{self.port_of[v['name']]}, which must already exist on the target.")
+                         f"{self.port_of[v['name']]}, which must already exist on the target.", lk, "skipped")
                 continue
             try:
                 ipaddress.IPv4Address(v["peer"])
@@ -949,41 +1143,59 @@ class _Writer:
             except ValueError:
                 why.append("its protected networks are not plain subnets")
             if why:
+                bad = any("FortiGate form" in w or "pre-shared key" in w for w in why)
                 self.say("warn", "vpn", f"IPsec tunnel {v['name']} (peer {v['peer'] or '?'}) not written: {'; '.join(why)}. "
-                         "Create it on the target by hand, then map its tunnel interface.")
+                         "Create it on the target by hand, then map its tunnel interface.", lk,
+                         "unsupported" if bad else "manual", "Create it on the target by hand.")
+                out1.append((None, None, lk))
                 continue
-            t = model.safe_name(v["name"], 15, self.taken_if, r"[^\w.\-]")
+            t = self.fit("interface", v["name"], self.taken_if, lk, r"[^\w.\-]")     # a phase1-interface is an interface: 15
+            key = self.keys.get(v["name"])
+            if key and (not isinstance(key, str) or "?" in key or not re.fullmatch(r"[ -~]+", key)):
+                self.say("warn", "vpn", f"IPsec tunnel {t}: the typed key " + ("contains '?', which the FortiOS console reads "
+                         "as help" if isinstance(key, str) and "?" in key else "holds a line break, a control character or a "
+                         "non-ASCII character, which a pasted script cannot carry") + ", so it was not written. Enter it on "
+                         "the target by hand.")
+                key = None
             dh = [f"set dhgrp {' '.join(dict.fromkeys(x.group() for x in dhs))}"] if dhs else []
             out1.append((_q(t), [f"set interface {_q(port)}", f"set ike-version {v['ike']}", "set peertype any",
                                  "set net-device disable", "set proposal " + " ".join(dict.fromkeys(p1))] + dh +
-                       [f"set remote-gw {v['peer']}", f"set psksecret {_q(secrets.token_urlsafe(24))}"] +
-                       ([f"set comments {_q(_txt(v['comment'], 255))}"] if v["comment"] else [])))
+                       [f"set remote-gw {v['peer']}", f"set psksecret {_q(key or secrets.token_urlsafe(24))}"] +
+                       ([f"set comments {_q(_txt(v['comment'], 255))}"] if v["comment"] else []), lk))
             for k, (a, b) in enumerate(pairs, 1):
                 out2.append((_q(t if len(pairs) == 1 else f"{t}-{k}"), [
                     f"set phase1name {_q(t)}", "set proposal " + " ".join(dict.fromkeys(p2))] + dh +
-                    [f"set src-subnet {a.network_address} {a.netmask}", f"set dst-subnet {b.network_address} {b.netmask}"]))
+                    [f"set src-subnet {a.network_address} {a.netmask}", f"set dst-subnet {b.network_address} {b.netmask}"], lk))
                 if b.prefixlen and not any(r["interface"] == v["name"] and r["dst"] == str(b) for r in self.m["routes"]):
-                    self.m = dict(self.m, routes=self.m["routes"] + [model.route(str(b), "", v["name"], 10, True, f"to {t}")])
+                    self.m = dict(self.m, routes=self.m["routes"] + [dict(model.route(str(b), "", v["name"], 10, True, f"to {t}"),
+                                                                          added=True)])
             self.port_of[v["name"]] = t
             self.tunnels[t] = v
-            self.say("warn", "vpn", f"IPsec tunnel {t} written with a RANDOM pre-shared key: set the real key "
-                     f"(config vpn ipsec phase1-interface / edit {t} / set psksecret ...) and check proposals and PFS against the peer.")
+            if any(i["name"] == v["name"] for i in self.m["interfaces"]):
+                self.add(("interface", v["name"]), "converted", "created by its IPsec tunnel", target=t)
+            if key:                                      # F13: the typed key goes into the output, never into notes
+                self.keyed.append(v["name"])
+                self.add(lk, "converted", target=t)
+            else:
+                self.say("warn", "vpn", f"IPsec tunnel {t} written with a RANDOM pre-shared key: set the real key "
+                         f"(config vpn ipsec phase1-interface / edit {t} / set psksecret ...) and check proposals and PFS "
+                         "against the peer.", lk, "partial", "Enter the real key on the target.", t)
         self.cli["vpn ipsec phase1-interface"], self.cli["vpn ipsec phase2-interface"] = out1, out2
 
     def zones_(self):
         out, used = [], {}
         for z in self.m["zones"]:
-            mem = []
+            mem, lk = [], ("zone", z["name"])
             for x in z["interfaces"]:
                 p = self.port_of.get(x)
                 if p and p in used:
-                    self.say("warn", "zone", f"{p} is already in zone {used[p]}; it is not added to zone {z['name']}.")
+                    self.say("warn", "zone", f"{p} is already in zone {used[p]}; it is not added to zone {z['name']}.", lk, "partial")
                 elif p and p not in mem:
                     mem.append(p)
             if not mem:
-                self.say("info", "zone", f"Zone {z['name']} not written: none of its interfaces is mapped.")
+                self.say("info", "zone", f"Zone {z['name']} not written: none of its interfaces is mapped.", lk, "skipped")
                 continue
-            zn = model.safe_name(z["name"], 35, self.taken_if, FGT_BAD)
+            zn = self.fit("zone", z["name"], self.taken_if, lk)
             if zn != z["name"]:
                 self.say("info", "zone", f"Zone {z['name']} is written as {zn} (length, characters, or the name of a port).")
             self.zone_of[z["name"]] = zn
@@ -992,10 +1204,11 @@ class _Writer:
                     self.in_zone[x] = zn
             used.update({p: zn for p in mem})
             out.append((_q(zn), ["set interface " + " ".join(map(_q, mem))] +
-                        (["set intrazone allow"] if z.get("intrazone") == "allow" else [])))
+                        (["set intrazone allow"] if z.get("intrazone") == "allow" else []), lk))
+            self.add(lk, "converted", target=zn)
             if z.get("sdwan"):
                 self.say("info", "zone", f"SD-WAN zone {z['name']} written as a plain zone {zn} of {', '.join(mem)}; SD-WAN "
-                         "rules and health checks are not converted.")
+                         "rules and health checks are not converted.", lk, "changed", target=zn)
         self.cli["system zone"] = out
 
     def tif(self, x):
@@ -1028,8 +1241,9 @@ class _Writer:
             return None
         if a["type"] == "any":
             r = ["all"]
+            self.add(("address", x), "converted", target="all")
         elif a["type"] == "group":
-            mem, drop = [], []
+            mem, drop, lk = [], [], ("addr_group", x)
             for y in self.agroups[x]["members"]:
                 t = self.aref(y)
                 (mem if t else drop).append(t[0] if t else y)
@@ -1037,24 +1251,34 @@ class _Writer:
                 mem = ["all"]
             if drop:
                 self.say("warn", "address", f"Address group {x}: members {', '.join(drop)} could not be written and were left "
-                         "out (rules using it match less; for deny rules that means more traffic is allowed).")
+                         "out (rules using it match less; for deny rules that means more traffic is allowed).", lk, "partial",
+                         "Create the missing members on the target and add them to the group.")
             r = None
             if mem == ["all"]:
                 r = ["all"]
+                self.add(lk, "changed", "it holds all addresses: rules use all instead", target="all")
             elif mem:
-                n = model.safe_name(x, 79, self.taken_a, FGT_BAD)
+                n = self.fit("addr_group", x, self.taken_a, lk)
                 self.objs.setdefault("firewall addrgrp", []).append((n, x, [f"set member {' '.join(map(_q, mem))}"] +
                                                                     self.comment(self.agroups[x]["comment"])))
-                r = [n]
-        else:
-            lines = self.addr_lines(a)
-            r = None
-            if lines:
-                n = model.safe_name(x, 79, self.taken_a, FGT_BAD)
-                self.objs.setdefault("firewall address", []).append((n, x, lines + self.comment(a.get("comment"))))
+                self.add(lk, "converted", target=n)
                 r = [n]
             else:
-                self.say("warn", "address", f"Address {x} ({a['type']} '{a.get('value', '')}') cannot be written on FortiGate.")
+                self.say("warn", "address", f"Address group {x} not written: none of its members can be written on FortiGate.",
+                         lk, "unsupported", "Create it on the target by hand.")
+                self.objs.setdefault("firewall addrgrp", []).append((None, x, None))
+        else:
+            lines, lk = self.addr_lines(a), ("address", x)
+            r = None
+            if lines:
+                n = self.fit("address", x, self.taken_a, lk)
+                self.objs.setdefault("firewall address", []).append((n, x, lines + self.comment(a.get("comment"))))
+                self.add(lk, "converted", target=n)
+                r = [n]
+            else:
+                self.say("warn", "address", f"Address {x} ({a['type']} '{a.get('value', '')}') cannot be written on FortiGate.",
+                         lk, "unsupported", "Create it on the target by hand, or change the rules that use it.")
+                self.objs.setdefault("firewall address", []).append((None, x, None))
         self.aname[x] = r
         return r
 
@@ -1090,8 +1314,12 @@ class _Writer:
         s = self.S.get(x)
         if s is None:
             return None
+        lk = ("svc_group" if s["proto"] == "group" else "service", x)
         if x in PRE_SIG and _sig(x, self.S, self.sgroups) == PRE_SIG[x]:
             r = [x]                                      # the target's own built-in, same definition
+            self.add(lk, "converted", target=x)
+            for y in model.flatten(x, self.sgroups) if s["proto"] == "group" else []:
+                self.add(("service", y), "changed", f"covered by the FortiGate built-in {x}", target=x)
         elif s["proto"] == "group":
             mem, drop = [], []
             for y in self.sgroups[x]["members"]:
@@ -1101,31 +1329,42 @@ class _Writer:
                 mem = ["ALL"]
             if drop:
                 self.say("warn", "service", f"Service group {x}: members {', '.join(drop)} could not be written and were left "
-                         "out (rules using it match less; for deny rules that means more traffic is allowed).")
+                         "out (rules using it match less; for deny rules that means more traffic is allowed).", lk, "partial",
+                         "Create the missing members on the target and add them to the group.")
             r = None
             if mem == ["ALL"]:
                 r = ["ALL"]
+                self.add(lk, "changed", "it holds all services: rules use ALL instead", target="ALL")
             elif mem:
-                n = self.svc_name(x)
+                n = self.svc_name(x, lk)
                 self.objs.setdefault("firewall service group", []).append(
                     (n, x, [f"set member {' '.join(map(_q, mem))}"] + self.comment(self.sgroups[x]["comment"])))
+                self.add(lk, "converted", target=n)
                 r = [n]
+            else:
+                self.say("warn", "service", f"Service group {x} not written: none of its members can be written on FortiGate.",
+                         lk, "unsupported", "Create it on the target by hand.")
+                self.objs.setdefault("firewall service group", []).append((None, x, None))
         elif s["proto"] == "any":
             r = ["ALL"]
+            self.add(lk, "converted", target="ALL")
         else:
             lines = self.svc_lines(s)
             r = None
             if lines:
-                n = self.svc_name(x)
+                n = self.svc_name(x, lk)
                 self.objs.setdefault("firewall service custom", []).append((n, x, lines + self.comment(s.get("comment"))))
+                self.add(lk, "converted", target=n)
                 r = [n]
             else:
-                self.say("warn", "service", f"Service {x} ({s['proto']}) cannot be written on FortiGate.")
+                self.say("warn", "service", f"Service {x} ({s['proto']}) cannot be written on FortiGate.", lk, "unsupported",
+                         "Create it on the target by hand, or change the rules that use it.")
+                self.objs.setdefault("firewall service custom", []).append((None, x, None))
         self.sname[x] = r
         return r
 
-    def svc_name(self, x):
-        n = model.safe_name(x, 79, self.taken_s, FGT_BAD)
+    def svc_name(self, x, lk):
+        n = self.fit(lk[0], x, self.taken_s, lk)
         if x in PRE:
             self.say("info", "service", f"Service {x} differs from the FortiGate built-in of the same name; written as {n}.")
         return n
@@ -1154,15 +1393,17 @@ class _Writer:
             return self.pname[x]
         t, v = self.value(x)
         sp = _span(v) if t in ("host", "subnet", "range") else None
-        r = None
+        r, lk = None, ("address", x) if x in self.A else None
         if sp:
             typ = (self.A.get(x) or {}).get("pool") or "overload"
             if typ not in ("overload", "one-to-one"):
-                self.say("warn", "nat", f"IP pool {x}: type {typ} is written as overload.")
+                self.say("warn", "nat", f"IP pool {x}: type {typ} is written as overload.", lk, "partial")
                 typ = "overload"
-            r = model.safe_name(x if x in self.A else f"pool-{v}", 79, self.taken_p, FGT_BAD)
+            r = self.fit("ippool", x if lk else f"pool-{v}", self.taken_p, lk)
             self.objs.setdefault("firewall ippool", []).append(
                 (r, x, [f"set type {typ}", f"set startip {sp[0]}", f"set endip {sp[1]}"]))
+            if lk:
+                self.add(lk, "changed", f"written as IP pool {r}", target=r)
         self.pname[x] = r
         return r
 
@@ -1170,9 +1411,9 @@ class _Writer:
         for n in self.m["nat"]:
             if n["kind"] not in ("dnat", "static"):
                 continue
-            tag = f"NAT {n['name']}"
+            tag, lk = f"NAT {n['name']}", ("nat", n["name"])
             if not n.get("enabled", True):
-                self.say("info", "nat", f"{tag} is disabled and was not written.")
+                self.say("info", "nat", f"{tag} is disabled and was not written.", lk, "skipped")
                 continue
             why = ""
             et, ev = self.value(n["orig_dst"])
@@ -1182,7 +1423,8 @@ class _Writer:
             ei = "any" if n["in_if"] in (ANY, "") else self.port_of.get(n["in_if"])
             if n["in_if"] in self.zones:
                 ei = "any"
-                self.say("info", "nat", f"{tag}: listens on zone {n['in_if']}; a FortiGate VIP takes one interface, so it uses 'any'.")
+                self.say("info", "nat", f"{tag}: listens on zone {n['in_if']}; a FortiGate VIP takes one interface, so it uses 'any'.",
+                         lk, "changed")
             if not ext or not mapped:
                 why = "its public or real address is not an IP, subnet or range"
             elif int(ext[1]) - int(ext[0]) != int(mapped[1]) - int(mapped[0]) and not ports:
@@ -1190,7 +1432,7 @@ class _Writer:
             elif not ei:
                 why = f"its interface {n['in_if']} is not mapped"
             elif ext == mapped and not ports:
-                self.say("info", "nat", f"{tag} translates an address to itself and needs nothing on FortiGate.")
+                self.say("info", "nat", f"{tag} translates an address to itself and needs nothing on FortiGate.", lk, "skipped")
                 continue
             src = []
             if not why and n["orig_src"] not in (ANY, ""):
@@ -1210,7 +1452,10 @@ class _Writer:
                 elif tp[0] != tp[1] and tp[1] - tp[0] != op[1] - op[0]:
                     why = "the public and real port ranges differ in size"
             if why:
-                self.say("warn", "nat", f"{tag} not written: {why}. Rules that use its public address are left out.")
+                self.say("warn", "nat", f"{tag} not written: {why}. Rules that use its public address are written without it "
+                         "(disabled) or left out.", lk, "manual" if "not mapped" in why else "unsupported",
+                         "Create it on the target by hand.")
+                self.vip_fail.append((None, None, lk))
                 self.nat_failed.add(n["orig_dst"])
                 continue
             for pr in protos:
@@ -1219,11 +1464,19 @@ class _Writer:
                     lines += ["set portforward enable", f"set protocol {pr}", f"set extport {_pstr(op)}", f"set mappedport {_pstr(tp)}"]
                 if n["kind"] == "static":                # 1:1 both ways: the server's own connections leave with the public IP
                     lines.append("set nat-source-vip enable")
-                vn = model.safe_name(n["name"] + (f"-{pr}" if len(protos) > 1 else ""), 79, self.taken_a, FGT_BAD)
+                vn = self.fit("vip", n["name"] + (f"-{pr}" if len(protos) > 1 else ""), self.taken_a,
+                              lk if len(protos) == 1 else None)
                 self.vip_lines[vn] = (lines + self.comment(n["comment"]), n["name"])
-                self.vip_info[vn] = {"ei": ei, "pf": (pr, op, tp) if pr else None}
+                self.vip_info[vn] = {"ei": ei, "pf": (pr, op, tp) if pr else None, "mapped": mapped}
                 self.vip_of.setdefault(n["orig_dst"], []).append(vn)
                 self.vip_by_nat.setdefault(n["name"], []).append(vn)
+            if len(protos) > 1:
+                vs = self.vip_by_nat[n["name"]]
+                self.add(lk, "changed", f"written as {len(vs)} VIPs ({', '.join(vs)}): a FortiGate port forward takes one "
+                         "protocol", target=", ".join(vs))
+            for y in (n["trans_dst"], n["orig_src"]):    # carried inside the VIP (mappedip, src-filter)
+                if self.A.get(y, {}).get("type") not in (None, "group"):
+                    self.inside.setdefault(y, self.vip_by_nat[n["name"]][0])
 
     def dst_ref(self, x, r):
         """Target names for a rule destination: VIPs for a NAT public address, plain addresses otherwise. VIPs count as
@@ -1246,7 +1499,8 @@ class _Writer:
             vs = list(dict.fromkeys(v for y in leaves for v in self.vip_of[y]))
             eis = {(self.vip_info.get(v) or {}).get("ei") for v in vs}
             if len(eis) == 1 and None not in eis:        # a vipgrp's interface must match its members' extintf
-                n = model.safe_name(x, 79, self.taken_a, FGT_BAD)
+                n = self.fit("addr_group", x, self.taken_a, ("addr_group", x))
+                self.add(("addr_group", x), "changed", f"written as VIP group {n} (its members are NAT public addresses)", target=n)
                 self.vipgrp[n] = vs
                 self.objs.setdefault("firewall vipgrp", []).append(
                     (n, x, [f"set interface {_q(eis.pop())}", f"set member {' '.join(map(_q, vs))}"]))
@@ -1271,17 +1525,25 @@ class _Writer:
             except ValueError:
                 pass
         for r in self.m["rules"]:
+            lk = ("rule", str(r.get("id")))
             try:
                 lines = self.rule(r, sn, hits, acc)
             except Exception as e:                       # one odd rule must not stop the whole script
                 lines = None
-                self.say("error", "rule", f"Rule {r.get('id')} not written: it could not be converted ({type(e).__name__}).")
-            if lines:
-                out.append(("0", lines))
+                self.say("error", "rule", f"Rule {r.get('id')} not written: it could not be converted ({type(e).__name__}).",
+                         lk, "unsupported", "Create it on the target by hand.")
+            out.append(("0" if lines else None, lines, lk))   # not written: its '# Error:' line stands in its place
         for n in sn:
-            if not hits[n["name"]] and n["kind"] == "snat":
+            lk = ("nat", n["name"])
+            if hits[n["name"]]:
+                self.add(lk, "changed", "written as policy NAT (set nat enable) on the policies that carry its traffic"
+                         if n["kind"] == "snat" else "written as policies without NAT")
+            elif n["kind"] == "snat":
                 self.say("warn", "nat", f"Source NAT {n['name']} ({n['orig_src']} out of {n['out_if']} as {n['trans_src']}) "
-                         "was not applied: no written rule carries exactly that traffic. Add 'set nat enable' to the right policies.")
+                         "was not applied: no written rule carries exactly that traffic. Add 'set nat enable' to the right policies.",
+                         lk, "manual", "Add 'set nat enable' to the right policies.")
+            else:
+                self.add(lk, "skipped", "no written rule carries its traffic")
         prof, guessed = acc["prof"], acc["guessed"]
         if prof:
             self.say("warn", "rule", f"Security profiles (antivirus, web filter, IPS, app control...) are not carried over: "
@@ -1292,12 +1554,66 @@ class _Writer:
         if guessed:
             self.say("info", "rule", f"Rules {', '.join(guessed[:20])}: an interface was guessed from routes; check them.")
         unused = sorted(set(self.vip_lines) - self.vip_used)
+        if unused and self.opts.get("nat_mode") == "linked":
+            out += self.linked(unused)
+            unused = []
+        gone = list(dict.fromkeys(self.vip_lines[v][1] for v in unused))
         if unused:
-            self.say("warn", "nat", f"VIPs {', '.join(unused)} not written: no written rule allows traffic to them, so these "
-                     "port forwards / static NATs are not on the target. If the source let this traffic in, add a policy "
-                     "with the VIP as destination (a VIP without a policy would only answer ARP for its address).")
-        self.cli["firewall vip"] = [(_q(v), self.vip_lines[v][0]) for v in self.vip_lines if v in self.vip_used]
+            msg = (f"VIPs {', '.join(unused)} not written: no written rule allows traffic to them, so these port forwards / "
+                   "static NATs are not on the target. If the source let this traffic in, add a policy with the VIP as "
+                   "destination (a VIP without a policy would only answer ARP for its address).")
+            self.say("warn", "nat", msg)
+            for x in gone:                               # each NAT its own reason (and '# Error:' line)
+                vs = [v for v in self.vip_by_nat[x] if v in unused]
+                self.add(("nat", x), "manual", f"VIP {', '.join(vs)} not written: no written rule allows traffic to it. If the "
+                         "source let this traffic in, add a policy with the VIP as destination.",
+                         "Add a policy with the VIP as destination if the source allowed this traffic.")
+        vips = [(_q(v), self.vip_lines[v][0], ("nat", self.vip_lines[v][1])) for v in self.vip_lines if v in self.vip_used]
+        for x in dict.fromkeys(lk[1] for _, _, lk in vips):
+            self.add(("nat", x), "converted", target=", ".join(v for v in self.vip_by_nat[x] if v in self.vip_used))
+        self.cli["firewall vip"] = vips + self.vip_fail + [(None, None, ("nat", x)) for x in gone]
         self.tunnel_check(out)
+        try:
+            start = int(self.opts.get("policy_index_start") or 1)
+        except (TypeError, ValueError):
+            start = 1
+        n = sum(1 for e in out if e[0] is not None)
+        if start > 1 and start + n - 1 > MAX_POLICY_ID:
+            self.say("error", "rule", f"First policy id {start} leaves no room for {n} policies (FortiOS ids end at "
+                     f"{MAX_POLICY_ID}); they are written with 'edit 0' instead.")
+            start = 1
+        if start > 1:                                    # 1 (default): 'edit 0', FortiOS takes the next free ids
+            ids = iter(range(start, start + len(out)))
+            out = [(str(next(ids)) if k is not None else None, l, lk) for k, l, lk in out]
+            n = sum(1 for e in out if e[0] is not None)
+            if n:
+                self.say("warn", "rule", f"Policies are written with ids {start} to {start + n - 1} (first policy id option). "
+                         "A policy that already has one of these ids on the target is changed, not replaced: check "
+                         "'show firewall policy' first.")
+        return out
+
+    def linked(self, vips):
+        """nat_mode linked: a VIP no written rule uses is written with a DISABLED policy to it, so it is not lost (F11)."""
+        out = []
+        for v in vips:
+            info, nat = self.vip_info[v], self.vip_lines[v][1]
+
+            def holds(i):
+                try:
+                    return info["mapped"][0] in ipaddress.IPv4Interface(i["ip"]).network
+                except ValueError:
+                    return False
+            hit = next((i["name"] for i in self.m["interfaces"] if i["name"] in self.port_of and i["ip"] and holds(i)), None)
+            di = (self.in_zone.get(hit) or self.tif(hit)) if hit else None
+            nm = _names.fit("fortigate", "rule", f"{nat[:30]}_nat", self.taken_pol)[0]
+            self.vip_used.add(v)
+            self.say("warn", "nat", f"VIP {v} is used by no written rule; with NAT strategy 'linked' it is written with the "
+                     f"DISABLED policy {nm} (any source, all services, to {di or 'any interface'}). Narrow it, then enable it.",
+                     ("nat", nat), "disabled", f"Narrow policy {nm}, then enable it.", v)
+            out.append(("0", [f"set name {_q(nm)}", f"set srcintf {_q(info['ei'])}", f"set dstintf {_q(di or 'any')}",
+                              "set action accept", 'set srcaddr "all"', f"set dstaddr {_q(v)}", 'set schedule "always"',
+                              'set service "ALL"', "set status disable",
+                              f"set comments {_q(f'Ark: linked NAT policy for VIP {v}; narrow it, then enable it')}"], ("nat", nat)))
         return out
 
     def rule(self, r, sn, hits, acc):
@@ -1305,8 +1621,10 @@ class _Writer:
         tag = f"Rule {r['id']}" + (f" ({r['name']})" if r["name"] else "")
         deny = r["action"] != "accept"
         lvl, lose = ("error", " It was a deny rule: traffic it blocked may now be allowed by a later rule.") if deny else ("warn", "")
+        lk = ("rule", str(r["id"]))
         if not (r["src"] and r["dst"] and r["services"] and r["src_if"] and r["dst_if"]):
-            self.say(lvl, "rule", f"{tag} not written: its source, destination, service or interface list is empty.{lose}")
+            self.say(lvl, "rule", f"{tag} not written: its source, destination, service or interface list is empty.{lose}",
+                     lk, "unsupported", "Create it on the target by hand.")
             return None
         si, di, gone = [], [], []
         for lst, a in ((r["src_if"], si), (r["dst_if"], di)):
@@ -1317,14 +1635,22 @@ class _Writer:
                 elif t not in a:
                     a.append(t)
         gone = list(dict.fromkeys(gone))
+        local = [x for x in gone if x.upper() == "LOCAL" and not (self.zones.get(x) or {}).get("interfaces")]
+        if local and self.m.get("vendor") == "sophos":     # Sophos zone LOCAL: traffic to the firewall itself
+            self.say(lvl, "rule", f"{tag} not written: it is traffic to the firewall itself (Sophos zone LOCAL), which "
+                     "FortiGate policies do not filter. Set allowaccess on the interface, or add a local-in policy.",
+                     lk, "manual", "Set allowaccess or a local-in policy on the target.")
+            return None
         if not si or not di:
-            self.say(lvl, "rule", f"{tag} not written: interfaces {', '.join(gone)} cannot be used on the target (not mapped).{lose}")
+            self.say(lvl, "rule", f"{tag} not written: interfaces {', '.join(gone)} cannot be used on the target (not mapped).{lose}",
+                     lk, "manual", "Map its interfaces, or create it on the target by hand.")
             return None
         if gone:
-            self.say("info", "rule", f"{tag}: interfaces {', '.join(gone)} cannot be used on the target (not mapped) and were left out of it.")
-        fail = []
+            self.say("info", "rule", f"{tag}: interfaces {', '.join(gone)} cannot be used on the target (not mapped) and were left out of it.",
+                     lk, "partial")
+        fail, off = [], []                               # off: why it is written disabled (F5), for its comment
 
-        def names(lst, f):
+        def resolve(lst, f):
             res = []
             for x in lst:
                 t = f(x)
@@ -1333,16 +1659,22 @@ class _Writer:
                 else:
                     res += [y for y in t if y not in res]
             return res
-        src, dst, svc = names(r["src"], self.aref), names(r["dst"], lambda x: self.dst_ref(x, r)), names(r["services"], self.sref)
-        if fail:
-            self.say(lvl, "rule", f"{tag} not written: {', '.join(fail)} could not be written on FortiGate.{lose}")
+        src, dst, svc = resolve(r["src"], self.aref), resolve(r["dst"], lambda x: self.dst_ref(x, r)), resolve(r["services"], self.sref)
+        if fail and not (src and dst and svc):           # nothing left to match: even a disabled copy cannot be written
+            self.say(lvl, "rule", f"{tag} not written: {', '.join(fail)} could not be written on FortiGate.{lose}",
+                     lk, "unsupported", "Create those objects on the target, then the rule.")
             return None
+        if fail:
+            off.append(f"{', '.join(fail)} not on FortiGate")
+            self.say(lvl, "rule", f"{tag} written DISABLED: {', '.join(fail)} could not be written on FortiGate and were left "
+                     f"out of it. Create them, add them to the policy and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         src, dst, svc = (["all"] if "all" in src else src), (["all"] if "all" in dst else dst), (["ALL"] if "ALL" in svc else svc)
         if self.m.get("vendor") != "fortigate" and "all" not in dst:     # ASA/Sophos rules name the real (post-NAT) address
             add = [v for v in self.real_vips(r) if v not in dst]
             if add:
                 dst += add
                 acc["real_vip"].append(r["id"])
+                self.add(lk, "changed", f"VIPs {', '.join(add)} added as destinations so the NAT applies")
         vips = [v for x in dst for v in self.vipgrp.get(x, [x]) if v in self.vip_lines]
         self.vip_used.update(vips + [x for x in dst if x in self.vipgrp])
         for v in vips if r["action"] == "accept" else []:
@@ -1350,24 +1682,24 @@ class _Writer:
             if pf and pf[1] != pf[2] and self.covers(r["services"], pf[0], pf[1]) and not self.covers(r["services"], pf[0], pf[2]):
                 self.say("warn", "nat", f"{tag}: VIP {v} forwards {pf[0]} port {_pstr(pf[1])} to {_pstr(pf[2])}. FortiGate "
                          f"policies match the real port {_pstr(pf[2])}, which this rule's services do not include, so the port "
-                         f"forward is blocked. Add a service for {pf[0]}/{_pstr(pf[2])} to the policy.")
+                         f"forward is blocked. Add a service for {pf[0]}/{_pstr(pf[2])} to the policy.", lk, "partial")
         for y in dict.fromkeys(z for x in r["dst"] if x != ANY for z in model.flatten(x, self.agroups)):
             t, v = self.value(y)
             if t == "host" and v in self.if_ips and y not in self.vip_of:
                 self.say("warn", "rule", f"{tag}: destination {y} ({v}) is the address of interface {self.if_ips[v]}, i.e. "
                          "the firewall itself. FortiGate policies do not filter traffic to the unit: use 'set allowaccess' "
-                         "on the interface or a local-in policy for it.")
+                         "on the interface or a local-in policy for it.", lk, "partial")
                 break
-        on, extra = r["enabled"], []
+        extra = []
         sch = r.get("schedule") or ""
         if sch and sch != "always":
-            on = False
+            off.append(f"schedule {sch} not recreated")
             self.say(lvl, "rule", f"{tag} written DISABLED: its schedule '{sch}' is not recreated. Create the schedule, "
-                     f"add 'set schedule' and enable it.{lose}")
+                     f"add 'set schedule' and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         if r["users"]:
-            on = False
+            off.append("users/groups not migrated")
             self.say(lvl, "rule", f"{tag} written DISABLED: it is limited to users/groups {', '.join(r['users'])}, which "
-                     f"are not migrated. Create them, add 'set groups' and enable it.{lose}")
+                     f"are not migrated. Create them, add 'set groups' and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         nat, pool = r["nat"], r["pool"]
         if not nat and r["action"] == "accept" and sn:
             nat, pool = self.match_snat(r, tag, sn, hits)
@@ -1378,14 +1710,25 @@ class _Writer:
                 if pn:
                     extra += ["set ippool enable", f"set poolname {_q(pn)}"]
                 else:
-                    on = False
-                    self.say("warn", "rule", f"{tag} written DISABLED: its NAT pool {pool} could not be written.")
+                    off.append(f"NAT pool {pool} not written")
+                    self.say("warn", "rule", f"{tag} written DISABLED: its NAT pool {pool} could not be written.", lk,
+                             "disabled", "Fix, then enable it.")
         if r["profiles"]:
             acc["prof"].append(r["id"])
+            self.add(lk, "partial", "security profiles not carried: " + ", ".join(map(str, r["profiles"].values())),
+                     "Add the profiles on the target.")
         if r.get("guessed"):
             acc["guessed"].append(r["id"])
+            self.add(lk, "changed", "an interface was derived from routes; check it")
+        if r.get("disabled_why"):                         # the reader switched it off: say why (comment, row, mark)
+            off.append(r["disabled_why"])
+            self.add(lk, "disabled", f"{tag} written DISABLED: {r['disabled_why']}.{lose}", "Fix, then enable it.")
+        elif not r["enabled"]:
+            self.add(lk, "disabled", "disabled in the source")
+        on = r["enabled"] and not off
         self.written.append(r)
-        nm = model.safe_name(r["name"] or f"rule-{r['id']}", 35, self.taken_pol, FGT_BAD)
+        nm = self.rule_name(r, lk)
+        self.add(lk, "converted", target=nm, line=r.get("line"))
         lines = [f"set name {_q(nm)}", f"set srcintf {' '.join(map(_q, si))}", f"set dstintf {' '.join(map(_q, di))}",
                  f"set action {'accept' if r['action'] == 'accept' else 'deny'}", f"set srcaddr {' '.join(map(_q, src))}",
                  f"set dstaddr {' '.join(map(_q, dst))}", 'set schedule "always"', f"set service {' '.join(map(_q, svc))}"]
@@ -1393,11 +1736,34 @@ class _Writer:
         lines += ["set dstaddr-negate enable"] if r.get("dst_negate") else []
         lines += ["set send-deny-packet enable"] if r["action"] == "reject" else []
         lines += ["set logtraffic all"] if r["log"] else []
-        return lines + extra + ([] if on else ["set status disable"]) + self.comment(r["comment"], "comments")
+        return lines + extra + ([] if on else ["set status disable"]) + [f"set comments {_q(self.rule_comment(r, off))}"]
+
+    def rule_name(self, r, lk):
+        """'<name>_id<id>' (F5), or the source name with keep_names; truncation keeps the suffix (F3). The plan's '_#<id>'
+        cannot be used: FortiOS refuses '#' in names (names.BAD)."""
+        lim, base = _names.limit("fortigate", "rule"), r["name"] or ""
+        suf = "" if self.opts.get("keep_names") else f"_id{r['id']}"
+        want = base or ("rule" if suf else f"rule-{r['id']}")
+        n = _names.fit("fortigate", "rule", want[:max(1, lim - len(suf))] + suf, self.taken_pol)[0]
+        if n != want + suf:
+            model.rename(self.src, "rule", want, n)
+            self.add(lk, "changed", f"renamed {want + suf} to {n}: " + (f"too long ({len(want + suf)} > {lim})"
+                     if len(want + suf) > lim else "forbidden characters or a name clash"), target=n)
+        return n
+
+    def rule_comment(self, r, off):
+        """'Ark: <why disabled> | Ark from <host> <vendor> rule <id>[ line n]: <source comment>' in 255 characters; the
+        source comment is cut first, then the reason, never the id (F5)."""
+        who = " ".join(str(x) for x in (self.src.get("hostname"), VENDOR.get(self.src.get("vendor"), self.src.get("vendor"))) if x)
+        head = _txt(f"Ark from {who} rule {r['id']}" + (f" line {r['line']}" if r.get("line") else ""), 255)
+        why = _txt("Ark: " + "; ".join(off), max(0, 252 - len(head))) if off else ""
+        text = f"{why} | {head}" if why else head
+        orig = _txt(r.get("comment"), max(0, 253 - len(text)))
+        return f"{text}: {orig}" if orig else text
 
     def tunnel_check(self, out):
         """A tunnel no policy uses drops everything routed into it (ASA/Sophos let VPN traffic bypass their rules)."""
-        used = {x.strip('"') for _, lines in out for l in lines if l.startswith(("set srcintf ", "set dstintf "))
+        used = {x.strip('"') for k, lines, _ in out if k is not None for l in lines if l.startswith(("set srcintf ", "set dstintf "))
                 for x in l.split()[2:]}
         for t, v in self.tunnels.items():
             if t in used or self.in_zone.get(v["name"]) in used:
@@ -1508,13 +1874,14 @@ class _Writer:
                 if exempt:                               # doc 13 R4: VPN traffic NATed by a broad PAT policy
                     self.say("error" if self.m["vpns"] else "warn", "nat", f"{tag}: part of its traffic ({'; '.join(exempt)}) "
                              f"was exempt from NAT on the source, but this policy NATs all of it ({n['name']}). Add a policy "
-                             "above it without NAT for that traffic (VPN traffic also needs the tunnel as its interface).")
+                             "above it without NAT for that traffic (VPN traffic also needs the tunnel as its interface).",
+                             ("rule", str(r["id"])), "partial")
                 return True, "" if n["trans_src"] in ("interface", "") else n["trans_src"]
             if n["kind"] == "identity":                  # typically VPN traffic, which leaves by its own policy on FortiGate
                 exempt.append(f"{n['orig_src']} to {n['orig_dst']}, {n['name']}")
                 continue
             self.say("warn", "nat", f"{tag}: only part of its traffic matches source NAT {n['name']}; NAT was not applied to "
-                     "it. Split the rule or add NAT by hand.")
+                     "it. Split the rule or add NAT by hand.", ("rule", str(r["id"])), "partial")
             hits[n["name"]] += 1
             return False, ""
         return False, ""
@@ -1524,11 +1891,14 @@ class _Writer:
         out = []
         for r in self.m["routes"]:
             tag = f"Route {r['dst']}" + (f" via {r['gateway']}" if r["gateway"] else "")
+            lk = None if r.get("added") else ("route", model.key_of("route", r))     # added: made for a tunnel, not a source row
             try:
                 dst = ipaddress.IPv4Network(r["dst"], strict=False)
                 gw = ipaddress.IPv4Address(r["gateway"]) if r["gateway"] else None
             except ValueError:
-                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 route.")
+                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 route.", lk, "unsupported",
+                         "Add it on the target by hand.")
+                out.append((None, None, lk))
                 continue
             x, dev = r["interface"], None
             if x in self.zones:
@@ -1543,7 +1913,8 @@ class _Writer:
                         break
             if not dev:
                 self.say("warn", "route", f"{tag} not written: its interface {x or '(none, and no mapped interface holds the gateway)'} "
-                         "is not mapped to one port.")
+                         "is not mapped to one port.", lk, "manual", "Map its interface, or add it on the target by hand.")
+                out.append((None, None, lk))
                 continue
             dyn = not gw and any(i["name"] == x and i["mode"] in ("dhcp", "pppoe") for i in self.m["interfaces"])
             pr = r.get("priority")
@@ -1553,16 +1924,33 @@ class _Writer:
                     ([f"set distance {max(1, min(255, r['distance']))}"] if isinstance(r.get("distance"), int) and r["distance"] != 10 else []) + \
                     ([f"set priority {min(65535, pr)}"] if isinstance(pr, int) and pr > 1 else []) + \
                     ([] if r.get("enabled", True) else ["set status disable"]) + self.comment(r.get("comment"))
-            out.append(("0", lines))
+            out.append(("0", lines, lk))
+            if lk:
+                self.add(lk, "converted" if r.get("enabled", True) else "disabled", "" if r.get("enabled", True) else
+                         "disabled in the source", target=dev)
         self.cli["router static"] = out
+
+    def carry(self):
+        """Objects no written rule uses, written all the same when the engineer keeps unreferenced objects (discard_unref
+        off; also the compare delta, whose model holds only the chosen items) or moved them to carried (force_keep)."""
+        fk = {tuple(x) for x in self.opts.get("force_keep") or []}
+        every = self.opts.get("discard_unref") is False
+        for kind, lst, f in (("address", "addresses", self.aref), ("addr_group", "addr_groups", self.aref),
+                             ("service", "services", self.sref), ("svc_group", "svc_groups", self.sref)):
+            for o in self.m[lst]:
+                x = o["name"]                            # NAT public addresses are VIPs and pools ippools: only when used
+                if (every or (kind, x) in fk) and (kind, x) not in self.exists and x not in self.vip_of \
+                        and x not in self.nat_failed and not o.get("pool"):
+                    f(x)
 
     def objects(self):
         """Objects the written rules use. Groups are added after their members resolve, so the order is dependency order."""
-        for sec in ("firewall address", "firewall addrgrp", "firewall service custom", "firewall service group",
-                    "firewall ippool", "firewall vipgrp"):
+        for sec, kind in (("firewall address", "address"), ("firewall addrgrp", "addr_group"), ("firewall service custom", "service"),
+                          ("firewall service group", "svc_group"), ("firewall ippool", "address"), ("firewall vipgrp", "addr_group")):
             items = [x for x in self.objs.get(sec, []) if sec != "firewall vipgrp" or x[0] in self.vip_used]
-            self.cli[sec] = [(_q(n), lines) for n, _, lines in items]
-        renamed = [f"{src} -> {n}" for sec in self.objs.values() for n, src, _ in sec if n != src]
+            self.cli[sec] = [(_q(n) if n else None, lines, (kind, src) if sec != "firewall ippool" or src in self.A else None)
+                             for n, src, lines in items]
+        renamed = [f"{src} -> {n}" for sec in self.objs.values() for n, src, _ in sec if n and n != src]
         if renamed:
             self.say("info", "names", f"Renamed for FortiGate (length, characters or clashes): {', '.join(renamed[:30])}"
                      f"{' ...' if len(renamed) > 30 else ''}.")

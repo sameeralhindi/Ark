@@ -131,6 +131,16 @@ class Analyze(unittest.TestCase):
         _, info = analyze.rules(small(), cap=3)
         self.assertTrue(info["limited"])
 
+    def test_analysis_workbook(self):
+        import openpyxl, report
+        m = small()
+        wb = openpyxl.load_workbook(io.BytesIO(report.analysis_workbook(analyze.analyze(m), m)))
+        self.assertEqual(wb.sheetnames, ["Summary", "Detail"])
+        summ = {r[0]: r[1] for r in wb["Summary"].iter_rows(min_row=2, values_only=True)}
+        self.assertEqual((summ["shadowed"], summ["redundant"]), (1, 1))
+        det = [r for r in wb["Detail"].iter_rows(min_row=2, values_only=True) if r[0] == "3" and r[2] == "redundant"][0]
+        self.assertEqual((det[3], det[10], det[11]), ("1", "h2 h3", "s2 s3"))       # base rule; groups expanded to members
+
     def test_diff_and_delta(self):
         a, b = small(), small()
         b["addresses"][0]["value"] = "10.0.0.50"
@@ -211,22 +221,71 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 migrate.check(bad)
         migrate.check({"skip_sections": ["users"], "keep_names": None, "policy_index_start": 3, "nat_mode": "safe"})
-        use, warn = migrate.applied("fortigate", "sophos", {"keep_names": True, "skip_sections": ["interfaces", "users"]})
-        self.assertNotIn("keep_names", use)
+        use, warn = migrate.applied("fortigate", "sophos", {"policy_index_start": 7, "skip_sections": ["dhcp", "users"]})
+        self.assertNotIn("policy_index_start", use)                                     # Sophos has no policy ids
         self.assertEqual(use["skip_sections"], ["users"])
         self.assertEqual(len(warn), 2)
         self.assertEqual(migrate.applied("fortigate", "sophos", {})[1], [])               # defaults never warn
-        self.assertEqual(migrate.live("fortigate", "fortigate")[0], {"skip_sections"})
+        self.assertEqual(migrate.live("fortigate", "fortigate")[0], {"skip_sections", "discard_unref", "policy_index_start", "force_keep"})
+        self.assertNotIn("interfaces", migrate.live("fortigate", "fortigate")[1])        # files A and B always keep them
+        use, warn = migrate.applied("fortigate", "fortigate", {"keep_names": True, "policy_index_start": 100})
+        self.assertEqual((warn, use["keep_names"], use["policy_index_start"]), ([], True, 100))   # names are always kept there
+        for bad in ({"force_keep": [["rule", "1"]]}, {"force_keep": ["address"]}, {"force_keep": [["address", ""]]}):
+            with self.assertRaises(ValueError, msg=bad):
+                migrate.check(bad)
+        migrate.check({"force_keep": [["address", "a1"], ["svc_group", "sg"]]})
+
+    def test_force_keep_moves_to_carried(self):
+        m = small()
+        ifmap = {"port1": {"port": "Port1", "zone": "LAN"}, "port2": {"port": "Port2", "zone": "WAN"}}
+        r = migrate.run(m, "sophos", ifmap, {"force_keep": [["addr_group", "gB"]]})
+        st = {(x["kind"], x["name"]): (x["status"], x["reason"]) for x in r["ledger"]}
+        for k in (("addr_group", "gB"), ("addr_group", "gA"), ("address", "a1")):   # the group and what it needs
+            self.assertNotEqual(st[k], ("skipped", "not referenced"), k)
+        self.assertEqual(st[("addr_group", "g1")], ("skipped", "not referenced"))      # the rest is still discarded
+        self.assertIn(["addr_group", "gB"], r["options"]["force_keep"])
+
+    def test_marks_from_scripts_xml_and_tar(self):
+        import tarfile
+        xml = "<Configuration>\n<!-- Ark: Warning: rule 4 written disabled -->\n<FirewallRule/>\n</Configuration>"
+        tar_xml = xml.replace("rule 4", "rule 5")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            data = tar_xml.encode()
+            info = tarfile.TarInfo("Entities.xml")
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+        files = [{"name": "a.txt", "content": "config x\n# Error: policy 12 not written: user source\n    # Warning: renamed\nend\n"},
+                 {"name": "e.xml", "content": xml}, {"name": "x.tar", "content": buf.getvalue()}]
+        got = [(m["file"], m["line"], m["level"]) for m in migrate.marks(files)]
+        self.assertEqual(got, [("a.txt", 2, "error"), ("a.txt", 3, "warning"), ("e.xml", 2, "warning"), ("x.tar/Entities.xml", 2, "warning")])
+        files.append({"name": "01-section.txt", "content": "# Error: policy 12 not written: user source\n"})
+        self.assertEqual(len(migrate.marks(files)), 4)                             # a section copy of the combined file: once
+        same = "# Warning: disabled in the source\n    edit 0\n    next\n"           # review: one text on several lines
+        files = [{"name": "all.txt", "content": same * 3}, {"name": "10-firewall-policy.txt", "content": same * 3}]
+        self.assertEqual([(m["file"], m["line"]) for m in migrate.marks(files)], [("all.txt", 1), ("all.txt", 4), ("all.txt", 7)])
+
+    def test_fortigate_target_by_vendor_is_the_model_path(self):
+        # review: a FortiGate chosen by vendor only runs fortigate_ir.write, not the FGT -> FGT engine
+        keys, secs = migrate.live("fortigate", "fortigate", engine=False)
+        self.assertTrue({"keep_names", "iface_disabled", "nat_mode", "discard_unref"} <= keys and "interfaces" in secs)
+        m = migrate.read("fortigate", open(FIX("fortigate", "fgt72-small.conf"), encoding="utf-8").read(), "s")
+        ifmap = {i["name"]: {"port": i["name"]} for i in m["interfaces"] if i["kind"] == "physical"}
+        r = migrate.run(m, "fortigate", ifmap, {"iface_disabled": True, "nat_mode": "linked"})
+        self.assertEqual((r["options"]["keep_names"], r["options"]["iface_disabled"]), (False, True))
+        self.assertFalse([n for n in r["notes"] if "not applied for this pair" in n["msg"]])
+        self.assertIn("set status down", r["files"][0]["content"])
+        self.assertRaises(ValueError, migrate.check, {"policy_index_start": 4294967295})
 
     def test_typed_vpn_key_reported_only_when_written(self):
         import report
         s = migrate.read("sophos", open(FIX("sophos", "sample2-interfaces-vpn.xml"), "rb").read(), "s2")
         ports = [i["name"] for i in s["interfaces"] if i["kind"] == "physical"]
         r = migrate.run(s, "fortigate", migrate.default_ifmap(s, "fortigate", ports), {}, {v["name"]: "Unique-Key-12345" for v in s["vpns"]})
-        self.assertTrue(r["vpn_keys"] and not any(r["vpn_keys"].values()))           # the writer does not take keys yet
-        self.assertNotIn("Unique-Key-12345", json.dumps(r, default=str))
-        rows = report.vpn_rows(s, r["vpn_keys"])
-        self.assertTrue(all(x["status"].startswith("entered, not in the output") for x in rows))
+        self.assertEqual(set(r["vpn_keys"]), {v["name"] for v in s["vpns"]})          # names only; True when the writer took it
+        self.assertNotIn("Unique-Key-12345", json.dumps({k: v for k, v in r.items() if k != "files"}, default=str))
+        for x in report.vpn_rows(s, r["vpn_keys"]):
+            self.assertTrue(x["status"] == "entered" if r["vpn_keys"][x["tunnel"]] else x["status"].startswith("entered, not in the output"))
         out = {"files": [{"content": 'set psksecret "Unique-Key-12345"'}]}
         self.assertEqual(migrate.keys_written(out, {"t": "Unique-Key-12345"}), {"t": True})
         self.assertEqual(migrate.keys_written({"vpn_keys": ["t"], "files": []}, {"t": "x", "u": "y"}), {"t": True, "u": False})
@@ -305,11 +364,17 @@ class Endpoints(unittest.TestCase):
         info = json.loads(self.ok("POST", "/api/mapinfo", {}))
         key = "Secret-Key-For-Test-123"
         tun = [v["name"] for v in self.app.STATE["src_model"]["vpns"]]
-        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "hostname": "x", "opts": {"keep_names": True},
+        ifmap = copy.deepcopy(info["default"])
+        auto = next(iter(ifmap))
+        free = [p["name"] for p in info["target"]["ports"] if p["name"] not in {v.get("port") for v in ifmap.values()}]
+        ifmap[auto].update(port=ifmap[auto].get("port") or free[0], zone="Planted_Zone", auto_zone=True)
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": ifmap, "hostname": "x", "opts": {"policy_index_start": 7},
                                                           "vpn_keys": {t: key for t in tun}, "decisions": {"1": "disabled"}}))
         self.assertTrue(mig["report_ready"] and mig["ledger"])
-        self.assertNotIn("keep_names", mig["options"])                                 # no writer applies it yet: named, not used
-        self.assertTrue(any("keep_names" in n["msg"] for n in mig["notes"]))
+        self.assertIsInstance(mig["marks"], list)
+        self.assertEqual(self.ok("GET", "/api/download/analysis.xlsx")[:2], b"PK")
+        self.assertNotIn("policy_index_start", mig["options"])                         # Sophos has no policy ids: named, not used
+        self.assertTrue(any("policy_index_start" in n["msg"] for n in mig["notes"]))
         self.assertEqual(set(mig["vpn_keys"]), set(tun))
         self.assertTrue(set(info["live"]["options"]) >= {"discard_unref", "skip_sections"})
         for bad in ({"vpn_keys": {"t": "abc"}}, {"vpn_keys": ["x"]}, {"decisions": {"1": "drop"}}, {"decisions": "x"},
@@ -323,7 +388,8 @@ class Endpoints(unittest.TestCase):
         self.ok("POST", "/api/review", {"items": items, "forced": True})
         post = self.ok("GET", "/api/download/report.html?kind=post").decode()
         rj = self.ok("GET", "/api/download/report.json").decode()
-        for text in ("Decisions", "done by hand", "Unresolved at export (1)", "Planted issue B", "Exported with these open"):
+        for text in ("Decisions", "done by hand", "Unresolved at export (1)", "Planted issue B", "Exported with these open",
+                     "Zones created (1)", "Planted_Zone"):
             self.assertIn(text, post)
         self.assertTrue(json.loads(rj)["review"]["forced"])
         self.assertFalse([v for v in json.loads(rj)["vpns"] if v["status"] == "entered"])   # Sophos output holds no key
@@ -361,8 +427,46 @@ class Endpoints(unittest.TestCase):
         st, _ = self.call("POST", "/api/compare/export", {"keys": [["address", "zzz"]]})
         self.assertEqual(st, 400)                                              # not in the comparison
         e = json.loads(self.ok("POST", "/api/compare/export", {"keys": added}))
+        self.assertTrue(e["notes"][0]["msg"].startswith("Only the ticked changes are written"))
+        self.assertFalse([x for x in e["ledger"] if x["reason"].startswith("already on the target")])
         self.assertIn("deletions.txt", [f["name"] for f in e["files"]])
         self.ok("GET", e["files"][0]["url"])
+
+    def test_review_fixes(self):
+        """App findings of the 2026-12-03 review: bad shapes answer 400, long previews say so, merges do not outlive a
+        FortiGate target backup, the compare export needs a ticked change."""
+        src = FIX("fortigate", "fgt72-small.conf")
+        self.load("source", src)
+        self.ok("POST", "/api/target-vendor", {"vendor": "fortigate"})
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        self.assertTrue({"keep_names", "iface_disabled", "nat_mode"} <= set(info["live"]["options"]))
+        for bad in ({"ifmap": [1]}, {"ifmap": "x"}, [1]):
+            st, out = self.call("POST", "/api/migrate", bad)
+            self.assertEqual(st, 400, out)
+        tun = [v["name"] for v in self.app.STATE["src_model"]["vpns"]] or ["t"]
+        st, out = self.call("POST", "/api/migrate", {"ifmap": info["default"], "vpn_keys": {tun[0]: "abcdef\nexecute factory-reset"}})
+        self.assertEqual(st, 400, out)
+        self.assertNotIn(b"factory-reset", out)
+        old, self.app.PREVIEW = self.app.PREVIEW, 100
+        try:
+            mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"]}))
+        finally:
+            self.app.PREVIEW = old
+        f = mig["files"][0]
+        self.assertEqual((len(f["preview"]), f.get("truncated")), (100, True))
+        self.assertFalse(mig["options"]["keep_names"])
+        d = analyze.duplicates(self.app.STATE["src_model"])[0]
+        self.ok("POST", "/api/target-vendor", {"vendor": "sophos"})
+        self.ok("POST", "/api/merge", {"sets": [{"kind": d["kind"], "keep": d["keep"], "remove": [n for n in d["names"] if n != d["keep"]]}]})
+        t = self.load("target", FIX("fortigate", "fgt72-hq-vdom.conf"))
+        self.assertEqual(t.get("merges_undone"), 1)
+        self.assertNotIn("merged", json.loads(self.ok("GET", "/api/session")))
+        self.assertTrue(all(len(x["names"]) > 1 for x in analyze.duplicates(self.app.source_model())))   # unmerged again
+        self.ok("POST", "/api/target-vendor", {"vendor": "sophos"})
+        self.load_slot("a", src)
+        self.load_slot("b", FIX("fortigate", "fgt74-vigil-demo.conf"))
+        st, out = self.call("POST", "/api/compare/export", {"keys": []})
+        self.assertEqual(st, 400, out)
 
     def load_slot(self, slot, path):
         return json.loads(self.ok("POST", "/api/compare", open(path, "rb").read(), raw=True,
@@ -376,10 +480,23 @@ class Endpoints(unittest.TestCase):
         self.load("source", old[0])
         t = self.load("target", new[0])
         mapping = {s["old"]: s["new"] for s in t.get("ports", {}).get("suggest", []) if isinstance(s, dict) and "old" in s}
-        r = json.loads(self.ok("POST", "/api/convert", {"mapping": mapping, "opts": {"skip_sections": ["users", "vpn"]}}))
-        self.assertFalse([c for c in r["cli"] if c["id"].startswith(("user ", "vpn "))])
-        self.assertTrue(any(x["reason"].startswith("not selected") and "files A and B" in x["reason"] for x in r["ledger"]))
-        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["request"]["opts"]["skip_sections"], ["users", "vpn"])
+        self.assertEqual(set(t["ports"]["live"]["options"]), {"skip_sections", "discard_unref", "policy_index_start", "force_keep"})
+        r = json.loads(self.ok("POST", "/api/convert", {"mapping": mapping, "opts": {"skip_sections": ["users", "vpn", "dhcp"],
+                                                                                     "discard_unref": True, "policy_index_start": 500}}))
+        ids = [c["id"] for c in r["cli"]]                                     # ids only: never print the scripts
+        kept = {i["msg"].split(" is carried")[0] for i in r["issues"] if i["area"] == "Options"}
+        self.assertFalse([x for x in ids if x.startswith(("user ", "vpn ", "system dhcp")) and x not in kept], ids)
+        self.assertTrue(kept and all(x.startswith(("user ", "vpn ")) for x in kept), kept)   # still used: stays, noted
+        self.assertTrue(any(x["reason"].startswith("not selected") and "files A and B too" in x["reason"] for x in r["ledger"]))
+        self.assertTrue(any(x["reason"] == "not referenced" for x in r["ledger"]))
+        self.assertTrue(any(x["kind"] == "rule" and x["target"] == "500" for x in r["ledger"]))
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["request"]["opts"]["skip_sections"], ["users", "vpn", "dhcp"])
+        a = self.ok("GET", "/api/download/conf-a").decode()
+        self.assertNotIn("config system dhcp server", a)
+        self.assertNotIn("\n    edit 500\n", a)                                  # file A keeps the old ids
+        self.assertIn("\n    edit 500\n", self.ok("GET", "/api/download/conf-b").decode())
+        x = self.ok("GET", "/api/download/analysis.xlsx")
+        self.assertEqual(x[:2], b"PK")
         rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
         self.assertIn("Not carried over", rep)
         self.assertNotRegex(rep, r"ENC [A-Za-z0-9+/=]{20,}")
