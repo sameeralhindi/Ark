@@ -169,7 +169,10 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const jsq = v => esc(JSON.stringify(String(v ?? "")));   // a value inside onclick="f(...)": JS-escaped, then HTML-escaped
 const ic = n => `<svg class="ic"><use href="#i-${n}"/></svg>`;
 const natkey = s => String(s).split(/(\d+)/).map(x => /^\d+$/.test(x) ? x.padStart(6, "0") : x.toLowerCase()).join("");
-const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source", res: null, ack: false, ver: ""};
+const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source", res: null, ack: false, ver: "",
+  srcVendor: "", tgtVendor: "", msum: null, minfo: null, ifmap: {}, mig: null, migAck: false, showAll: false};
+const VL = {fortigate: "FortiGate", sophos: "Sophos Firewall", asa: "Cisco ASA"};
+const cross = () => !(S.sum && S.srcVendor === "fortigate" && S.tgtVendor === "fortigate" && S.tgt && !S.tgt.generic);
 let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
 
 function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("ark." + k) || "null"); localStorage.setItem("ark." + k, JSON.stringify(v)); } catch (e) { return null; } }
@@ -199,9 +202,9 @@ applyTheme(store("theme") || "light");
 const STEPS = [["home", "Files"], ["summary", "Summary"], ["map", "Map ports"], ["review", "Review"], ["export", "Export"]];
 function canGo(v) {
   if (v === "home" || v === "sanitize") return true;
-  if (v === "summary") return !!S.sum;
-  if (v === "map") return !!(S.sum && S.tgt);
-  return !!S.res;
+  if (v === "summary") return !!(S.sum || S.msum);
+  if (v === "map") return !!((S.sum || S.msum) && S.tgtVendor && S.tgt);
+  return cross() ? !!S.mig : !!S.res;
 }
 function go(v, tab) { if (!canGo(v)) return; location.hash = v + (tab ? "/" + tab : ""); }
 window.addEventListener("hashchange", route);
@@ -212,7 +215,8 @@ function route() {
 }
 function steps() {
   $("#steps").innerHTML = STEPS.map(([k, l], i) => {
-    const done = (k === "home" && S.sum && S.tgt) || (k === "summary" && S.sum) || (k === "map" && S.res) || (k === "review" && S.res && S.ack);
+    const src = S.sum || S.msum, x = cross();
+    const done = (k === "home" && src && S.tgt) || (k === "summary" && src) || (k === "map" && (x ? S.mig : S.res)) || (k === "review" && (x ? S.mig && S.migAck : S.res && S.ack));
     return `<button class="${VIEW === k ? "on" : ""} ${done ? "done" : ""}" ${canGo(k) ? "" : "disabled"} onclick="go('${k}')"><i>${done ? "&#10003;" : i + 1}</i><span>${l}</span></button>`;
   }).join("");
 }
@@ -227,35 +231,58 @@ function after() { const a = AFTER; AFTER = []; a.forEach(f => f()); filter(); }
 
 /* ---------- home: the two files ---------- */
 function home() {
-  const s = S.sum, t = S.tgt;
+  const s = S.sum, m = S.msum, t = S.tgt, src = s || m;
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
-  return `<h1>Move a FortiGate configuration to a new model</h1>
-  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Ark maps the ports, rewrites every policy,
-  route and VPN that uses them, and gives you a ready file to restore plus clean CLI scripts to paste.</p>
+  const vbtn = v => `<button class="${S.tgtVendor === v ? "pri" : ""}" onclick="chooseVendor('${v}')">${VL[v]}</button>`;
+  const fgfg = S.srcVendor === "fortigate" && S.tgtVendor === "fortigate";
+  return `<h1>Move a firewall configuration to another firewall</h1>
+  <p class="mute" style="margin:0 0 16px">FortiGate, Sophos Firewall and Cisco ASA, in any direction. Ark reads the old box, lets you map its interfaces to the new one,
+  rewrites every rule, NAT, route and object that uses them, and gives you files to import or paste, with a review of anything that needs your attention.</p>
   <div class="grid2">
-   <div class="card"><h3>1 &middot; Old FortiGate (the one being replaced)</h3>
-    <div class="drop ${s ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old FortiGate backup">
-     ${s ? devCard(s, true) : `<b>${ic("up")} Drop the old backup here</b><span class="mute small">or click to choose the .conf file (System &gt; Configuration &gt; Backup, unencrypted)</span>`}
+   <div class="card"><h3>1 &middot; Old firewall (the one being replaced)</h3>
+    <div class="drop ${src ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old firewall's configuration">
+     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop the old configuration here</b><span class="mute small">FortiGate backup (.conf, unencrypted) &middot; Cisco ASA <span class="mono">show running-config</span> saved as .txt &middot; Sophos Firewall export (.tar or Entities.xml)</span>`}
     </div>
-    ${s ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Open the summary</button><button onclick="download('summary.xlsx')">${ic("dl")} Excel summary</button><span class="sp"></span><button class="sm" onclick="pickFile('source')">Load another</button></div>` : ""}
+    ${src ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Open the summary</button>${s ? `<button onclick="download('summary.xlsx')">${ic("dl")} Excel summary</button>` : ""}<span class="sp"></span><button class="sm" onclick="pickFile('source')">Load another</button></div>` : ""}
    </div>
-   <div class="card"><h3>2 &middot; New FortiGate (factory or baseline backup)</h3>
-    <div class="drop ${t ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load the new FortiGate backup">
-     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Ark the new model, its ports and its firmware.</span>`}
+   <div class="card"><h3>2 &middot; New firewall</h3>
+    <div class="row" style="margin-bottom:10px"><span class="mute small" style="margin-right:4px">Vendor:</span>${vbtn("fortigate")}${vbtn("sophos")}${vbtn("asa")}</div>
+    <div class="drop ${t && !t.generic ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load a backup of the new firewall">
+     ${t && !t.generic ? (S.tgtVendor === "fortigate" ? tgtCard(t) : gTgtCard(t)) : `<b>${ic("up")} ${S.tgtVendor ? "Optional: d" : "D"}rop a backup of the new box</b><span class="mute small">${S.tgtVendor === "fortigate" || !S.tgtVendor ? "For FortiGate to FortiGate, a backup of the new box gives a complete restorable config. " : ""}It also gives Ark the new box's real port names. Without it, pick the vendor above and type the port names.</span>`}
     </div>
-    ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${s ? "" : "disabled"} onclick="go('map')">Map the ports</button><span class="sp"></span><button class="sm" onclick="pickFile('target')">Load another</button></div>` : ""}
+    ${t && t.generic ? `<p class="mute small" style="margin:8px 0 0">${esc(VL[S.tgtVendor])}: no backup loaded, so the usual port names are offered and you can type any name.${fgfg ? " Load a backup of the new FortiGate for a full restorable config." : ""}</p>` : ""}
+    ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${src ? "" : "disabled"} onclick="go('map')">Map the interfaces</button><span class="sp"></span>${t.generic ? "" : `<button class="sm" onclick="pickFile('target')">Load another</button>`}</div>` : ""}
    </div>
   </div>
-  ${!s && !t ? `<div class="card"><h3>What you get</h3><ul style="margin:0;padding-left:18px;line-height:1.8">
-   <li><b>Summary</b> of the old box: interfaces, routes, policies, VPNs, addresses, services, VIPs, IP pools, security profiles, users (Excel export too).</li>
-   <li><b>Port mapping</b> from old ports to new ports, with every reference rewritten in one pass.</li>
-   <li><b>A full config file</b> for the new model, ready for System &gt; Configuration &gt; Restore.</li>
-   <li><b>Clean CLI scripts</b> section by section (no uuid lines, nothing the new box already has), to paste instead.</li>
-   <li><b>A review</b> of anything that needs your attention before you load it, and a printable migration report.</li></ul></div>` : ""}
-  ${s && t ? `<div class="help">Both files are loaded. Next: <a href="#map">map the ports</a>.</div>` : ""}
+  ${!src && !t ? `<div class="card"><h3>What you get</h3><ul style="margin:0;padding-left:18px;line-height:1.8">
+   <li><b>Summary</b> of the old box: interfaces, zones, rules, NAT, routes, VPNs, addresses and services.</li>
+   <li><b>Interface mapping</b> to the new box (ports, Sophos zones, ASA nameif and security levels), with every reference rewritten.</li>
+   <li><b>FortiGate to FortiGate</b>: a complete restorable config and clean CLI scripts.</li>
+   <li><b>Across vendors</b>: a Sophos import file (.tar), Cisco ASA or FortiGate CLI scripts with the objects, rules, NAT and routes.</li>
+   <li><b>A review</b> listing anything that could not be converted exactly, so nothing is lost silently.</li></ul></div>` : ""}
+  ${src && t ? `<div class="help">Both sides are set. Next: <a href="#map">map the interfaces</a>.</div>` : ""}
   <div class="card row"><svg class="ic" style="width:28px;height:28px;color:var(--acc)"><use href="#i-shield"/></svg>
    <div class="sp"><b>Need to send a config to someone?</b><div class="mute small">Sanitize makes a safe copy: passwords, keys and certificates removed, IP addresses scrambled consistently, names and comments replaced. FortiGate, Cisco ASA and Sophos files.</div></div>
    <button onclick="go('sanitize')">Sanitize a file</button></div>`;
+}
+function mDevCard(m) {
+  const c = m.counts;
+  return `<div class="dev"><span>Vendor</span><b>${esc(VL[m.vendor] || m.vendor)}</b><span>Model</span><span style="color:inherit">${esc(m.model || "-")}</span>
+   <span>Version</span><span class="num" style="color:inherit">${esc(m.version || "-")}</span><span>Hostname</span><b>${esc(m.hostname || "-")}</b>
+   <span>File</span><span style="color:inherit;overflow-wrap:anywhere">${esc(m.file || "")}</span>
+   <span>Contents</span><span style="color:inherit">${c.rules} rules, ${c.addresses} addresses, ${c.services} services, ${c.nat} NAT, ${c.routes} routes, ${c.vpns} VPNs</span></div>`;
+}
+function gTgtCard(t) {
+  return `<div class="dev"><span>Vendor</span><b>${esc(t.label || VL[S.tgtVendor])}</b><span>Model</span><span style="color:inherit">${esc(t.model)}</span>
+   <span>Version</span><span class="num" style="color:inherit">${esc(t.version || "-")}</span>
+   <span>Ports</span><span style="color:inherit">${t.ports.length}: ${esc(t.ports.map(x => x.name).join(" "))}</span>
+   <span>File</span><span style="color:inherit;overflow-wrap:anywhere">${esc(t.file)}</span></div>`;
+}
+async function chooseVendor(v) {
+  busy(true, "Setting the new firewall...");
+  try { const j = await api("/api/target-vendor", {vendor: v}); S.tgtVendor = v; S.tgt = j.target; S.mig = null; S.minfo = null; S.res = null; render(); }
+  catch (e) { toast(e.message, true); }
+  busy(false);
 }
 function devCard(s, src) {
   const c = s.counts;
@@ -288,11 +315,14 @@ async function loadFile(f, kind) {
   busy(true, "Reading " + f.name + "...");
   try {
     const j = await api("/api/" + kind, await f.arrayBuffer(), true, f.name);
-    if (kind === "source") { S.sum = j.summary; S.host = j.summary.hostname; }
-    else S.tgt = j.target;
+    if (kind === "source") {
+      S.srcVendor = j.vendor;
+      if (j.summary) { S.sum = j.summary; S.msum = null; S.host = j.summary.hostname; }
+      else { S.msum = j.msummary; S.sum = null; S.host = j.msummary.hostname || ""; }
+    } else { S.tgtVendor = j.vendor; S.tgt = j.target; }
     if (j.ports) setPorts(j.ports);
-    S.res = null; S.ack = false;
-    toast((kind === "source" ? "Old backup" : "New box backup") + " loaded: " + (kind === "source" ? S.sum.model : S.tgt.model));
+    S.res = null; S.ack = false; S.mig = null; S.minfo = null;
+    toast((kind === "source" ? "Old firewall" : "New box") + " loaded: " + VL[j.vendor] + " " + (kind === "source" ? ((S.sum || S.msum).model || "") : (S.tgt.model || "")));
     render();
   } catch (e) { toast(e.message, true); }
   busy(false);
@@ -338,6 +368,7 @@ function tabCount(k) {
     services: c.services + c.svcgrps, nat: c.vips + c.ippools, profiles: c.profiles, users: c.users + c.admins}[k];
 }
 function summary() {
+  if (!S.sum && S.msum) return msummaryView();
   const s = S.sum;
   return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(s.hostname || s.model)}</h1><span class="tag n">${esc(s.model)}</span><span class="tag n num">FortiOS ${esc(s.version)}</span><span class="sp"></span>
    <button class="sm noprint" onclick="download('summary.xlsx')">${ic("dl")} Excel</button><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
@@ -464,6 +495,7 @@ function whereObj(name) {
 
 /* ---------- port mapping ---------- */
 function mapView() {
+  if (cross()) return xmapView();
   const s = S.sum, t = S.tgt;
   const phys = s.interfaces.filter(i => i.type === "physical");
   const taken = {};
@@ -566,6 +598,7 @@ async function runConvert() {
 /* ---------- review ---------- */
 let LEVEL = "all";
 function review() {
+  if (cross()) return xreview();
   const r = S.res, n = l => r.issues.filter(i => i.level === l).length;
   const lv = {error: ["bad", "Must fix"], warn: ["warn", "Check"], info: ["n", "Note"]};
   const list = r.issues.filter(i => LEVEL === "all" || i.level === LEVEL);
@@ -588,6 +621,7 @@ function setLevel(l) { LEVEL = l; render(); }
 /* ---------- export ---------- */
 let OPEN = {};
 function exportView() {
+  if (cross()) return xexport();
   const r = S.res;
   if (!S.ack) return `<div class="help bad">Read the "must fix" items on the <a href="#review">Review</a> page first.</div>`;
   const older = cmpVer(r.src.version, r.tgt.version) < 0;
@@ -630,6 +664,188 @@ function selected() { const s = store("cliSel") || {}; return S.res.cli.filter(c
 function copySec(id) { const c = S.res.cli.find(x => x.id === id); copy(c.text, c.title); }
 function copyAll() { const c = selected(); if (!c.length) return toast("No sections selected", true); copy(c.map(x => `# ---- ${x.title}\n${x.text}`).join("\n"), c.length + " sections"); }
 function dlCli() { download("cli", "ids=" + encodeURIComponent(selected().map(c => c.id).join(","))); }
+
+/* ---------- cross-vendor: summary of a Sophos / ASA / (model) file ---------- */
+const MTABS = [["overview", "Overview"], ["interfaces", "Interfaces"], ["rules", "Rules"], ["nat", "NAT"], ["routes", "Routes"], ["vpn", "VPN"],
+  ["addresses", "Addresses"], ["services", "Services"], ["notes", "Notes"]];
+function msummaryView() {
+  const m = S.msum, c = m.counts;
+  const cnt = {interfaces: c.interfaces, rules: c.rules, nat: c.nat, routes: c.routes, vpn: c.vpns, addresses: c.addresses + c.addr_groups, services: c.services + c.svc_groups, notes: m.notes.length};
+  if (!MTABS.some(t => t[0] === TAB)) TAB = "overview";
+  const list = a => chips(a);
+  const views = {
+    overview: () => `<div class="kpis">${[["interfaces", "interfaces"], ["zones", "zones"], ["rules", "rules"], ["nat", "NAT rules"], ["routes", "routes"], ["vpns", "VPNs"], ["addresses", "addresses"], ["addr_groups", "address groups"], ["services", "services"], ["svc_groups", "service groups"]]
+        .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${c[k]}</b><span>${l}</span></div>`).join("")}</div>
+      ${m.notes.length ? `<div class="help warn">${m.notes.length} items need attention when this file is converted: see <a href="#summary/notes">Notes</a>.</div>` : ""}
+      ${m.zones.length ? `<h2>Zones</h2>` + table("mz", [{k: "name", l: "Zone", cls: "mono"}, {k: "interfaces", l: "Interfaces", f: r => list(r.interfaces)}], m.zones) : ""}`,
+    interfaces: () => table("mi", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "kind", l: "Type"}, {k: "port", l: "Hardware port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"},
+        {k: "zone", l: "Zone"}, {k: "level", l: "Security level", cls: "num"}, {k: "vlan", l: "VLAN", cls: "num"}, {k: "description", l: "Description"},
+        {k: "refs", l: "Used by", cls: "num"}, {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag warn">down</span>`}], m.rows),
+    rules: () => `<p class="mute small" style="margin:0 0 8px">In the order the firewall checks them. <span class="tag warn">guessed</span> means the destination interface was worked out from the routes (the old firewall does not state it).</p>`
+      + table("mr", [{k: "id", l: "#", cls: "num"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comment ? `<div class="mute small">${esc(r.comment)}</div>` : ""}`},
+        {k: "src_if", l: "From", f: r => chips(r.src_if, "i")}, {k: "dst_if", l: "To", f: r => chips(r.dst_if, "i") + (r.guessed ? ` <span class="tag warn">guessed</span>` : "")},
+        {k: "src", l: "Source", f: r => list(r.src)}, {k: "dst", l: "Destination", f: r => list(r.dst)}, {k: "services", l: "Service", f: r => list(r.services)},
+        {k: "action", l: "Action", f: r => r.action === "accept" ? `<span class="tag ok">ACCEPT</span>` : `<span class="tag bad">${esc(String(r.action).toUpperCase())}</span>`},
+        {k: "log", l: "Log", f: r => r.log ? "yes" : ""}, {k: "enabled", l: "Status", f: r => r.enabled ? `<span class="tag ok">on</span>` : `<span class="tag n">disabled</span>`}], m.rules, {off: r => !r.enabled}),
+    nat: () => table("mn", [{k: "name", l: "Name"}, {k: "kind", l: "Type"}, {k: "in_if", l: "In", cls: "mono"}, {k: "out_if", l: "Out", cls: "mono"},
+        {k: "orig_src", l: "Original source", cls: "mono"}, {k: "orig_dst", l: "Original destination", cls: "mono", f: r => esc(r.orig_dst) + (r.orig_port ? ":" + esc(r.orig_port) : "")},
+        {k: "trans_src", l: "New source", cls: "mono"}, {k: "trans_dst", l: "New destination", cls: "mono", f: r => esc(r.trans_dst) + (r.trans_port ? ":" + esc(r.trans_port) : "")},
+        {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag n">disabled</span>`}], m.nat, {empty: "No NAT in this file."}),
+    routes: () => table("mro", [{k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "distance", l: "Distance", cls: "num"}, {k: "comment", l: "Comment"}], m.routes),
+    vpn: () => table("mv", [{k: "name", l: "Tunnel", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "peer", l: "Peer", cls: "mono"}, {k: "ike", l: "IKE", cls: "num"},
+        {k: "p1", l: "Phase 1", f: r => list(r.p1)}, {k: "p2", l: "Phase 2", f: r => list(r.p2)}, {k: "local", l: "Local networks", f: r => list(r.local)}, {k: "remote", l: "Remote networks", f: r => list(r.remote)}], m.vpns, {empty: "No VPN tunnels in this file."}),
+    addresses: () => table("ma", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "comment", l: "Comment"}], m.addresses)
+      + `<h2 style="margin-top:16px">Address groups</h2>` + table("mag", [{k: "name", l: "Group", cls: "mono"}, {k: "members", l: "Members", f: r => list(r.members)}], m.addr_groups),
+    services: () => table("ms", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "proto", l: "Protocol"},
+        {k: "dst", l: "Ports", cls: "mono", f: r => esc((r.dst || []).map(x => x[0] === x[1] ? x[0] : x[0] + "-" + x[1]).join(" ")) + (r.icmp_type != null ? "type " + r.icmp_type : "") + (r.ipproto != null ? "proto " + r.ipproto : "")}, {k: "comment", l: "Comment"}], m.services)
+      + `<h2 style="margin-top:16px">Service groups</h2>` + table("msg", [{k: "name", l: "Group", cls: "mono"}, {k: "members", l: "Members", f: r => list(r.members)}], m.svc_groups),
+    notes: () => notesList(m.notes),
+  };
+  return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(m.hostname || m.model || VL[m.vendor])}</h1><span class="tag n">${esc(VL[m.vendor])}</span>${m.version ? `<span class="tag n num">${esc(m.version)}</span>` : ""}<span class="sp"></span><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
+  <div class="tabs noprint">${MTABS.map(([k, l]) => `<button class="${TAB === k ? "on" : ""}" onclick="go('summary','${k}')">${l}${cnt[k] != null ? `<em>${cnt[k]}</em>` : ""}</button>`).join("")}</div>${views[TAB]()}`;
+}
+let NLEVEL = "all";
+function notesList(notes) {
+  const lv = {error: ["bad", "Must fix"], warn: ["warn", "Check"], info: ["n", "Note"]};
+  const n = l => notes.filter(i => i.level === l).length;
+  const list = notes.filter(i => NLEVEL === "all" || i.level === NLEVEL);
+  return `<div class="card" style="padding:4px 8px"><div class="tabs" style="margin:0 0 4px">${["all", "error", "warn", "info"].map(l => `<button class="${NLEVEL === l ? "on" : ""}" onclick="NLEVEL='${l}';render()">${l === "all" ? "All" : lv[l][1]}<em>${l === "all" ? notes.length : n(l)}</em></button>`).join("")}</div>
+   ${list.map(i => `<div class="iss"><div><span class="tag ${(lv[i.level] || lv.info)[0]}">${(lv[i.level] || lv.info)[1]}</span></div><div class="mute small">${esc(i.area)}</div><div>${esc(i.msg)}</div></div>`).join("") || `<div class="empty">Nothing here.</div>`}</div>`;
+}
+
+/* ---------- cross-vendor: interface mapping ---------- */
+function xkey() { const m = S.msum || S.sum || {}; return `xmap.${S.srcVendor}.${m.hostname || ""}.${S.tgtVendor}.${(S.tgt && S.tgt.model) || ""}`; }
+async function loadMapInfo() {
+  busy(true, "Reading the interfaces...");
+  try {
+    S.minfo = await api("/api/mapinfo", {});
+    const saved = store(xkey()) || {};
+    S.ifmap = {};
+    for (const r of S.minfo.rows) { const d = S.minfo.default[r.name]; if (d) S.ifmap[r.name] = Object.assign({}, d, saved[r.name] || {}); else if (saved[r.name]) S.ifmap[r.name] = saved[r.name]; }
+    render();
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function setIf(name, k, v) { S.ifmap[name] = Object.assign({port: "", zone: "LAN", nameif: "", level: 100}, S.ifmap[name] || {}, {[k]: v}); store(xkey(), S.ifmap); S.mig = null; }
+function xmapView() {
+  if (!S.minfo) { later(loadMapInfo); return `<div class="empty">Reading the interfaces...</div>`; }
+  const info = S.minfo, tv = S.tgtVendor, sv = S.srcVendor;
+  const rows = info.rows.filter(r => S.showAll || r.used);
+  const taken = {};
+  for (const k in S.ifmap) { const p = (S.ifmap[k] || {}).port; if (p) (taken[p] = taken[p] || []).push(k); }
+  const nameifs = {};
+  if (tv === "asa") for (const k in S.ifmap) { const n = (S.ifmap[k] || {}).nameif; if (n && (S.ifmap[k] || {}).port) (nameifs[n.toLowerCase()] = nameifs[n.toLowerCase()] || []).push(k); }
+  const dupPort = Object.values(taken).some(a => a.length > 1), dupIf = Object.values(nameifs).some(a => a.length > 1);
+  const mapped = rows.filter(r => (S.ifmap[r.name] || {}).port).length;
+  const missing = rows.filter(r => r.used && !(S.ifmap[r.name] || {}).port);
+  const body = rows.map(r => {
+    const mm = S.ifmap[r.name] || {}, port = mm.port || "";
+    const bad = port && taken[port] && taken[port].length > 1;
+    const extra = tv === "sophos" ? `<td><div class="dd" style="min-width:120px"><button data-n="${esc(r.name)}" onclick="zonePick(this)">${esc(mm.zone || "LAN")}</button></div></td>`
+      : tv === "asa" ? `<td><input style="width:110px" value="${esc(mm.nameif || "")}" aria-label="nameif" onchange="setIf(${jsq(r.name)},'nameif',this.value.trim());render()"></td>
+          <td><input style="width:64px" type="number" min="0" max="100" value="${esc(mm.level ?? 100)}" aria-label="security level" onchange="setIf(${jsq(r.name)},'level',+this.value);render()"></td>` : "";
+    return `<tr class="${r.enabled ? "" : "off"}"><td class="mono"><b>${esc(r.name)}</b>${r.port && r.port !== r.name ? `<div class="mute small">${esc(r.port)}</div>` : ""}</td><td>${esc(r.kind)}${r.vlan ? ` ${esc(r.vlan)}` : ""}</td>
+      <td class="mono">${esc(r.ip)}</td><td>${esc(r.zone || (r.level != null ? "level " + r.level : ""))}</td><td class="num">${r.refs || ""}</td>
+      <td><div class="dd"><button class="${port ? "" : "none"} ${bad ? "err" : ""}" data-n="${esc(r.name)}" onclick="portPick(this)">${port ? esc(port) : "leave out"}</button></div></td>${extra}
+      <td>${bad ? `<span class="tag bad">used twice</span>` : !port && r.used ? `<span class="tag warn">in use: map it</span>` : ""}</td></tr>`;
+  }).join("");
+  const head = tv === "sophos" ? "<th>Sophos zone</th>" : tv === "asa" ? "<th>nameif</th><th>Security level</th>" : "";
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Map the interfaces</h1><span class="tag n">${esc(VL[sv])} &rarr; ${esc(VL[tv])}${S.tgt && !S.tgt.generic ? " " + esc(S.tgt.model) : ""}</span><span class="sp"></span>
+    <label class="small" style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" ${S.showAll ? "checked" : ""} onchange="S.showAll=this.checked;render()"> Show unused interfaces</label>
+    <button class="sm" onclick="resetIfmap()">Reset to suggestions</button></div>
+  <div class="help">Choose where each interface of the old ${esc(VL[sv])} goes on the new ${esc(VL[tv])}${tv === "sophos" ? ", and its Sophos zone (rules on Sophos are zone to zone)" : tv === "asa" ? ", with its nameif and security level" : ""}.
+   Every rule, NAT, route and VPN that uses an interface follows it. Interfaces you leave out are reported with everything that used them.
+   ${S.tgt && S.tgt.generic ? "No backup of the new box was loaded, so you can also type port names." : ""}</div>
+  ${dupPort ? `<div class="help bad">Two interfaces point at the same new port.</div>` : ""}${dupIf ? `<div class="help bad">Two interfaces have the same nameif.</div>` : ""}
+  ${missing.length ? `<div class="help warn">${missing.length} interface${missing.length > 1 ? "s are" : " is"} used but not mapped: ${missing.slice(0, 12).map(r => `<b class="mono">${esc(r.name)}</b>`).join(", ")}${missing.length > 12 ? " ..." : ""}.</div>` : ""}
+  <div class="card" style="padding:0"><div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old interface</th><th>Type</th><th>Address</th><th>Old zone</th><th>Used by</th><th>New port</th>${head}<th></th></tr></thead><tbody>${body}</tbody></table></div></div>
+  <div class="row" style="margin-top:12px"><span class="mute small">${mapped} of ${rows.length} mapped</span><span class="sp"></span>
+   <button class="pri" ${dupPort || dupIf ? "disabled" : ""} onclick="runMigrate()">Convert and review &rarr;</button></div>`;
+}
+function resetIfmap() { S.ifmap = {}; for (const k in S.minfo.default) S.ifmap[k] = Object.assign({}, S.minfo.default[k]); store(xkey(), S.ifmap); S.mig = null; render(); }
+function pickFrom(btn, items, cur, onPick, typed) {
+  closeMenus();
+  const pop = document.createElement("div"); pop.className = "pop"; pop.setAttribute("role", "listbox");
+  pop.innerHTML = `<input placeholder="${typed ? "Type to filter, or type a new name" : "Type to filter"}" aria-label="Filter">` + items.map(o => `<div role="option" data-v="${esc(o.n)}" class="${o.n === cur ? "on" : ""} ${o.t ? "taken" : ""}"><b>${o.n ? esc(o.n) : "&mdash;"}</b><span>${esc(o.d || "")}</span></div>`).join("")
+    + (typed ? `<div role="option" data-typed="1" style="display:none"><b></b><span>use this name</span></div>` : "");
+  document.body.appendChild(pop); DD = pop;
+  const r = btn.getBoundingClientRect();
+  pop.style.left = Math.min(r.left, innerWidth - 290) + "px";
+  const below = innerHeight - r.bottom > 300 || r.top < 300;
+  pop.style.top = below ? r.bottom + 3 + "px" : ""; pop.style.bottom = below ? "" : innerHeight - r.top + 3 + "px";
+  const inp = pop.querySelector("input"); inp.focus();
+  const ty = pop.querySelector("[data-typed]");
+  const vis = () => [...pop.querySelectorAll("[role=option]")].filter(o => o.style.display !== "none");
+  inp.oninput = () => {
+    const q = inp.value.trim().toLowerCase();
+    pop.querySelectorAll("[role=option]:not([data-typed])").forEach(o => o.style.display = o.textContent.toLowerCase().includes(q) ? "" : "none");
+    if (ty) { const exact = items.some(o => o.n.toLowerCase() === q); ty.style.display = q && !exact ? "" : "none"; ty.querySelector("b").textContent = inp.value.trim(); ty.dataset.v = inp.value.trim(); }
+  };
+  let hi = -1;
+  inp.onkeydown = e => {
+    const v = vis();
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); hi = Math.max(0, Math.min(v.length - 1, hi + (e.key === "ArrowDown" ? 1 : -1))); v.forEach((o, i) => o.classList.toggle("on", i === hi)); v[hi] && v[hi].scrollIntoView({block: "nearest"}); }
+    else if (e.key === "Enter") { e.preventDefault(); const o = v[hi >= 0 ? hi : 0]; if (o) { closeMenus(); onPick(o.dataset.v); } }
+    else if (e.key === "Escape") closeMenus();
+  };
+  pop.onclick = e => { const o = e.target.closest("[role=option]"); if (o) { closeMenus(); onPick(o.dataset.v); } };
+}
+function portPick(btn) {
+  const n = btn.dataset.n, cur = (S.ifmap[n] || {}).port || "";
+  const taken = {}; for (const k in S.ifmap) if (k !== n && (S.ifmap[k] || {}).port) taken[S.ifmap[k].port] = k;
+  const items = [{n: "", d: "leave this interface out"}].concat(S.minfo.target.ports.map(p => ({n: p.name, d: [p.speed, p.in, taken[p.name] ? "already has " + taken[p.name] : ""].filter(Boolean).join(" · "), t: !!taken[p.name]})));
+  for (const k in S.ifmap) { const p = S.ifmap[k].port; if (p && !items.some(i => i.n === p)) items.push({n: p, d: "typed" + (taken[p] ? " · already has " + taken[p] : ""), t: !!taken[p]}); }
+  pickFrom(btn, items, cur, v => { setIf(n, "port", v); render(); }, true);
+}
+function zonePick(btn) {
+  const n = btn.dataset.n, cur = (S.ifmap[n] || {}).zone || "LAN";
+  const custom = [...new Set(Object.values(S.ifmap).map(x => x.zone).filter(z => z && !S.minfo.zones.includes(z)))];
+  const d = {LAN: "trusted inside networks", WAN: "internet links", DMZ: "published servers", VPN: "VPN tunnels", WiFi: "wireless"};
+  pickFrom(btn, S.minfo.zones.concat(custom).map(z => ({n: z, d: d[z] || "custom zone"})), cur, v => { setIf(n, "zone", v.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 60) || "LAN"); render(); }, true);
+}
+async function runMigrate() {
+  busy(true, "Converting...");
+  try {
+    S.mig = await api("/api/migrate", {ifmap: S.ifmap, hostname: S.host});
+    S.migAck = !S.mig.notes.some(i => i.level === "error");
+    go("review");
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+
+/* ---------- cross-vendor: review and export ---------- */
+function xreview() {
+  const r = S.mig, n = l => r.notes.filter(i => i.level === l).length;
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Review</h1><span class="tag n">${esc(VL[S.srcVendor])} &rarr; ${esc(VL[S.tgtVendor])}</span><span class="sp"></span>
+   <button class="sm" onclick="go('map')">&larr; Change mapping</button></div>
+  <div class="kpis"><div class="kpi" style="cursor:default"><b style="color:var(--bad)">${n("error")}</b><span>must fix or accept</span></div>
+   <div class="kpi" style="cursor:default"><b style="color:var(--warn)">${n("warn")}</b><span>to check</span></div><div class="kpi" style="cursor:default"><b>${n("info")}</b><span>notes</span></div>
+   ${Object.entries(r.stats || {}).slice(0, 7).map(([k, v]) => `<div class="kpi" style="cursor:default"><b>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</b><span>${esc(k.replace(/_/g, " "))}</span></div>`).join("")}</div>
+  ${n("error") ? `<div class="help bad"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" ${S.migAck ? "checked" : ""} onchange="S.migAck=this.checked;render()">
+     I have read the ${n("error")} "must fix" item${n("error") > 1 ? "s" : ""}. Go back and fix the mapping, or tick this to export anyway.</label></div>` : `<div class="help">Nothing blocks the export. Read the "check" items, then <a href="#export">export</a>.</div>`}
+  ${notesList(r.notes)}
+  ${r.problems && r.problems.length ? `<h2>References that point to nothing in the old file (${r.problems.length})</h2><ul class="small">${r.problems.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+  <div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" ${S.migAck ? "" : "disabled"} onclick="go('export')">Export &rarr;</button></div>`;
+}
+const HOWTO = {
+  sophos: ["Back up the new Sophos Firewall first (Backup & firmware > Backup).", "Go to Backup & firmware > Import export > Import full configuration, choose the .tar file Ark made, and import it.",
+    "Interfaces are imported switched off on purpose: check each one, then turn it on.", "Check the firewall rules and NAT rules lists in the order shown in the review, then test traffic."],
+  asa: ["Save the current config first (copy running-config to a file or TFTP).", "Enter configuration mode (configure terminal) on a console session and paste the script section by section.",
+    "Read the output after each section; then check with show running-config and packet-tracer before write memory."],
+  fortigate: ["Back up the new FortiGate first (System > Configuration > Backup).", "Paste the script into the CLI console (or a terminal session), one section at a time.",
+    "Then run diagnose debug config-error-log read before any reboot: it lists every line the box refused."],
+};
+function xexport() {
+  const r = S.mig;
+  if (!S.migAck) return `<div class="help bad">Read the "must fix" items on the <a href="#review">Review</a> page first.</div>`;
+  const kb = b => b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB";
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Export</h1><span class="tag n">${esc(VL[S.tgtVendor])}</span></div>
+  <div class="out">${r.files.map((f, i) => `<div class="card"><h2>${ic(f.kind === "import" ? "file" : "copy")} ${esc(f.name)}</h2>
+     <p>${f.kind === "import" ? "Import file for the new box." : "Script to paste into the new box's CLI."} ${kb(f.size)}.</p>
+     <div class="row"><button class="${i === 0 ? "pri" : ""}" onclick="download('${i}','mig=1')">${ic("dl")} Download</button>${f.preview ? `<button onclick="copy(S.mig.files[${i}].preview,'Script')">${ic("copy")} Copy</button>` : ""}</div></div>`).join("")}</div>
+  <div class="card"><h3>Loading it</h3><ol class="checklist small" style="margin:0;padding-left:20px">${(HOWTO[S.tgtVendor] || []).map(x => `<li>${esc(x)}</li>`).join("")}</ol></div>
+  ${r.files.filter(f => f.preview).map(f => `<div class="sec"><div class="sh"><b class="mono">${esc(f.name)}</b><span class="sp"></span><span class="mute small">preview</span></div><pre>${esc(f.preview)}</pre></div>`).join("")}`;
+}
 
 /* ---------- sanitize ---------- */
 const SAN = {res: null, file: null, opts: store("sanOpts") || {pub: true, priv: true, names: true, comments: true, words: ""}};
@@ -741,8 +957,11 @@ function helpBox() {
   try { const v = await (await fetch("/api/version")).json(); S.ver = v.version; $("#ver").textContent = v.version; } catch (e) {}
   try {
     const j = await (await fetch("/api/session")).json();
+    S.srcVendor = j.src_vendor || (j.summary ? "fortigate" : ""); S.tgtVendor = j.tgt_vendor || "";
     if (j.summary) { S.sum = j.summary; S.host = j.summary.hostname; }
+    if (j.msummary) { S.msum = j.msummary; S.host = j.msummary.hostname || ""; }
     if (j.target) S.tgt = j.target;
+    if (j.mig) { S.mig = j.mig; S.migAck = true; if (j.mig_req) S.ifmap = j.mig_req.ifmap || {}; }
     if (j.ports) setPorts(j.ports);
     if (j.result) { S.res = j.result; S.ack = true; if (j.request) { Object.assign(S.map, j.request.mapping || {}); S.host = j.request.hostname || S.host; } }
   } catch (e) {}

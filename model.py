@@ -30,6 +30,23 @@ Route  = {dst: "a.b.c.d/nn", gateway: str, interface: str, distance: int, enable
 Vpn    = {name, interface, peer, ike: 1|2, p1: [str], p2: [str], dh: [str], local: [str], remote: [str], psk: bool, comment}
 Note   = {level: error|warn|info, area: str, msg: str}
 
+Extra rule keys: "guessed": bool (a destination/source interface was derived from routes, not stated in the file),
+"src_negate"/"dst_negate": bool, "line": int (position in the source file, for the report).
+Extra NAT kinds: "static" (1:1 both ways, ASA 'static' object NAT / FortiGate VIP without port forward),
+"identity" (no translation / NAT exemption, e.g. ASA 'source static X X destination static Y Y' for VPN).
+NAT trans_src may be: "interface" (masquerade/PAT on the egress interface), a pool name, an address name or an IP.
+
+MODULE CONTRACT (fortigate_ir.py, asa.py, sophos.py):
+  detect(text: str) -> bool                       is this file mine?
+  read(data: str | bytes, name="") -> Model       never raises on odd input; unknown lines -> notes
+  write(m: Model, opts: dict) -> {"files": [{"name": str, "content": str | bytes, "kind": "import"|"script"}],
+                                   "notes": [Note], "stats": {...}}
+  opts["ifmap"] = {source interface name: {"port": target port name, "zone": target zone (Sophos),
+                   "nameif": str, "level": int (ASA)}}; source interfaces missing from ifmap are left out (and every
+                   rule/route/NAT that needs them gets a note). Writers must never emit a reference to an object they
+                   did not emit (closed-world check) and must keep names within the vendor's limits.
+
+
 Built-in names: "any" is the universal address/service/interface name in the model. Readers map their vendor's
 built-ins to it ("all"/"ALL" on FortiGate, "Any" on Sophos, "any"/"any4" on ASA); writers map it back.
 """

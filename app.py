@@ -6,7 +6,7 @@ Config files hold passwords and keys: they are kept in memory only, never writte
 import json, os, re, secrets, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import convert, report, sanitize
+import convert, report, sanitize, migrate, model
 
 APP = "Ark"
 VERSION = "2026.12.03.02"     # bump on every release (date + number); a newer exe replaces an older running copy
@@ -17,7 +17,8 @@ QUIT_KEY_FILE = os.path.join(HERE, ".ark-key")    # only a copy started from thi
 MAX_UPLOAD = 60 * 1024 * 1024
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock()}
+STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock(),
+         "src_vendor": "", "src_raw": b"", "src_model": None, "tgt_vendor": "", "tgt_model": None, "mig": None, "mig_req": None}
 
 
 _KEY = secrets.token_hex(16)
@@ -110,6 +111,14 @@ class H(BaseHTTPRequestHandler):
                 if STATE["result"] is not None:
                     out["result"] = result_payload(STATE["result"])
                     out["request"] = STATE.get("request") or {}
+                if STATE["src_vendor"] and STATE["src_vendor"] != "fortigate" and STATE["src_model"] is not None:
+                    out["msummary"] = msummary(STATE["src_model"])
+                out["src_vendor"], out["tgt_vendor"] = STATE["src_vendor"], STATE["tgt_vendor"]
+                if STATE["tgt_vendor"] and STATE["tgt"] is None:
+                    out["target"] = generic_target()
+                if STATE["mig"] is not None:
+                    out["mig"] = mig_payload(STATE["mig"])
+                    out["mig_req"] = STATE["mig_req"]
                 return self.send(out)
         if u.path.startswith("/api/download/"):
             return self.download(u.path.rsplit("/", 1)[1], q)
@@ -117,6 +126,14 @@ class H(BaseHTTPRequestHandler):
 
     def download(self, what, q):
         r, src = STATE["result"], STATE["src"]
+        if what.isdigit() and q.get("mig") == "1":             # a file made by a cross-vendor migration
+            files = (STATE["mig"] or {}).get("files") or []
+            i = int(what)
+            if i >= len(files):
+                return self.send({"error": "convert first"}, 400)
+            f = files[i]
+            ctype = "application/x-tar" if f["name"].endswith(".tar") else ("application/xml" if f["name"].endswith(".xml") else "text/plain; charset=utf-8")
+            return self.file(f["content"], f["name"], ctype)
         host = "fortigate"
         if src is not None:
             g = src.table("system global")
@@ -173,19 +190,56 @@ class H(BaseHTTPRequestHandler):
     def post(self, u, data):
         name = unquote(self.headers.get("X-Name", ""))[:200]
         if u.path == "/api/source":
-            c = convert.load(decode(data), name)
-            STATE.update(src=c, src_name=name, result=None)
-            out = {"summary": convert.summary(c)}
-            if STATE["tgt"] is not None:
-                out["ports"] = ports_payload()
-            return self.send(out)
+            vendor = migrate.detect(data)
+            if not vendor:
+                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
+            STATE.update(src_name=name, result=None, mig=None, src_vendor=vendor, src_raw=data, src_model=None)
+            if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
+                c = convert.load(decode(data), name)
+                STATE.update(src=c)
+                out = {"vendor": vendor, "summary": convert.summary(c)}
+                if STATE["tgt"] is not None:
+                    out["ports"] = ports_payload()
+                return self.send(out)
+            m = migrate.read(vendor, data if vendor == "sophos" else decode(data), name)
+            STATE.update(src=None, src_model=m)
+            return self.send({"vendor": vendor, "msummary": msummary(m)})
         if u.path == "/api/target":
-            c = convert.load(decode(data), name)
-            STATE.update(tgt=c, tgt_name=name, result=None)
-            out = {"target": target_payload(c)}
-            if STATE["src"] is not None:
-                out["ports"] = ports_payload()
-            return self.send(out)
+            vendor = migrate.detect(data)
+            if not vendor:
+                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
+            STATE.update(tgt_name=name, result=None, mig=None, tgt_vendor=vendor, tgt_model=None, tgt=None)
+            if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
+                c = convert.load(decode(data), name)
+                STATE.update(tgt=c)
+                out = {"vendor": vendor, "target": target_payload(c)}
+                if STATE["src"] is not None:
+                    out["ports"] = ports_payload()
+                return self.send(out)
+            STATE["tgt_model"] = migrate.read(vendor, data if vendor == "sophos" else decode(data), name)
+            return self.send({"vendor": vendor, "target": generic_target()})
+        if u.path == "/api/target-vendor":            # new box chosen by vendor only, no backup of it loaded
+            v = str(json.loads(data or b"{}").get("vendor", ""))
+            if v not in migrate.VENDORS:
+                raise ValueError("Unknown vendor.")
+            STATE.update(tgt_vendor=v, tgt=None, tgt_model=None, tgt_name="", result=None, mig=None)
+            return self.send({"vendor": v, "target": generic_target()})
+        if u.path == "/api/mapinfo":                  # cross-vendor: what the port-mapping page needs
+            m = source_model()
+            tg = generic_target() if STATE["tgt"] is None else dict(target_payload(STATE["tgt"]), vendor="fortigate")
+            return self.send({"rows": migrate.interface_rows(m), "default": migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]]),
+                              "target": tg, "zones": migrate.SOPHOS_ZONES})
+        if u.path == "/api/migrate":
+            if not STATE["tgt_vendor"]:
+                raise ValueError("Choose the new firewall first.")
+            body = json.loads(data or b"{}")
+            ifmap = {str(k): {"port": str(v.get("port") or "")[:60], "zone": str(v.get("zone") or "")[:60],
+                              "nameif": str(v.get("nameif") or "")[:48], "level": int(v.get("level") or 0) if str(v.get("level") or "0").lstrip("-").isdigit() else 0}
+                     for k, v in (body.get("ifmap") or {}).items() if isinstance(v, dict)}
+            opts = {k: body.get(k) for k in ("hostname", "implicit_permit", "any_mode") if k in body}
+            r = migrate.run(source_model(), STATE["tgt_vendor"], ifmap, opts)
+            STATE.update(mig=r, mig_req={"ifmap": ifmap, **opts})
+            return self.send(mig_payload(r))
         if u.path == "/api/sanitize":                  # nothing is kept: the clean copy goes straight back to the page
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if data[257:262] == b"ustar":              # Sophos export .tar: clean its Entities.xml
@@ -200,7 +254,8 @@ class H(BaseHTTPRequestHandler):
             return self.send({"text": text, "vendor": vendor, "stats": stats,
                               "name": (f"{base} (sanitized).{ext}" if dot else f"{name} (sanitized).txt")})
         if u.path == "/api/clear":
-            STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None)
+            STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
+                         tgt_vendor="", tgt_model=None, mig=None, mig_req=None)
             return self.send({"ok": True})
         if u.path == "/api/convert":
             if STATE["src"] is None or STATE["tgt"] is None:
@@ -212,6 +267,40 @@ class H(BaseHTTPRequestHandler):
             STATE["result"], STATE["request"] = r, {"mapping": mapping, "hostname": opts["hostname"]}
             return self.send(result_payload(r))
         self.send({"error": "not found"}, 404)
+
+
+def source_model():
+    if STATE["src_model"] is None:
+        if STATE["src_vendor"] != "fortigate" or STATE["src"] is None:
+            raise ValueError("Load the old firewall's file first.")
+        STATE["src_model"] = migrate.read("fortigate", STATE["src"].text, STATE["src_name"])
+    return STATE["src_model"]
+
+
+def msummary(m):
+    return dict(m, counts=model.counts(m), rows=migrate.interface_rows(m), file=STATE["src_name"])
+
+
+def generic_target():
+    v = STATE["tgt_vendor"]
+    if STATE["tgt_model"] is not None:
+        tm = STATE["tgt_model"]
+        ports = [{"name": i["name"] if v != "asa" else (i.get("physical_port") or i["name"]), "speed": "", "in": i.get("zone") or "", "ip": i["ip"]}
+                 for i in tm["interfaces"] if i["kind"] == "physical"]
+        return {"vendor": v, "label": migrate.VENDORS[v][1], "model": tm.get("model") or migrate.VENDORS[v][1], "version": tm.get("version", ""),
+                "build": "", "hostname": tm.get("hostname", ""), "ports": ports, "switch_ports": [], "file": STATE["tgt_name"]}
+    return {"vendor": v, "label": migrate.VENDORS[v][1], "model": migrate.VENDORS[v][1], "version": "", "build": "", "hostname": "",
+            "ports": [{"name": n, "speed": "", "in": "", "ip": ""} for n in migrate.DEFAULT_PORTS.get(v, [])], "switch_ports": [],
+            "file": "", "generic": True}
+
+
+def mig_payload(r):
+    files = []
+    for f in r["files"]:
+        c = f["content"]
+        prev = c[:120000] if isinstance(c, str) else ""
+        files.append({"name": f["name"], "kind": f.get("kind", ""), "size": len(c if isinstance(c, bytes) else c.encode("utf-8")), "preview": prev})
+    return {"files": files, "notes": r["notes"], "stats": r["stats"], "problems": r["problems"][:200]}
 
 
 def result_payload(r):
