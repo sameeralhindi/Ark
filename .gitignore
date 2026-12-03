@@ -1,0 +1,12 @@
+# real customer backups: never commit
+samples/
+*.conf
+mapping*.json
+# build output
+build/
+dist/
+release/
+*.spec
+*.exe
+__pycache__/
+.rewire-key

@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rewire</title>
+<link rel="icon" href="/logo.svg">
+<style>
+:root{--bg:#f3f5f8;--pane:#fff;--line:#c9d3e0;--line2:#e3e8ef;--band:#f6f8fb;--fg:#1a2433;--mute:#677489;--acc:#0e7490;--acc2:#e0f2f7;
+ --ok:#15803d;--okb:#e3f3e8;--bad:#c62828;--badb:#fdeaea;--warn:#b45309;--warnb:#fdf1df;--field:#fff;--inb:#c3cddb;--hdr:#12263a;--hdrfg:#e8eef5;--code:#f7f9fb}
+:root[data-theme=dark]{--bg:#0e131a;--pane:#161d27;--line:#2a3545;--line2:#1f2834;--band:#19212c;--fg:#e2e8f1;--mute:#93a0b4;--acc:#38bdd8;--acc2:#132f3a;
+ --ok:#4ade80;--okb:#12301d;--bad:#ff6b6b;--badb:#3a1717;--warn:#fbbf24;--warnb:#36290f;--field:#10161e;--inb:#334055;--hdr:#0a1119;--code:#0f151d}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+a{color:var(--acc)}.mute{color:var(--mute)}.small{font-size:12px}.mono,code,pre{font-family:Consolas,"Cascadia Mono",monospace}
+.num{font-variant-numeric:tabular-nums;font-family:Consolas,"Cascadia Mono",monospace}
+header{display:flex;align-items:center;gap:12px;padding:8px 16px;background:var(--hdr);color:var(--hdrfg);position:sticky;top:0;z-index:20;border-bottom:1px solid #0006}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:.04em;margin-right:6px;cursor:pointer}.logo img{width:34px;height:34px}
+.logo small{display:block;font-weight:400;font-size:11px;letter-spacing:0;opacity:.7;margin-top:-3px}
+.navbtns{display:flex;gap:2px}.navbtns button,.hbtn{background:none;border:1px solid transparent;color:var(--hdrfg);padding:5px 7px;border-radius:4px;opacity:.85}
+.navbtns button:hover,.hbtn:hover{background:#ffffff1a;border-color:#ffffff30;opacity:1}
+.steps{display:flex;gap:2px;flex:1;justify-content:center;min-width:0}
+.steps button{background:none;border:0;color:var(--hdrfg);opacity:.6;padding:6px 12px;border-radius:4px;font-weight:600;display:flex;align-items:center;gap:7px;white-space:nowrap}
+.steps button i{font-style:normal;width:20px;height:20px;border-radius:50%;border:1.5px solid currentColor;display:grid;place-items:center;font-size:11px}
+.steps button.on{opacity:1;background:#ffffff1f}.steps button.done i{background:#2dd4bf;border-color:#2dd4bf;color:#0b1620}
+.steps button:disabled{opacity:.3;cursor:default}.steps button:not(:disabled):hover{opacity:1}
+.hsearch{background:#ffffff14;border:1px solid #ffffff2a;color:var(--hdrfg);border-radius:4px;padding:5px 9px;width:200px}
+.hsearch::placeholder{color:#c6d2df99}
+main{max-width:1440px;margin:0 auto;padding:20px 22px 40px}
+.card{background:var(--pane);border:1px solid var(--line);border-radius:4px;padding:16px 18px;margin-bottom:16px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px}h3{font-size:12px;margin:0 0 10px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+input,select,textarea,button{font:inherit;color:var(--fg);background:var(--field);border:1px solid var(--inb);border-radius:4px;padding:6px 10px}
+button{cursor:pointer;background:var(--pane)}button:hover{border-color:var(--acc)}button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.sm{padding:3px 9px;font-size:12px}button:disabled{opacity:.5;cursor:default}:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.sp{flex:1}
+.ic{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-3px;flex:none}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+.drop{border:2px dashed var(--inb);border-radius:4px;padding:22px;text-align:center;cursor:pointer;background:var(--band);transition:border-color .1s}
+.drop:hover,.drop.over{border-color:var(--acc);background:var(--acc2)}.drop b{display:block;font-size:15px;margin-bottom:2px}
+.drop.loaded{border-style:solid;border-color:var(--ok);background:var(--okb);text-align:left}
+.dev{display:grid;grid-template-columns:auto 1fr;gap:2px 14px;font-size:13px}.dev span{color:var(--mute)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.kpi{background:var(--pane);border:1px solid var(--line);border-radius:4px;padding:10px 12px;cursor:pointer;text-align:left}.kpi:hover{border-color:var(--acc)}
+.kpi b{display:block;font-size:22px;line-height:1.2;font-variant-numeric:tabular-nums}.kpi span{color:var(--mute);font-size:12px}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:12px;flex-wrap:wrap}
+.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:7px 12px;color:var(--mute);font-weight:600}
+.tabs button.on{color:var(--acc);border-bottom-color:var(--acc)}.tabs button em{font-style:normal;font-size:11px;background:var(--line2);border-radius:8px;padding:0 6px;margin-left:5px;color:var(--mute)}
+.twrap{overflow:auto;border:1px solid var(--line);max-height:calc(100vh - 250px);background:var(--pane)}
+table.t{border-collapse:collapse;width:100%;font-size:13px}
+.t th{position:sticky;top:0;background:var(--band);color:var(--mute);font-weight:600;font-size:12px;text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);white-space:nowrap;cursor:pointer;user-select:none;z-index:1}
+.t th:hover{color:var(--fg)}.t th .ar{opacity:.6;font-size:10px;margin-left:3px}
+.t td{padding:6px 9px;border-bottom:1px solid var(--line2);vertical-align:top}.t tbody tr:hover td{background:var(--acc2)}
+.t td.mono{font-size:12.5px}.t tr.off td{opacity:.55}
+.chip{display:inline-block;font-size:11.5px;padding:0 6px;margin:1px 3px 1px 0;border-radius:3px;background:var(--line2);white-space:nowrap;font-family:Consolas,monospace}
+.chip.i{background:var(--acc2);color:var(--acc)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:3px;white-space:nowrap}
+.tag.ok{background:var(--okb);color:var(--ok)}.tag.bad{background:var(--badb);color:var(--bad)}.tag.warn{background:var(--warnb);color:var(--warn)}.tag.n{background:var(--line2);color:var(--mute)}
+.empty{color:var(--mute);text-align:center;padding:28px}
+.help{background:var(--acc2);border-left:3px solid var(--acc);padding:9px 13px;font-size:13px;margin-bottom:14px;border-radius:0 4px 4px 0}
+.help.warn{background:var(--warnb);border-color:var(--warn)}.help.bad{background:var(--badb);border-color:var(--bad)}
+/* mapping */
+.mapgrid{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:16px;align-items:start}@media(max-width:1100px){.mapgrid{grid-template-columns:1fr}}
+.dd{position:relative;display:inline-block;min-width:190px}
+.dd>button{width:100%;text-align:left;display:flex;align-items:center;gap:8px;font-family:Consolas,monospace}.dd>button:after{content:"";margin-left:auto;border:4px solid transparent;border-top:5px solid var(--mute);transform:translateY(3px)}
+.dd>button.none{color:var(--mute);font-style:italic;font-family:inherit}.dd>button.err{border-color:var(--bad);background:var(--badb)}
+.pop{position:fixed;z-index:40;background:var(--pane);border:1px solid var(--line);border-radius:4px;box-shadow:0 10px 30px #0003;max-height:340px;overflow:auto;padding:4px;min-width:240px}
+.pop [role=option]{display:flex;gap:8px;align-items:center;padding:5px 9px;border-radius:3px;cursor:pointer;font-size:13px}
+.pop [role=option]:hover,.pop [role=option].on{background:var(--acc2)}.pop [role=option] b{font-family:Consolas,monospace;font-weight:600;min-width:62px}
+.pop [role=option] span{color:var(--mute);font-size:12px}.pop [role=option].taken b{text-decoration:line-through;opacity:.6}
+.pop input{width:100%;margin-bottom:4px}
+.panel{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:5px}
+.port{border:1px solid var(--line);border-radius:3px;padding:5px 4px;text-align:center;font-family:Consolas,monospace;font-size:12px;background:var(--band);cursor:default}
+.port small{display:block;font-size:10px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:"Segoe UI",sans-serif}
+.port.used{background:var(--acc);border-color:var(--acc);color:#fff}.port.used small{color:#ffffffcc}.port.sw{border-style:dashed}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin-top:8px}.legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:4px;vertical-align:-1px;border:1px solid var(--line)}
+/* review */
+.iss{display:grid;grid-template-columns:92px 120px 1fr;gap:10px;padding:8px 10px;border-bottom:1px solid var(--line2);font-size:13px}.iss:last-child{border:0}
+.iss .fix{color:var(--mute);font-size:12.5px;margin-top:2px}
+/* export */
+.out{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:16px}
+.out .card{margin:0;display:flex;flex-direction:column;gap:6px}.out .card p{margin:0;font-size:13px;color:var(--mute);flex:1}
+.sec{border:1px solid var(--line);border-radius:4px;margin-bottom:8px;background:var(--pane)}
+.sec>.sh{display:flex;align-items:center;gap:10px;padding:7px 10px;cursor:pointer}.sec>.sh:hover{background:var(--band)}
+.sec pre{margin:0;padding:10px 12px;background:var(--code);border-top:1px solid var(--line2);max-height:420px;overflow:auto;font-size:12.5px;line-height:1.45;white-space:pre}
+.sec .grp{font-size:11px;color:var(--mute);min-width:150px}
+.checklist li{margin:5px 0}
+/* menus, dialogs, toast */
+#ctx{position:fixed;z-index:50;background:var(--pane);border:1px solid var(--line);border-radius:4px;box-shadow:0 8px 28px #0003;padding:4px;min-width:210px;display:none}
+#ctx button{display:flex;gap:8px;width:100%;border:0;background:none;text-align:left;padding:6px 10px;border-radius:3px;align-items:center}#ctx button:hover,#ctx button:focus-visible{background:var(--acc2)}
+#ctx hr{border:0;border-top:1px solid var(--line);margin:3px 0}
+dialog{background:var(--pane);color:var(--fg);border:1px solid var(--line);border-radius:4px;width:min(620px,94vw);padding:18px 20px;max-height:86vh}dialog::backdrop{background:#0009}
+dialog ul{padding-left:18px;margin:6px 0}dialog li{margin:3px 0}
+#toast{position:fixed;bottom:18px;right:18px;color:#fff;padding:9px 15px;border-radius:4px;display:none;z-index:60;max-width:460px;background:#1f2937}
+#busy{position:fixed;inset:0;background:#0004;display:none;place-items:center;z-index:55}#busy div{background:var(--pane);border:1px solid var(--line);padding:14px 20px;border-radius:4px}
+footer{max-width:1440px;margin:0 auto;padding:10px 22px 20px;color:var(--mute);font-size:12px;display:flex;gap:12px;border-top:1px solid var(--line)}
+@media(max-width:1180px){.steps button span{display:none}.hsearch{width:140px}}
+@media print{header,footer,.noprint,#ctx{display:none!important}main{padding:0;max-width:none}.twrap{max-height:none;overflow:visible;border:0}.t th{position:static}body{background:#fff}}
+</style></head><body>
+<svg width="0" height="0" style="position:absolute"><defs>
+ <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></symbol>
+ <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+ <symbol id="i-fwd" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></symbol>
+ <symbol id="i-ref" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+ <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="1"/><path d="M5 15V5a1 1 0 0 1 1-1h9"/></symbol>
+ <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></symbol>
+ <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V9"/><path d="M7 14l5-5 5 5"/><path d="M5 4h14"/></symbol>
+ <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></symbol>
+ <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></symbol>
+ <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17v.5"/></symbol>
+ <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="1"/><path d="M7 14h10v6H7z"/></symbol>
+ <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+ <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></symbol>
+ <symbol id="i-where" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
+</defs></svg>
+<header class="noprint">
+ <div class="logo" onclick="go('home')" title="Home"><img src="/logo.svg" alt=""><div>Rewire<small>FortiGate config converter</small></div></div>
+ <div class="navbtns">
+  <button title="Home" onclick="go('home')"><svg class="ic"><use href="#i-home"/></svg></button>
+  <button title="Back (Alt+Left)" onclick="history.back()"><svg class="ic"><use href="#i-back"/></svg></button>
+  <button title="Forward (Alt+Right)" onclick="history.forward()"><svg class="ic"><use href="#i-fwd"/></svg></button>
+  <button title="Refresh this page" onclick="render()"><svg class="ic"><use href="#i-ref"/></svg></button>
+ </div>
+ <nav class="steps" id="steps"></nav>
+ <input class="hsearch" id="q" placeholder="Search this page  (Ctrl+F)" autocomplete="off">
+ <button class="hbtn" title="How to use Rewire" onclick="helpBox()"><svg class="ic"><use href="#i-help"/></svg></button>
+ <button class="hbtn" id="theme" title="Switch light / dark"><svg class="ic"><use href="#i-moon"/></svg></button>
+ <button class="hbtn" title="About" onclick="about()"><svg class="ic"><use href="#i-info"/></svg></button>
+</header>
+<main id="view"></main>
+<footer class="noprint"><span>Rewire <span id="ver"></span></span><span class="sp"></span><span>Files stay on this PC: nothing is saved to disk or sent anywhere.</span></footer>
+<div id="ctx" role="menu"></div><div id="toast" role="status"></div><div id="busy"><div id="busymsg">Working...</div></div>
+<dialog id="dlg"></dialog>
+<input type="file" id="pick" accept=".conf,.txt,.cfg" hidden>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const jsq = v => esc(JSON.stringify(String(v ?? "")));   // a value inside onclick="f(...)": JS-escaped, then HTML-escaped
+const ic = n => `<svg class="ic"><use href="#i-${n}"/></svg>`;
+const natkey = s => String(s).split(/(\d+)/).map(x => /^\d+$/.test(x) ? x.padStart(6, "0") : x.toLowerCase()).join("");
+const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source", res: null, ack: false, ver: ""};
+let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
+
+function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("rewire." + k) || "null"); localStorage.setItem("rewire." + k, JSON.stringify(v)); } catch (e) { return null; } }
+function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "#b91c1c" : "#1f2937"; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", bad ? 6000 : 2600); }
+function busy(on, msg) { $("#busymsg").textContent = msg || "Working..."; $("#busy").style.display = on ? "grid" : "none"; }
+async function api(path, body, raw, name) {
+  const h = {"X-Rewire": "1"};
+  if (name) h["X-Name"] = encodeURIComponent(name).slice(0, 190);
+  if (!raw) h["Content-Type"] = "application/json";
+  const r = await fetch(path, {method: "POST", headers: h, body: raw ? body : JSON.stringify(body || {})});
+  const j = await r.json().catch(() => ({error: "No answer from Rewire. Is it still running?"}));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function copy(text, what) {
+  try { await navigator.clipboard.writeText(text); toast((what || "Text") + " copied"); }
+  catch (e) { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); toast((what || "Text") + " copied"); }
+}
+function download(what, extra) { location.href = "/api/download/" + what + (extra ? "?" + extra : ""); }
+
+/* ---------- theme ---------- */
+function applyTheme(t) { document.documentElement.dataset.theme = t; store("theme", t); }
+$("#theme").onclick = () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+applyTheme(store("theme") || "light");
+
+/* ---------- routing: every screen has its own address, so Back / Forward work ---------- */
+const STEPS = [["home", "Files"], ["summary", "Summary"], ["map", "Map ports"], ["review", "Review"], ["export", "Export"]];
+function canGo(v) {
+  if (v === "home") return true;
+  if (v === "summary") return !!S.sum;
+  if (v === "map") return !!(S.sum && S.tgt);
+  return !!S.res;
+}
+function go(v, tab) { if (!canGo(v)) return; location.hash = v + (tab ? "/" + tab : ""); }
+window.addEventListener("hashchange", route);
+function route() {
+  const [v, t] = (location.hash.slice(1) || "home").split("/");
+  VIEW = canGo(v) ? v : "home"; if (t) TAB = t; else if (VIEW === "summary" && !t) TAB = TAB || "overview";
+  $("#q").value = ""; render();
+}
+function steps() {
+  $("#steps").innerHTML = STEPS.map(([k, l], i) => {
+    const done = (k === "home" && S.sum && S.tgt) || (k === "summary" && S.sum) || (k === "map" && S.res) || (k === "review" && S.res && S.ack);
+    return `<button class="${VIEW === k ? "on" : ""} ${done ? "done" : ""}" ${canGo(k) ? "" : "disabled"} onclick="go('${k}')"><i>${done ? "&#10003;" : i + 1}</i><span>${l}</span></button>`;
+  }).join("");
+}
+function render() {
+  steps(); closeMenus();
+  const f = {home, summary, map: mapView, review, export: exportView}[VIEW] || home;
+  $("#view").innerHTML = f(); after();
+}
+let AFTER = [];
+function later(fn) { AFTER.push(fn); }
+function after() { const a = AFTER; AFTER = []; a.forEach(f => f()); filter(); }
+
+/* ---------- home: the two files ---------- */
+function home() {
+  const s = S.sum, t = S.tgt;
+  later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
+  return `<h1>Move a FortiGate configuration to a new model</h1>
+  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Rewire maps the ports, rewrites every policy,
+  route and VPN that uses them, and gives you a ready file to restore plus clean CLI scripts to paste.</p>
+  <div class="grid2">
+   <div class="card"><h3>1 &middot; Old FortiGate (the one being replaced)</h3>
+    <div class="drop ${s ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old FortiGate backup">
+     ${s ? devCard(s, true) : `<b>${ic("up")} Drop the old backup here</b><span class="mute small">or click to choose the .conf file (System &gt; Configuration &gt; Backup, unencrypted)</span>`}
+    </div>
+    ${s ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Open the summary</button><button onclick="download('summary.xlsx')">${ic("dl")} Excel summary</button><span class="sp"></span><button class="sm" onclick="pickFile('source')">Load another</button></div>` : ""}
+   </div>
+   <div class="card"><h3>2 &middot; New FortiGate (factory or baseline backup)</h3>
+    <div class="drop ${t ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load the new FortiGate backup">
+     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Rewire the new model, its ports and its firmware.</span>`}
+    </div>
+    ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${s ? "" : "disabled"} onclick="go('map')">Map the ports</button><span class="sp"></span><button class="sm" onclick="pickFile('target')">Load another</button></div>` : ""}
+   </div>
+  </div>
+  ${!s && !t ? `<div class="card"><h3>What you get</h3><ul style="margin:0;padding-left:18px;line-height:1.8">
+   <li><b>Summary</b> of the old box: interfaces, routes, policies, VPNs, addresses, services, VIPs, IP pools, security profiles, users (Excel export too).</li>
+   <li><b>Port mapping</b> from old ports to new ports, with every reference rewritten in one pass.</li>
+   <li><b>A full config file</b> for the new model, ready for System &gt; Configuration &gt; Restore.</li>
+   <li><b>Clean CLI scripts</b> section by section (no uuid lines, nothing the new box already has), to paste instead.</li>
+   <li><b>A review</b> of anything that needs your attention before you load it, and a printable migration report.</li></ul></div>` : ""}
+  ${s && t ? `<div class="help">Both files are loaded. Next: <a href="#map">map the ports</a>.</div>` : ""}`;
+}
+function devCard(s, src) {
+  const c = s.counts;
+  return `<div class="dev"><span>Model</span><b>${esc(s.model)}</b><span>FortiOS</span><span class="num" style="color:inherit">${esc(s.version)} (build ${esc(s.build)})</span>
+   <span>Hostname</span><b>${esc(s.hostname)}</b><span>File</span><span style="color:inherit;overflow-wrap:anywhere">${esc(s.file)}</span>
+   <span>Contents</span><span style="color:inherit">${c.policies} policies, ${c.addresses} addresses, ${c.services} services, ${c.routes} routes, ${c.vips} VIPs, ${c.ipsec} IPsec tunnels${c.sslvpn ? ", SSL VPN" : ""}</span></div>
+   ${s.multivdom ? `<div class="help warn" style="margin:8px 0 0">This backup has VDOMs. The summary shows them together; check each VDOM after converting.</div>` : ""}
+   ${s.encrypted_backup ? `<div class="help bad" style="margin:8px 0 0">private-data-encryption is on: the new box needs the same key before it can read the passwords in this file.</div>` : ""}
+   ${s.masked ? `<div class="help bad" style="margin:8px 0 0">This backup was saved with passwords masked. Passwords must be typed again on the new box.</div>` : ""}`;
+}
+function tgtCard(t) {
+  const p = t.ports;
+  return `<div class="dev"><span>Model</span><b>${esc(t.model)}</b><span>FortiOS</span><span class="num" style="color:inherit">${esc(t.version)} (build ${esc(t.build)})</span>
+   <span>Ports</span><span style="color:inherit">${p.length} physical: ${esc(p.map(x => x.name).join(" "))}</span>
+   <span>File</span><span style="color:inherit;overflow-wrap:anywhere">${esc(t.file)}</span></div>
+   ${S.sum && cmpVer(t.version, S.sum.version) < 0 ? `<div class="help bad" style="margin:8px 0 0">The new box runs older firmware than the old box. Upgrade the new box first.</div>` : ""}`;
+}
+function cmpVer(a, b) { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; }
+function wireDrop(sel, kind) {
+  const d = $(sel); if (!d) return;
+  d.onclick = e => { if (e.target.closest("button,a")) return; pickFile(kind); };
+  d.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickFile(kind); } };
+  d.ondragover = e => { e.preventDefault(); d.classList.add("over"); };
+  d.ondragleave = () => d.classList.remove("over");
+  d.ondrop = e => { e.preventDefault(); d.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) loadFile(f, kind); };
+}
+function pickFile(kind) { const p = $("#pick"); p.value = ""; p.onchange = () => p.files[0] && loadFile(p.files[0], kind); p.click(); }
+async function loadFile(f, kind) {
+  if (f.size > 60 * 1024 * 1024) return toast("That file is bigger than 60 MB. Is it really a FortiGate backup?", true);
+  busy(true, "Reading " + f.name + "...");
+  try {
+    const j = await api("/api/" + kind, await f.arrayBuffer(), true, f.name);
+    if (kind === "source") { S.sum = j.summary; S.host = j.summary.hostname; }
+    else S.tgt = j.target;
+    if (j.ports) setPorts(j.ports);
+    S.res = null; S.ack = false;
+    toast((kind === "source" ? "Old backup" : "New box backup") + " loaded: " + (kind === "source" ? S.sum.model : S.tgt.model));
+    render();
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function mapKey() { return S.sum && S.tgt ? `map.${S.sum.model}.${S.sum.hostname}.${S.tgt.model}` : ""; }
+function setPorts(p) {
+  S.ports = p; S.tgt = p.target;
+  const saved = store(mapKey());
+  S.map = Object.assign({}, p.suggest);
+  if (saved && typeof saved === "object") for (const k in saved) if (k in S.map && (saved[k] === "" || S.tgt.ports.some(x => x.name === saved[k]))) S.map[k] = saved[k];
+  defaultUnused();
+}
+function defaultUnused() { /* same-name suggestions are kept; ports nothing uses stay as suggested */ }
+
+/* ---------- tables: sort, search, right-click ---------- */
+function table(id, cols, rows, opt) {
+  opt = opt || {};
+  const st = SORT[id] || {};
+  let data = rows.slice();
+  if (st.k) { const c = cols.find(c => c.k === st.k); const val = r => c && c.sort ? c.sort(r) : r[st.k]; data.sort((a, b) => { const x = val(a), y = val(b); const r = typeof x === "number" && typeof y === "number" ? x - y : natkey(Array.isArray(x) ? x.join(" ") : x ?? "").localeCompare(natkey(Array.isArray(y) ? y.join(" ") : y ?? "")); return st.d ? -r : r; }); }
+  LAST = {id, cols, rows: data, opt};
+  if (!rows.length) return `<div class="empty">${esc(opt.empty || "Nothing here in this backup.")}</div>`;
+  return `<div class="twrap"><table class="t" data-tid="${id}"><thead><tr>${cols.map(c => `<th data-k="${c.k}" title="Sort">${esc(c.l)}${st.k === c.k ? `<span class="ar">${st.d ? "&#9660;" : "&#9650;"}</span>` : ""}</th>`).join("")}</tr></thead>
+  <tbody>${data.map((r, i) => `<tr data-i="${i}" class="${opt.off && opt.off(r) ? "off" : ""}">${cols.map(c => `<td class="${c.cls || ""}">${c.f ? c.f(r) : esc(r[c.k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+document.addEventListener("click", e => {
+  const th = e.target.closest("th[data-k]");
+  if (th) { const id = th.closest("table").dataset.tid, k = th.dataset.k, st = SORT[id] || {}; SORT[id] = {k, d: st.k === k ? !st.d : false}; render(); }
+});
+const chips = (a, cls) => (Array.isArray(a) ? a : String(a || "").split(" ").filter(Boolean)).map(x => `<span class="chip ${cls || ""}">${esc(x)}</span>`).join("");
+function filter() {
+  const q = $("#q").value.trim().toLowerCase();
+  document.querySelectorAll("#view table.t tbody tr, #view .iss, #view .sec").forEach(tr => { tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none"; });
+}
+$("#q").addEventListener("input", filter);
+
+/* ---------- summary ---------- */
+const TABS = [["overview", "Overview"], ["interfaces", "Interfaces"], ["routing", "Routing"], ["policies", "Policies"], ["vpn", "VPN"],
+  ["addresses", "Addresses"], ["services", "Services"], ["nat", "VIPs & IP pools"], ["profiles", "Security profiles"], ["users", "Users & admins"]];
+function tabCount(k) {
+  const s = S.sum, c = s.counts;
+  return {interfaces: c.interfaces, routing: c.routes, policies: c.policies, vpn: c.ipsec + c.sslvpn, addresses: c.addresses + c.addrgrps,
+    services: c.services + c.svcgrps, nat: c.vips + c.ippools, profiles: c.profiles, users: c.users + c.admins}[k];
+}
+function summary() {
+  const s = S.sum;
+  return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(s.hostname || s.model)}</h1><span class="tag n">${esc(s.model)}</span><span class="tag n num">FortiOS ${esc(s.version)}</span><span class="sp"></span>
+   <button class="sm noprint" onclick="download('summary.xlsx')">${ic("dl")} Excel</button><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
+  <div class="tabs noprint">${TABS.map(([k, l]) => `<button class="${TAB === k ? "on" : ""}" onclick="go('summary','${k}')">${l}${k !== "overview" ? `<em>${tabCount(k)}</em>` : ""}</button>`).join("")}</div>
+  ${({overview: sOverview, interfaces: sIfaces, routing: sRouting, policies: sPolicies, vpn: sVpn, addresses: sAddr, services: sSvc, nat: sNat, profiles: sProf, users: sUsers}[TAB] || sOverview)()}`;
+}
+function sOverview() {
+  const s = S.sum, c = s.counts;
+  const k = (n, l, t) => `<button class="kpi" onclick="go('summary','${t}')"><b>${n}</b><span>${l}</span></button>`;
+  const phys = s.interfaces.filter(i => i.type === "physical");
+  const usedPhys = phys.filter(i => i.ip || i.refs || i.in);
+  const off = s.policies.filter(p => p.status === "disable").length;
+  return `<div class="kpis">${k(c.interfaces, `interfaces (${usedPhys.length} of ${phys.length} ports in use)`, "interfaces")}${k(c.policies, `firewall policies${off ? `, ${off} disabled` : ""}`, "policies")}
+   ${k(c.routes, "static routes", "routing")}${k(c.ipsec, "IPsec tunnels", "vpn")}${k(c.sslvpn ? "On" : "Off", "SSL VPN", "vpn")}${k(c.addresses, "addresses", "addresses")}${k(c.addrgrps, "address groups", "addresses")}
+   ${k(c.services, "services", "services")}${k(c.vips, "virtual IPs", "nat")}${k(c.ippools, "IP pools", "nat")}${k(c.profiles, "security profiles", "profiles")}${k(c.users, "local users", "users")}${k(c.admins, "admins", "users")}</div>
+  <div class="grid2"><div class="card"><h3>Device</h3><div class="dev"><span>Hostname</span><b>${esc(s.hostname)}</b><span>Model</span><span style="color:inherit">${esc(s.model)}</span>
+   <span>FortiOS</span><span class="num" style="color:inherit">${esc(s.version)} build ${esc(s.build)}</span><span>Time zone</span><span style="color:inherit">${esc(s.timezone)}</span>
+   <span>Admin HTTPS port</span><span class="num" style="color:inherit">${esc(s.admin_port)}</span><span>HA</span><span style="color:inherit">${esc(s.ha.mode)}${s.ha.hbdev ? " (heartbeat " + esc(s.ha.hbdev) + ")" : ""}</span>
+   <span>SD-WAN</span><span style="color:inherit">${s.sdwan ? esc(s.sdwan.status) + ", " + s.sdwan.members.length + " members" : "not used"}</span>
+   <span>Dynamic routing</span><span style="color:inherit">${s.dynamic_routing.length ? esc(s.dynamic_routing.join(", ")) : "none"}</span>
+   <span>File size</span><span class="num" style="color:inherit">${s.lines.toLocaleString()} lines</span></div></div>
+   <div class="card"><h3>Ports in use</h3>${table("ov-if", [{k: "name", l: "Port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"}, {k: "alias", l: "Alias"}, {k: "role", l: "Role"}, {k: "refs", l: "Used by", cls: "num"}],
+     s.interfaces.filter(i => i.ip || i.refs > 1 || i.type !== "physical" && i.type !== "tunnel"), {empty: "No configured interfaces."})}</div></div>
+  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Rewire copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
+   ${s.secrets.length ? `<div class="small">${[...new Set(s.secrets.map(x => x.where))].slice(0, 60).map(w => `<span class="chip">${esc(w)}</span>`).join(" ")}</div>` : ""}</div>`;
+}
+function sIfaces() {
+  const s = S.sum;
+  return table("if", [
+    {k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`},
+    {k: "type", l: "Type"}, {k: "ip", l: "IP / mode", cls: "mono"}, {k: "alias", l: "Alias"}, {k: "role", l: "Role"},
+    {k: "access", l: "Admin access", f: r => chips(r.access)}, {k: "vlanid", l: "VLAN", cls: "num", f: r => esc(r.vlanid) + (r.parent ? ` <span class="mute">on</span> ${esc(r.parent)}` : "")},
+    {k: "members", l: "Members", f: r => chips(r.members)}, {k: "in", l: "Member of"}, {k: "status", l: "Status", f: r => r.status === "down" ? `<span class="tag warn">down</span>` : ""},
+    {k: "refs", l: "Used by", cls: "num", f: r => r.refs ? `<a href="#" onclick="whereIf(${jsq(r.name)});return false">${r.refs}</a>` : `<span class="mute">0</span>`}],
+    s.interfaces, {menu: "iface"}) + (s.zones.length ? `<h2 style="margin-top:16px">Zones</h2>` + table("zn", [{k: "name", l: "Zone", cls: "mono"}, {k: "members", l: "Interfaces", f: r => chips(r.members, "i")}, {k: "intrazone", l: "Intrazone traffic"}], s.zones) : "")
+    + (s.sdwan ? `<h2 style="margin-top:16px">SD-WAN (${esc(s.sdwan.status)})</h2>` + table("sdm", [{k: "seq", l: "#", cls: "num"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "zone", l: "Zone"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "status", l: "Status"}], s.sdwan.members)
+      + (s.sdwan.health.length ? `<h2 style="margin-top:16px">SD-WAN health checks</h2>` + table("sdh", [{k: "name", l: "Name"}, {k: "server", l: "Server"}, {k: "protocol", l: "Protocol"}, {k: "members", l: "Members"}], s.sdwan.health) : "")
+      + (s.sdwan.rules.length ? `<h2 style="margin-top:16px">SD-WAN rules</h2>` + table("sdr", [{k: "id", l: "ID", cls: "num"}, {k: "name", l: "Name"}, {k: "dst", l: "Destination"}, {k: "mode", l: "Mode"}, {k: "members", l: "Members"}], s.sdwan.rules) : "") : "");
+}
+function sRouting() {
+  const s = S.sum;
+  return `<h2>Static routes</h2>` + table("rt", [{k: "id", l: "ID", cls: "num"}, {k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "device", l: "Interface", cls: "mono"},
+      {k: "distance", l: "Distance", cls: "num"}, {k: "status", l: "Status", f: r => r.status === "disable" ? `<span class="tag n">disabled</span>` : r.blackhole ? `<span class="tag warn">blackhole</span>` : ""}, {k: "comment", l: "Comment"}],
+      s.routes, {off: r => r.status === "disable"})
+    + (s.policy_routes.length ? `<h2 style="margin-top:16px">Policy routes</h2>` + table("pr", [{k: "id", l: "ID", cls: "num"}, {k: "in", l: "In", cls: "mono"}, {k: "src", l: "Source", cls: "mono"}, {k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "out", l: "Out", cls: "mono"}], s.policy_routes) : "")
+    + `<h2 style="margin-top:16px">DHCP servers</h2>` + table("dh", [{k: "id", l: "ID", cls: "num"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "range", l: "Range", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "netmask", l: "Netmask", cls: "mono"}, {k: "dns", l: "DNS"}, {k: "status", l: "Status"}], s.dhcp)
+    + `<p class="mute small">Dynamic routing: ${s.dynamic_routing.length ? esc(s.dynamic_routing.join(", ")) : "none configured"}.</p>`;
+}
+function sPolicies() {
+  const s = S.sum;
+  const prof = r => Object.entries(r.profiles).map(([k, v]) => `<span class="chip" title="${esc(k)}">${esc(v)}</span>`).join("");
+  return `<p class="mute small" style="margin:0 0 8px">In the order the FortiGate checks them (first match wins). # is the position, ID the policy number. A policy with no action set denies.</p>`
+    + table("pol", [{k: "seq", l: "#", cls: "num"}, {k: "id", l: "ID", cls: "num"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comments ? `<div class="mute small">${esc(r.comments)}</div>` : ""}`},
+      {k: "srcintf", l: "From", f: r => chips(r.srcintf, "i")}, {k: "dstintf", l: "To", f: r => chips(r.dstintf, "i")}, {k: "srcaddr", l: "Source", f: r => chips(r.srcaddr)},
+      {k: "dstaddr", l: "Destination", f: r => chips(r.dstaddr)}, {k: "service", l: "Service", f: r => chips(r.service)},
+      {k: "action", l: "Action", f: r => r.action === "accept" ? `<span class="tag ok">ACCEPT</span>` : `<span class="tag bad">${esc(r.action.toUpperCase())}</span>`},
+      {k: "nat", l: "NAT", f: r => r.nat === "enable" ? "NAT" + (r.pool ? ` <span class="chip">${esc(r.pool)}</span>` : "") : ""},
+      {k: "users", l: "Users", f: r => chips(r.users)}, {k: "profiles", l: "Security profiles", f: prof, sort: r => Object.values(r.profiles).join(" ")},
+      {k: "log", l: "Log"}, {k: "status", l: "Status", f: r => r.status === "disable" ? `<span class="tag n">disabled</span>` : `<span class="tag ok">on</span>`}],
+      s.policies, {off: r => r.status === "disable", menu: "policy"})
+    + (s.shaping_policies.length ? `<h2 style="margin-top:16px">Traffic shaping policies</h2>` + table("shp", [{k: "id", l: "ID", cls: "num"}, {k: "name", l: "Name"}, {k: "srcintf", l: "From", cls: "mono"}, {k: "dstintf", l: "To", cls: "mono"}, {k: "service", l: "Service"}, {k: "shaper", l: "Shaper"}, {k: "reverse", l: "Reverse shaper"}], s.shaping_policies) : "")
+    + (s.local_in.length ? `<h2 style="margin-top:16px">Local-in policies</h2>` + table("lip", [{k: "id", l: "ID", cls: "num"}, {k: "intf", l: "Interface", cls: "mono"}, {k: "src", l: "Source"}, {k: "dst", l: "Destination"}, {k: "service", l: "Service"}, {k: "action", l: "Action"}], s.local_in) : "");
+}
+function sVpn() {
+  const s = S.sum;
+  let h = `<h2>IPsec site-to-site and dial-up tunnels</h2>` + table("ips", [{k: "name", l: "Tunnel", f: r => `<b>${esc(r.name)}</b>${r.comments ? `<div class="mute small">${esc(r.comments)}</div>` : ""}`},
+    {k: "interface", l: "Interface", cls: "mono"}, {k: "remote", l: "Remote gateway", cls: "mono"}, {k: "type", l: "Type"}, {k: "ike", l: "IKE", cls: "num"},
+    {k: "proposal", l: "Phase 1 proposal", f: r => chips(r.proposal)}, {k: "dhgrp", l: "DH", cls: "num"}, {k: "auth", l: "Auth", f: r => esc(r.auth) + (r.psk ? ` <span class="mute small">(key in file)</span>` : "")},
+    {k: "phase2", l: "Phase 2 selectors", f: r => r.phase2.map(p => `<div class="small"><b>${esc(p.name)}</b> <span class="mono">${esc(p.src)} &rarr; ${esc(p.dst)}</span></div>`).join(""), sort: r => r.phase2.length}],
+    s.ipsec, {empty: "No IPsec tunnels in this backup."});
+  if (s.sslvpn) {
+    const v = s.sslvpn;
+    h += `<h2 style="margin-top:16px">SSL VPN (remote access)</h2><div class="card"><div class="dev"><span>Listens on</span><span class="mono" style="color:inherit">${esc(v.source_interface)} port ${esc(v.port)}</span>
+     <span>Address pool</span><span style="color:inherit">${esc(v.pools)}</span><span>Certificate</span><span style="color:inherit">${esc(v.cert)}</span><span>Default portal</span><span style="color:inherit">${esc(v.default_portal)}</span></div></div>`
+      + table("sslr", [{k: "groups", l: "Groups"}, {k: "users", l: "Users"}, {k: "portal", l: "Portal"}], v.rules, {empty: "No authentication rules."})
+      + `<h2 style="margin-top:16px">Portals</h2>` + table("sslp", [{k: "name", l: "Portal"}, {k: "tunnel", l: "Tunnel mode"}, {k: "web", l: "Web mode"}, {k: "split", l: "Split tunnel"}], v.portals)
+      + `<div class="help warn" style="margin-top:12px">FortiOS 7.6.3 and later no longer have SSL VPN tunnel mode. It still works on 7.4, but plan the move to IPsec (FortiClient) before upgrading the new box past 7.6.2.</div>`;
+  } else h += `<p class="mute">SSL VPN is not configured.</p>`;
+  return h;
+}
+function usedCell(r) { return r.used ? `<span class="num">${r.used}</span>` : `<span class="tag n">unused</span>`; }
+function sAddr() {
+  const s = S.sum;
+  return table("ad", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"},
+      {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.addresses.concat(s.addresses6), {menu: "obj"})
+    + `<h2 style="margin-top:16px">Address groups</h2>` + table("ag", [{k: "name", l: "Group", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.addrgrps, {menu: "obj"});
+}
+function sSvc() {
+  const s = S.sum;
+  return table("sv", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "category", l: "Category"}, {k: "value", l: "Ports", cls: "mono"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.services, {menu: "obj"})
+    + `<h2 style="margin-top:16px">Service groups</h2>` + table("sg", [{k: "name", l: "Group", cls: "mono"}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.svcgrps, {menu: "obj"})
+    + (s.schedules.length ? `<h2 style="margin-top:16px">Schedules</h2>` + table("sc", [{k: "name", l: "Name"}, {k: "days", l: "Days"}, {k: "start", l: "Start", cls: "mono"}, {k: "end", l: "End", cls: "mono"}], s.schedules) : "");
+}
+function sNat() {
+  const s = S.sum;
+  return `<h2>Virtual IPs (port forwarding / static NAT)</h2>` + table("vip", [{k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comment ? `<div class="mute small">${esc(r.comment)}</div>` : ""}`},
+      {k: "extip", l: "External IP", cls: "mono"}, {k: "extport", l: "Ext port", cls: "mono", f: r => r.pf ? esc(r.proto + "/" + r.extport) : "all"}, {k: "mapped", l: "Mapped to", cls: "mono"},
+      {k: "mappedport", l: "Port", cls: "mono", f: r => r.pf ? esc(r.mappedport || r.extport) : ""}, {k: "extintf", l: "Interface", cls: "mono"}, {k: "used", l: "Used", f: usedCell}], s.vips, {menu: "obj"})
+    + `<h2 style="margin-top:16px">IP pools (source NAT)</h2>` + table("ipp", [{k: "name", l: "Name", cls: "mono"}, {k: "type", l: "Type"}, {k: "start", l: "Start", cls: "mono"}, {k: "end", l: "End", cls: "mono"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.ippools, {menu: "obj"});
+}
+function sProf() {
+  return `<p class="mute small" style="margin:0 0 8px">"Used" counts the firewall policies that apply the profile. Profiles not used by any policy are often factory defaults.</p>`
+    + table("pf", [{k: "kind", l: "Kind"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>`}, {k: "detail", l: "Detail"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], S.sum.profiles);
+}
+function sUsers() {
+  const s = S.sum;
+  return `<h2>Local users</h2>` + table("us", [{k: "name", l: "User", cls: "mono"}, {k: "type", l: "Type"}, {k: "status", l: "Status"}, {k: "twofactor", l: "Two-factor"}, {k: "server", l: "Auth server"}, {k: "email", l: "Email"}], s.users)
+    + `<h2 style="margin-top:16px">User groups</h2>` + table("ug", [{k: "name", l: "Group", cls: "mono"}, {k: "type", l: "Type"}, {k: "members", l: "Members", f: r => chips(r.members)}], s.groups)
+    + (s.auth_servers.length ? `<h2 style="margin-top:16px">LDAP / RADIUS / TACACS+ servers</h2>` + table("as", [{k: "kind", l: "Kind"}, {k: "name", l: "Name"}, {k: "server", l: "Server", cls: "mono"}, {k: "port", l: "Port", cls: "num"}, {k: "detail", l: "Detail"}], s.auth_servers) : "")
+    + `<h2 style="margin-top:16px">Administrators</h2>` + table("adm", [{k: "name", l: "Admin", cls: "mono"}, {k: "profile", l: "Profile"}, {k: "trusted", l: "Trusted hosts", cls: "mono"}, {k: "twofactor", l: "Two-factor"}], s.admins)
+    + `<h2 style="margin-top:16px">Certificates in the file</h2>` + table("ce", [{k: "name", l: "Name", cls: "mono"}, {k: "kind", l: "Kind"}], s.certs);
+}
+function whereIf(name) {
+  const r = S.sum.interfaces.find(i => i.name === name);
+  dialog(`<h2>Where ${esc(name)} is used</h2><ul class="small">${(r.where || []).map(w => `<li>${esc(w)}</li>`).join("") || "<li>Nowhere</li>"}</ul>${r.refs > (r.where || []).length ? `<p class="mute small">...and ${r.refs - r.where.length} more.</p>` : ""}`);
+}
+function whereObj(name) {
+  const s = S.sum, hits = [];
+  s.policies.forEach(p => { ["srcaddr", "dstaddr", "service"].forEach(f => { if (p[f].includes(name)) hits.push(`Policy ${p.id} "${p.name}" (${f})`); }); if (p.pool.split(" ").includes(name)) hits.push(`Policy ${p.id} "${p.name}" (IP pool)`); });
+  s.addrgrps.concat(s.svcgrps).forEach(g => { if (g.members.includes(name)) hits.push(`Group ${g.name}`); });
+  if (s.sslvpn && s.sslvpn.pools.split(" ").includes(name)) hits.push("SSL VPN address pool");
+  dialog(`<h2>Where ${esc(name)} is used</h2><ul class="small">${hits.map(h => `<li>${esc(h)}</li>`).join("") || "<li>Not used by any policy or group shown in this summary.</li>"}</ul>`);
+}
+
+/* ---------- port mapping ---------- */
+function mapView() {
+  const s = S.sum, t = S.tgt;
+  const phys = s.interfaces.filter(i => i.type === "physical");
+  const taken = {};
+  for (const k in S.map) if (S.map[k]) (taken[S.map[k]] = taken[S.map[k]] || []).push(k);
+  const dup = Object.values(taken).some(a => a.length > 1);
+  const swp = new Set(t.switch_ports || []);
+  const rows = phys.map(i => {
+    const tgtName = S.map[i.name] || "";
+    const bad = tgtName && taken[tgtName].length > 1;
+    const unused = !i.ip && !i.refs && !i.in.includes("hardware switch") && i.mode === "static" && !i.alias;
+    const unusedZoneOnly = !i.ip && i.in && !i.in.includes("hardware switch") && i.refs <= 1;
+    let note = "";
+    if (!tgtName && (i.ip || i.refs > 1 || i.in.includes("hardware switch"))) note = `<span class="tag warn">in use: map it</span>`;
+    else if (!tgtName) note = `<span class="tag n">left out</span>`;
+    if (tgtName && i.in.includes("hardware switch") && swp.size && !swp.has(tgtName)) note = `<span class="tag warn" title="This new port is not in the new model's built-in switch">not a switch port</span>`;
+    if (bad) note = `<span class="tag bad">used twice</span>`;
+    return `<tr><td class="mono"><b>${esc(i.name)}</b></td><td>${esc(i.alias)}</td><td class="mono">${esc(i.ip)}</td><td>${esc(i.role)}</td>
+      <td>${esc(i.in)}</td><td class="num">${i.refs ? `<a href="#" onclick="whereIf(${jsq(i.name)});return false">${i.refs}</a>` : `<span class="mute">0</span>`}</td>
+      <td><div class="dd"><button class="${tgtName ? "" : "none"} ${bad ? "err" : ""}" data-port="${esc(i.name)}" onclick="ddOpen(this)">${tgtName ? esc(tgtName) : (unused || unusedZoneOnly ? "leave out" : "choose a port")}</button></div></td><td>${note}</td></tr>`;
+  }).join("");
+  const panel = t.ports.map(p => {
+    const who = taken[p.name];
+    return `<div class="port ${who ? "used" : ""} ${swp.has(p.name) ? "sw" : ""}" title="${esc(p.name + (p.in ? " - " + p.in : "") + (who ? " <- " + who.join(", ") : ""))}">${esc(p.name)}<small>${who ? esc(who.join(",")) : (p.speed ? esc(p.speed.replace("full", "")) : "&nbsp;")}</small></div>`;
+  }).join("");
+  const need = phys.filter(i => !S.map[i.name] && (i.ip || i.refs > 1 || i.in.includes("hardware switch")));
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Map the ports</h1><span class="tag n">${esc(s.model)} &rarr; ${esc(t.model)}</span><span class="sp"></span>
+    <button class="sm" onclick="sameNames()">Same names</button><button class="sm" onclick="clearMap()">Clear all</button>
+    <button class="sm" onclick="saveMap()">${ic("dl")} Save mapping</button><button class="sm" onclick="loadMap()">${ic("up")} Load mapping</button></div>
+  <div class="help">Pick the new port for each old port. Every policy, route, zone, SD-WAN member, DHCP server, VIP and VPN that uses the old port moves with it.
+   Ports with no address and nothing using them can be left out. Logical interfaces (VLANs, the <span class="mono">lan</span> switch, tunnels, zones) keep their names; their members follow the ports.</div>
+  ${dup ? `<div class="help bad">Two old ports point at the same new port. Each new port can take only one old port.</div>` : ""}
+  ${need.length ? `<div class="help warn">${need.length} port${need.length > 1 ? "s are" : " is"} in use but not mapped yet: ${need.map(i => `<b class="mono">${esc(i.name)}</b>`).join(", ")}. Whatever uses ${need.length > 1 ? "them" : "it"} would be removed.</div>` : ""}
+  <div class="mapgrid"><div class="card" style="padding:0">
+   <div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old port</th><th>Alias</th><th>Address</th><th>Role</th><th>Member of</th><th>Used by</th><th>New port</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>
+   <div><div class="card"><h3>${esc(t.model)} ports</h3><div class="panel">${panel}</div>
+     <div class="legend"><span><i style="background:var(--acc)"></i>mapped</span><span><i style="border-style:dashed"></i>in the built-in switch (<span class="mono">lan</span>)</span></div>
+     <p class="small mute" style="margin:8px 0 0">Ports you map that sit in the new box's built-in switch are taken out of it automatically, unless the old port was itself in the switch.</p></div>
+    <div class="card"><h3>Options</h3>
+     <label class="small mute" for="hn">Hostname on the new box</label><input id="hn" style="width:100%;margin:3px 0 10px" maxlength="35" value="${esc(S.host)}" oninput="S.host=this.value">
+     <button class="pri" style="width:100%" ${dup ? "disabled" : ""} onclick="runConvert()">Convert and review &rarr;</button></div></div></div>`;
+}
+let DD = null;
+function ddOpen(btn) {
+  closeMenus();
+  const port = btn.dataset.port, cur = S.map[port] || "";
+  const taken = {}; for (const k in S.map) if (S.map[k] && k !== port) taken[S.map[k]] = k;
+  const opts = [{n: "", d: "leave this port out"}].concat(S.tgt.ports.map(p => ({n: p.name, d: [p.speed && p.speed.replace("full", ""), p.in, taken[p.name] ? "already has " + taken[p.name] : ""].filter(Boolean).join(" · "), t: !!taken[p.name]})));
+  const pop = document.createElement("div"); pop.className = "pop"; pop.setAttribute("role", "listbox");
+  pop.innerHTML = `<input placeholder="Type to filter" aria-label="Filter ports">` + opts.map((o, i) => `<div role="option" data-v="${esc(o.n)}" class="${o.n === cur ? "on" : ""} ${o.t ? "taken" : ""}" tabindex="-1"><b>${o.n ? esc(o.n) : "&mdash;"}</b><span>${esc(o.d)}</span></div>`).join("");
+  document.body.appendChild(pop); DD = pop;
+  const r = btn.getBoundingClientRect();
+  pop.style.left = Math.min(r.left, innerWidth - 290) + "px";
+  const below = innerHeight - r.bottom > 300 || r.top < 300;
+  pop.style.top = below ? r.bottom + 3 + "px" : ""; pop.style.bottom = below ? "" : innerHeight - r.top + 3 + "px";
+  const inp = pop.querySelector("input"); inp.focus();
+  const vis = () => [...pop.querySelectorAll("[role=option]")].filter(o => o.style.display !== "none");
+  inp.oninput = () => { const q = inp.value.toLowerCase(); pop.querySelectorAll("[role=option]").forEach(o => o.style.display = o.textContent.toLowerCase().includes(q) ? "" : "none"); };
+  let hi = -1;
+  inp.onkeydown = e => {
+    const v = vis();
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); hi = Math.max(0, Math.min(v.length - 1, hi + (e.key === "ArrowDown" ? 1 : -1))); v.forEach((o, i) => o.classList.toggle("on", i === hi)); v[hi] && v[hi].scrollIntoView({block: "nearest"}); }
+    else if (e.key === "Enter") { e.preventDefault(); const o = v[hi >= 0 ? hi : 0]; o && pick(o.dataset.v); }
+    else if (e.key === "Escape") closeMenus();
+  };
+  pop.onclick = e => { const o = e.target.closest("[role=option]"); if (o) pick(o.dataset.v); };
+  function pick(v) {
+    if (v && taken[v]) { S.map[taken[v]] = ""; toast(`${taken[v]} was on ${v}; it is now left out`); }
+    S.map[port] = v; store(mapKey(), S.map); S.res = null; closeMenus(); render();
+  }
+}
+function sameNames() { const n = new Set(S.tgt.ports.map(p => p.name)); for (const k in S.map) S.map[k] = n.has(k) ? k : ""; store(mapKey(), S.map); S.res = null; render(); }
+function clearMap() { for (const k in S.map) S.map[k] = ""; store(mapKey(), S.map); S.res = null; render(); }
+function saveMap() {
+  const blob = new Blob([JSON.stringify({rewire: 1, from: S.sum.model, to: S.tgt.model, hostname: S.host, map: S.map}, null, 2)], {type: "application/json"});
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `mapping ${S.sum.model} to ${S.tgt.model}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function loadMap() {
+  const p = document.createElement("input"); p.type = "file"; p.accept = ".json";
+  p.onchange = async () => {
+    try {
+      const j = JSON.parse(await p.files[0].text()); const m = j.map || j; let n = 0;
+      const names = new Set(S.tgt.ports.map(x => x.name));
+      for (const k in m) if (k in S.map && (m[k] === "" || names.has(m[k]))) { S.map[k] = m[k]; n++; }
+      if (j.hostname) S.host = j.hostname;
+      store(mapKey(), S.map); S.res = null; toast(`Mapping loaded (${n} ports)`); render();
+    } catch (e) { toast("That is not a Rewire mapping file.", true); }
+  };
+  p.click();
+}
+async function runConvert() {
+  busy(true, "Converting...");
+  try {
+    S.res = await api("/api/convert", {mapping: S.map, hostname: S.host, header: S.header});
+    S.ack = !S.res.issues.some(i => i.level === "error");
+    go("review");
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+
+/* ---------- review ---------- */
+let LEVEL = "all";
+function review() {
+  const r = S.res, n = l => r.issues.filter(i => i.level === l).length;
+  const lv = {error: ["bad", "Must fix"], warn: ["warn", "Check"], info: ["n", "Note"]};
+  const list = r.issues.filter(i => LEVEL === "all" || i.level === LEVEL);
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Review</h1><span class="tag n">${esc(r.src.model)} ${esc(r.src.version)} &rarr; ${esc(r.tgt.model)} ${esc(r.tgt.version)}</span><span class="sp"></span>
+   <button class="sm" onclick="go('map')">&larr; Change mapping</button><button class="sm" onclick="download('report.html')">${ic("dl")} Migration report</button></div>
+  <div class="kpis"><button class="kpi" onclick="setLevel('error')"><b style="color:var(--bad)">${n("error")}</b><span>must fix or accept</span></button>
+   <button class="kpi" onclick="setLevel('warn')"><b style="color:var(--warn)">${n("warn")}</b><span>to check</span></button>
+   <button class="kpi" onclick="setLevel('info')"><b>${n("info")}</b><span>notes</span></button>
+   <button class="kpi" onclick="document.getElementById('chg').scrollIntoView()"><b>${r.changes.length}</b><span>changes made</span></button>
+   <button class="kpi" onclick="go('export')"><b>${r.cli.length}</b><span>CLI sections</span></button></div>
+  ${n("error") ? `<div class="help bad"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" ${S.ack ? "checked" : ""} onchange="S.ack=this.checked;render()">
+     I have read the ${n("error")} "must fix" item${n("error") > 1 ? "s" : ""}. Go back and fix the mapping, or tick this to export anyway.</label></div>` : `<div class="help">Nothing blocks loading. Read the "check" items, then <a href="#export">export</a>.</div>`}
+  <div class="card" style="padding:4px 8px"><div class="tabs" style="margin:0 0 4px">${["all", "error", "warn", "info"].map(l => `<button class="${LEVEL === l ? "on" : ""}" onclick="setLevel('${l}')">${l === "all" ? "All" : lv[l][1]}<em>${l === "all" ? r.issues.length : n(l)}</em></button>`).join("")}</div>
+   ${list.map(i => `<div class="iss"><div><span class="tag ${lv[i.level][0]}">${lv[i.level][1]}</span></div><div class="mute small">${esc(i.area)}</div><div>${esc(i.msg)}${i.fix ? `<div class="fix">${esc(i.fix)}</div>` : ""}</div></div>`).join("") || `<div class="empty">Nothing here.</div>`}</div>
+  <h2 id="chg">Changes made (${r.changes.length})</h2>` + table("chg", [{k: "where", l: "Where"}, {k: "field", l: "Field", cls: "mono"}, {k: "old", l: "Was", cls: "mono"}, {k: "new", l: "Now", cls: "mono"}], r.changes)
+  + `<div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" ${S.ack ? "" : "disabled"} onclick="go('export')">Export &rarr;</button></div>`;
+}
+function setLevel(l) { LEVEL = l; render(); }
+
+/* ---------- export ---------- */
+let OPEN = {};
+function exportView() {
+  const r = S.res;
+  if (!S.ack) return `<div class="help bad">Read the "must fix" items on the <a href="#review">Review</a> page first.</div>`;
+  const older = cmpVer(r.src.version, r.tgt.version) < 0;
+  const sel = store("cliSel") || {};
+  return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Export</h1><span class="sp"></span><button class="sm" onclick="download('report.html')">${ic("dl")} Migration report</button></div>
+  <div class="out">
+   <div class="card"><h2>${ic("file")} Config file A <span class="tag ok">try first</span></h2><p>The whole configuration for the ${esc(r.tgt.model)}, ready for System &gt; Configuration &gt; Restore.
+     ${older ? `The header keeps FortiOS ${esc(r.src.version)}, so the ${esc(r.tgt.model)} converts the old syntax itself while it loads it (the same as a firmware upgrade).` : ""}</p>
+     <button class="pri" onclick="download('conf-a')">${ic("dl")} Download file A</button></div>
+   <div class="card"><h2>${ic("file")} Config file B</h2><p>The same configuration already rewritten for FortiOS ${esc(r.tgt.version)} (header says ${esc(r.tgt.version)}). Use it if the box refuses file A.</p>
+     <button onclick="download('conf-b')">${ic("dl")} Download file B</button></div>
+   <div class="card"><h2>${ic("copy")} CLI scripts</h2><p>For a new box you want to build by hand: paste the sections below in order. They are written for FortiOS ${esc(r.tgt.version)}, without uuid lines, and leave out what the new box already has.</p>
+     <div class="row"><button onclick="copyAll()">${ic("copy")} Copy selected</button><button onclick="dlCli()">${ic("dl")} Download .txt</button></div></div>
+  </div>
+  <div class="card"><h3>Before and after loading</h3><ol class="checklist small" style="margin:0;padding-left:20px">
+   <li>Back up the new box as it is now. That file is your way back.</li>
+   <li>Work over the console cable or the <span class="mono">mgmt</span> port, not a port the new config changes.</li>
+   <li>Restore file A (or paste the CLI sections in order). The box reboots after a restore.</li>
+   <li>Log in and run <code>diagnose debug config-error-log read</code> <b>before any other reboot</b>: it lists every line the box refused, and the list is lost on reboot.
+     <button class="sm" onclick="copy('diagnose debug config-error-log read','Command')">${ic("copy")}</button></li>
+   <li>Test admin login, internet access, VPNs and every published server, then move the cables one link at a time.</li></ol></div>
+  <div class="row" style="margin:16px 0 8px"><h2 style="margin:0">CLI sections (${r.cli.length})</h2><span class="sp"></span>
+   <button class="sm" onclick="selAll(true)">Select all</button><button class="sm" onclick="selAll(false)">Select none</button>
+   <button class="sm" onclick="expandAll()">Expand / collapse all</button></div>
+  <p class="mute small" style="margin:0 0 8px">Listed in the order to paste them: later sections use objects made by earlier ones.</p>
+  ${r.cli.map((c, n) => `<div class="sec" data-id="${esc(c.id)}">
+    <div class="sh" onclick="toggleSec(event,${jsq(c.id)})"><input type="checkbox" aria-label="Include ${esc(c.title)}" ${sel[c.id] === false ? "" : "checked"} onclick="event.stopPropagation()" onchange="selOne(${jsq(c.id)},this.checked)">
+     <span class="num mute" style="min-width:24px;text-align:right">${n + 1}.</span><span class="grp">${esc(c.group)}</span><b class="mono">${esc(c.title)}</b><span class="mute small">${esc(c.note)}</span><span class="sp"></span><span class="mute small num">${c.lines} lines</span>
+     <button class="sm" onclick="event.stopPropagation();copySec(${jsq(c.id)})">${ic("copy")} Copy</button></div>
+    ${OPEN[c.id] ? `<pre>${esc(c.text)}</pre>` : ""}</div>`).join("")}`;
+}
+function toggleSec(e, id) { if (e.target.closest("input,button")) return; OPEN[id] = !OPEN[id]; render(); }
+function expandAll() { const all = S.res.cli.every(c => OPEN[c.id]); S.res.cli.forEach(c => OPEN[c.id] = !all); render(); }
+function selOne(id, on) { const s = store("cliSel") || {}; s[id] = on; store("cliSel", s); }
+function selAll(on) { const s = {}; S.res.cli.forEach(c => s[c.id] = on); store("cliSel", s); render(); }
+function selected() { const s = store("cliSel") || {}; return S.res.cli.filter(c => s[c.id] !== false); }
+function copySec(id) { const c = S.res.cli.find(x => x.id === id); copy(c.text, c.title); }
+function copyAll() { const c = selected(); if (!c.length) return toast("No sections selected", true); copy(c.map(x => `# ---- ${x.title}\n${x.text}`).join("\n"), c.length + " sections"); }
+function dlCli() { download("cli", "ids=" + encodeURIComponent(selected().map(c => c.id).join(","))); }
+
+/* ---------- right-click menus ---------- */
+function closeMenus() { $("#ctx").style.display = "none"; if (DD) { DD.remove(); DD = null; } }
+document.addEventListener("mousedown", e => { if (!e.target.closest("#ctx,.pop")) closeMenus(); });
+window.addEventListener("scroll", closeMenus, true); window.addEventListener("resize", closeMenus);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeMenus();
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); $("#q").focus(); $("#q").select(); }
+});
+function menu(x, y, items) {
+  const m = $("#ctx");
+  m.innerHTML = items.map((it, i) => it === "-" ? "<hr>" : `<button data-i="${i}">${it.ic ? ic(it.ic) : ""}${esc(it.l)}</button>`).join("");
+  m.style.display = "block";
+  m.style.left = Math.min(x, innerWidth - m.offsetWidth - 6) + "px"; m.style.top = Math.min(y, innerHeight - m.offsetHeight - 6) + "px";
+  m.onclick = e => { const b = e.target.closest("button"); if (!b) return; const it = items[+b.dataset.i]; closeMenus(); it.f(); };
+  m.querySelector("button").focus();
+}
+document.addEventListener("contextmenu", e => {
+  if (e.target.closest("input,textarea,pre")) return;
+  const tr = e.target.closest("table.t tbody tr"), sec = e.target.closest(".sec");
+  const items = [];
+  if (tr && LAST) {
+    const tbl = tr.closest("table"), cells = [...tr.cells], cell = e.target.closest("td");
+    const name = cells[0].textContent.trim();
+    if (cell) items.push({l: "Copy this cell", ic: "copy", f: () => copy(cell.innerText.trim(), "Cell")});
+    items.push({l: "Copy row", ic: "copy", f: () => copy(cells.map(c => c.innerText.trim()).join("\t"), "Row")});
+    items.push({l: "Copy whole table (for Excel)", ic: "copy", f: () => copy([...tbl.rows].filter(r => r.style.display !== "none").map(r => [...r.cells].map(c => c.innerText.trim().replace(/\s+/g, " ")).join("\t")).join("\n"), "Table")});
+    if (VIEW === "summary" && ["addresses", "services", "nat"].includes(TAB)) items.push("-", {l: `Where is ${name} used?`, ic: "where", f: () => whereObj(name)});
+    if (VIEW === "summary" && TAB === "interfaces") items.push("-", {l: `Where is ${name} used?`, ic: "where", f: () => whereIf(name)});
+    if (VIEW === "map") { const b = tr.querySelector(".dd button"); if (b) items.push("-", {l: "Choose new port...", f: () => ddOpen(b)}, {l: "Leave this port out", f: () => { S.map[b.dataset.port] = ""; store(mapKey(), S.map); S.res = null; render(); }}); }
+  } else if (sec) {
+    const id = sec.dataset.id;
+    items.push({l: "Copy this section", ic: "copy", f: () => copySec(id)}, {l: OPEN[id] ? "Collapse" : "Show the script", f: () => { OPEN[id] = !OPEN[id]; render(); }});
+  }
+  items.push(...(items.length ? ["-"] : []), {l: "Back", ic: "back", f: () => history.back()}, {l: "Forward", ic: "fwd", f: () => history.forward()},
+    {l: "Home", ic: "home", f: () => go("home")}, {l: "Refresh", ic: "ref", f: render}, "-",
+    {l: "Switch light / dark", ic: "moon", f: () => $("#theme").click()}, {l: "Print this page", ic: "print", f: () => print()});
+  e.preventDefault(); menu(e.clientX, e.clientY, items);
+});
+
+/* ---------- dialogs ---------- */
+function dialog(html) { const d = $("#dlg"); d.innerHTML = html + `<div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" onclick="this.closest('dialog').close()">Close</button></div>`; d.showModal(); }
+function about() {
+  dialog(`<div class="row"><img src="/logo.svg" alt="" style="width:52px;height:52px"><div><h2 style="margin:0">Rewire</h2><div class="mute">FortiGate configuration converter</div></div></div>
+  <p class="small">Version <b class="num">${esc(S.ver)}</b><br>Created by Sameer Alhindi.</p>
+  <p class="small mute">Reads FortiGate backups, maps ports between models and writes a restorable config file and clean CLI scripts. Runs only on this PC: files are held in memory while it runs and are never saved or sent anywhere.</p>
+  <p class="small mute">Not made by or affiliated with Fortinet. FortiGate and FortiOS are trademarks of Fortinet, Inc. Always test a converted configuration before putting it in service.</p>`);
+}
+function helpBox() {
+  dialog(`<h2>How to use Rewire</h2><ol class="small" style="padding-left:18px;line-height:1.7">
+  <li><b>Old backup.</b> On the old FortiGate: System &gt; Configuration &gt; Backup, unencrypted. Drop the file on the left box. The <b>Summary</b> opens; export it to Excel if you only need the documentation.</li>
+  <li><b>New box backup.</b> Power up the new FortiGate (factory default or your baseline), back it up once, drop that file on the right box.</li>
+  <li><b>Map the ports.</b> For each old port, choose the new port. Same names are filled in for you. Unused ports can be left out.</li>
+  <li><b>Review.</b> Read the "must fix" and "check" items. Every changed line is listed.</li>
+  <li><b>Export.</b> Restore file A on the new box, or paste the CLI sections. Then run <span class="mono">diagnose debug config-error-log read</span> before rebooting.</li></ol>
+  <p class="small mute">Shortcuts: Ctrl+F search &middot; right-click anywhere for copy and navigation &middot; Alt+Left / Alt+Right back and forward.</p>`);
+}
+
+/* ---------- start ---------- */
+(async () => {
+  try { const v = await (await fetch("/api/version")).json(); S.ver = v.version; $("#ver").textContent = v.version; } catch (e) {}
+  try {
+    const j = await (await fetch("/api/session")).json();
+    if (j.summary) { S.sum = j.summary; S.host = j.summary.hostname; }
+    if (j.target) S.tgt = j.target;
+    if (j.ports) setPorts(j.ports);
+  } catch (e) {}
+  route();
+})();
+</script>
+</body></html>

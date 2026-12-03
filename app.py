@@ -1,0 +1,217 @@
+"""Rewire - FortiGate config converter (stdlib only).
+Run: python app.py [port]   then open http://localhost:8920 (only this PC can reach it).
+Built into Rewire.exe by build.bat (launcher.py adds the app window and the tray icon).
+Config files hold passwords and keys: they are kept in memory only, never written to disk, never sent anywhere.
+"""
+import json, os, re, secrets, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse, quote, unquote
+import convert, report
+
+APP = "Rewire"
+VERSION = "2026.12.03.01"     # bump on every release (date + number); a newer exe replaces an older running copy
+FROZEN = getattr(sys, "frozen", False)
+HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
+ASSETS = getattr(sys, "_MEIPASS", HERE)
+QUIT_KEY_FILE = os.path.join(HERE, ".rewire-key")    # only a copy started from this folder may stop this one
+MAX_UPLOAD = 60 * 1024 * 1024
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock()}
+
+
+def quit_key():
+    try:
+        with open(QUIT_KEY_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        k = secrets.token_hex(16)
+        with open(QUIT_KEY_FILE, "w") as f:
+            f.write(k)
+        return k
+
+
+def decode(data):
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def safe_name(s):
+    return re.sub(r"[^\w.\-]+", "_", s or "").strip("_") or "fortigate"
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = APP
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, obj, code=200, ctype="application/json", extra=()):
+        body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", CSP)
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def file(self, text, name, ctype="text/plain; charset=utf-8"):
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
+        disp = f"attachment; filename=\"{safe_name(name)}\"; filename*=UTF-8''{quote(name)}"
+        self.send(data, ctype=ctype, extra=(("Content-Disposition", disp),))
+
+    def local(self):
+        """Only this PC, and only pages served by this app (stops other web pages and DNS tricks)."""
+        if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return False
+        host = (self.headers.get("Host") or "").split(":")[0].strip("[]").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+
+    def do_GET(self):
+        if not self.local():
+            return self.send({"error": "refused"}, 403)
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path in ("/", "/index.html"):
+            with open(os.path.join(ASSETS, "index.html"), "rb") as f:
+                return self.send(f.read(), ctype="text/html; charset=utf-8")
+        if u.path in ("/logo.svg",):
+            with open(os.path.join(ASSETS, "logo.svg"), "rb") as f:
+                return self.send(f.read(), ctype="image/svg+xml")
+        if u.path == "/api/version":
+            return self.send({"app": APP, "version": VERSION})
+        if u.path == "/api/state":
+            return self.send({"src": STATE["src_name"] if STATE["src"] else "", "tgt": STATE["tgt_name"] if STATE["tgt"] else "",
+                              "converted": bool(STATE["result"])})
+        if u.path == "/api/session":                 # the page was refreshed: hand back what is loaded
+            with STATE["lock"]:
+                out = {}
+                if STATE["src"] is not None:
+                    out["summary"] = convert.summary(STATE["src"])
+                if STATE["tgt"] is not None:
+                    out["target"] = target_payload(STATE["tgt"])
+                if STATE["src"] is not None and STATE["tgt"] is not None:
+                    out["ports"] = ports_payload()
+                return self.send(out)
+        if u.path.startswith("/api/download/"):
+            return self.download(u.path.rsplit("/", 1)[1], q)
+        self.send({"error": "not found"}, 404)
+
+    def download(self, what, q):
+        r, src = STATE["result"], STATE["src"]
+        host = "fortigate"
+        if src is not None:
+            g = src.table("system global")
+            host = (g.get1("hostname") if g else "") or src.head.get("model", "fortigate")
+        if what == "summary.xlsx" and src is not None:
+            data = report.workbook(convert.summary(src))
+            if data is None:
+                return self.send({"error": "Excel export needs the openpyxl package"}, 500)
+            return self.file(data, f"{host} summary.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        if r is None:
+            return self.send({"error": "convert first"}, 400)
+        tm, tv = r["tgt"]["model"], r["tgt"]["version"]
+        if what == "conf-a":
+            return self.file(r["conf"] if r["mode"] == "source" else r["conf_alt"], f"{host} for {tm} (A - FortiGate upgrades it).conf")
+        if what == "conf-b":
+            return self.file(r["conf"] if r["mode"] == "target" else r["conf_alt"], f"{host} for {tm} (B - written for {tv}).conf")
+        if what == "cli":
+            ids = set(filter(None, (q.get("ids") or "").split(",")))
+            text = report.cli_text(r, ids, host)
+            return self.file(text, f"{host} CLI for {tm} {tv}.txt")
+        if what == "report.html":
+            return self.file(report.html(r, convert.summary(src), host), f"{host} migration report.html", "text/html; charset=utf-8")
+        self.send({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if not self.local() or self.headers.get("Sec-Fetch-Site") == "cross-site" or self.headers.get("X-Rewire") != "1":
+            return self.send({"error": "refused"}, 403)
+        u = urlparse(self.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= MAX_UPLOAD:
+            return self.send({"error": "That file is too big (60 MB limit)."}, 413)
+        data = self.rfile.read(n)
+        if u.path == "/api/quit":
+            try:
+                key = json.loads(data or b"{}").get("key", "")
+            except ValueError:
+                key = ""
+            if not secrets.compare_digest(str(key), quit_key()):
+                return self.send({"error": "refused"}, 403)
+            self.send({"ok": True})
+            threading.Timer(0.3, lambda: os._exit(0)).start()
+            return
+        try:
+            with STATE["lock"]:
+                return self.post(u, data)
+        except ValueError as e:
+            return self.send({"error": str(e)}, 400)
+        except Exception as e:                       # never show a stack trace; say what failed
+            return self.send({"error": f"Something went wrong while reading the file ({type(e).__name__}: {e})."}, 500)
+
+    def post(self, u, data):
+        name = unquote(self.headers.get("X-Name", ""))[:200]
+        if u.path == "/api/source":
+            c = convert.load(decode(data), name)
+            STATE.update(src=c, src_name=name, result=None)
+            out = {"summary": convert.summary(c)}
+            if STATE["tgt"] is not None:
+                out["ports"] = ports_payload()
+            return self.send(out)
+        if u.path == "/api/target":
+            c = convert.load(decode(data), name)
+            STATE.update(tgt=c, tgt_name=name, result=None)
+            out = {"target": target_payload(c)}
+            if STATE["src"] is not None:
+                out["ports"] = ports_payload()
+            return self.send(out)
+        if u.path == "/api/clear":
+            STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None)
+            return self.send({"ok": True})
+        if u.path == "/api/convert":
+            if STATE["src"] is None or STATE["tgt"] is None:
+                raise ValueError("Load both files first.")
+            body = json.loads(data or b"{}")
+            mapping = {str(k): str(v or "") for k, v in (body.get("mapping") or {}).items()}
+            opts = {"header": "target" if body.get("header") == "target" else "source", "hostname": str(body.get("hostname") or "")[:35]}
+            r = convert.convert(STATE["src"].text, STATE["tgt"].text, mapping, opts)
+            STATE["result"] = r
+            return self.send({k: r[k] for k in ("issues", "changes", "cli", "mode", "map", "src", "tgt")} | {"lines": r["conf"].count("\n")})
+        self.send({"error": "not found"}, 404)
+
+
+def target_payload(c):
+    g = c.table("system global")
+    return {"model": c.head.get("model"), "version": c.head.get("version"), "build": c.head.get("build"),
+            "hostname": g.get1("hostname") if g else "", "ports": convert.target_ports(c),
+            "switch_ports": sorted(convert.switch_ports(c), key=convert._natkey), "file": STATE["tgt_name"]}
+
+
+def ports_payload():
+    src, tgt = STATE["src"], STATE["tgt"]
+    return {"suggest": convert.suggest(src, tgt), "target": target_payload(tgt)}
+
+
+def serve(port):
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8920
+    print(f"{APP} {VERSION} running: http://localhost:{port}   (Ctrl+C to stop)")
+    serve(port)
+
+
+if __name__ == "__main__":
+    main()
