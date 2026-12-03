@@ -124,6 +124,27 @@ input,select,textarea{box-shadow:inset 0 1px 2px rgba(15,23,42,.08)}
 .dd>button{background:var(--btngrad)}
 footer{border-top-color:var(--line2)}
 @media print{body{background:#fff}.card,.kpi,.sec,.twrap{box-shadow:none}}
+
+/* ---- dense layout ---- */
+html,body{font-size:13.5px;line-height:1.45}
+header{padding:6px 14px;gap:10px}.logo{font-size:17px}.logo img{width:30px;height:30px}
+main{max-width:1640px;padding:12px 16px 26px}
+.card{padding:11px 13px;margin-bottom:10px}
+h1{font-size:17px;margin:0 0 2px}h2{font-size:14px;margin:0 0 8px}h3{font-size:11px;margin:0 0 7px}
+.grid2{gap:10px}.mapgrid{gap:10px}.out{gap:10px;margin-bottom:10px}
+.kpis{gap:8px;margin-bottom:10px;grid-template-columns:repeat(auto-fill,minmax(128px,1fr))}.kpi{padding:7px 10px}.kpi b{font-size:19px}.kpi span{font-size:11.5px}
+.t th{padding:5px 8px}.t td{padding:4px 8px}.t{font-size:12.5px}
+.help{padding:6px 10px;margin-bottom:8px;font-size:12.5px}
+.drop{padding:12px 14px}.drop b{font-size:14px}
+.tabs{margin-bottom:8px}.tabs button{padding:5px 10px}
+.iss{padding:5px 8px;grid-template-columns:82px 110px 1fr}
+.sec>.sh{padding:5px 9px}.sec{margin-bottom:5px}
+input,select,textarea,button{padding:5px 9px}button.sm{padding:2px 8px}
+.dev{gap:1px 12px;font-size:12.5px}
+footer{padding:8px 16px 14px}
+.lead{margin:0 0 10px}
+.dd{min-width:150px}.dd>button{padding:2px 8px;font-size:12.5px}.t input{padding:2px 6px}
+.port{padding:3px 2px;font-size:11.5px}.panel{gap:4px}
 </style></head><body>
 <svg width="0" height="0" style="position:absolute"><defs>
  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></symbol>
@@ -235,35 +256,26 @@ function home() {
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
   const vbtn = v => `<button class="${S.tgtVendor === v ? "pri" : ""}" onclick="chooseVendor('${v}')">${VL[v]}</button>`;
   const fgfg = S.srcVendor === "fortigate" && S.tgtVendor === "fortigate";
-  return `<h1>Move a firewall configuration to another firewall</h1>
-  <p class="mute" style="margin:0 0 16px">FortiGate, Sophos Firewall and Cisco ASA, in any direction. Ark reads the old box, lets you map its interfaces to the new one,
-  rewrites every rule, NAT, route and object that uses them, and gives you files to import or paste, with a review of anything that needs your attention.</p>
+  return `<div class="row lead"><h1 style="margin:0">Firewall migration</h1><span class="tag n">FortiGate</span><span class="tag n">Sophos</span><span class="tag n">Cisco ASA</span><span class="mute small">any direction</span></div>
   <div class="grid2">
-   <div class="card"><h3>1 &middot; Old firewall (the one being replaced)</h3>
+   <div class="card"><h3>1 &middot; Source firewall</h3>
     <div class="drop ${src ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old firewall's configuration">
-     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop the old configuration here</b><span class="mute small">FortiGate backup (.conf, unencrypted) &middot; Cisco ASA <span class="mono">show running-config</span> saved as .txt &middot; Sophos Firewall export (.tar or Entities.xml)</span>`}
+     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop source config</b><span class="mute small mono">.conf &middot; .txt (show run) &middot; .tar / Entities.xml</span>`}
     </div>
-    ${src ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Open the summary</button>${s ? `<button onclick="download('summary.xlsx')">${ic("dl")} Excel summary</button>` : ""}<span class="sp"></span><button class="sm" onclick="pickFile('source')">Load another</button></div>` : ""}
+    ${src ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Summary</button>${s ? `<button onclick="download('summary.xlsx')">${ic("dl")} Excel</button>` : ""}<span class="sp"></span><button class="sm" onclick="pickFile('source')">Replace</button></div>` : ""}
    </div>
-   <div class="card"><h3>2 &middot; New firewall</h3>
-    <div class="row" style="margin-bottom:10px"><span class="mute small" style="margin-right:4px">Vendor:</span>${vbtn("fortigate")}${vbtn("sophos")}${vbtn("asa")}</div>
+   <div class="card"><h3>2 &middot; Target firewall</h3>
+    <div class="row" style="margin-bottom:10px">${vbtn("fortigate")}${vbtn("sophos")}${vbtn("asa")}</div>
     <div class="drop ${t && !t.generic ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load a backup of the new firewall">
-     ${t && !t.generic ? (S.tgtVendor === "fortigate" ? tgtCard(t) : gTgtCard(t)) : `<b>${ic("up")} ${S.tgtVendor ? "Optional: d" : "D"}rop a backup of the new box</b><span class="mute small">${S.tgtVendor === "fortigate" || !S.tgtVendor ? "For FortiGate to FortiGate, a backup of the new box gives a complete restorable config. " : ""}It also gives Ark the new box's real port names. Without it, pick the vendor above and type the port names.</span>`}
+     ${t && !t.generic ? (S.tgtVendor === "fortigate" ? tgtCard(t) : gTgtCard(t)) : `<b>${ic("up")} Target backup <span class="mute small">(optional)</span></b><span class="mute small">real port names &middot; full restorable config for FGT &rarr; FGT</span>`}
     </div>
-    ${t && t.generic ? `<p class="mute small" style="margin:8px 0 0">${esc(VL[S.tgtVendor])}: no backup loaded, so the usual port names are offered and you can type any name.${fgfg ? " Load a backup of the new FortiGate for a full restorable config." : ""}</p>` : ""}
-    ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${src ? "" : "disabled"} onclick="go('map')">Map the interfaces</button><span class="sp"></span>${t.generic ? "" : `<button class="sm" onclick="pickFile('target')">Load another</button>`}</div>` : ""}
+    ${t && t.generic ? `<div class="row" style="margin-top:6px"><span class="tag n">no backup: default ${esc(VL[S.tgtVendor])} port names</span>${fgfg ? `<span class="tag warn">FGT &rarr; FGT: load a backup for a full config</span>` : ""}</div>` : ""}
+    ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${src ? "" : "disabled"} onclick="go('map')">Map interfaces</button><span class="sp"></span>${t.generic ? "" : `<button class="sm" onclick="pickFile('target')">Replace</button>`}</div>` : ""}
    </div>
   </div>
-  ${!src && !t ? `<div class="card"><h3>What you get</h3><ul style="margin:0;padding-left:18px;line-height:1.8">
-   <li><b>Summary</b> of the old box: interfaces, zones, rules, NAT, routes, VPNs, addresses and services.</li>
-   <li><b>Interface mapping</b> to the new box (ports, Sophos zones, ASA nameif and security levels), with every reference rewritten.</li>
-   <li><b>FortiGate to FortiGate</b>: a complete restorable config and clean CLI scripts.</li>
-   <li><b>Across vendors</b>: a Sophos import file (.tar), Cisco ASA or FortiGate CLI scripts with the objects, rules, NAT and routes.</li>
-   <li><b>A review</b> listing anything that could not be converted exactly, so nothing is lost silently.</li></ul></div>` : ""}
-  ${src && t ? `<div class="help">Both sides are set. Next: <a href="#map">map the interfaces</a>.</div>` : ""}
-  <div class="card row"><svg class="ic" style="width:28px;height:28px;color:var(--acc)"><use href="#i-shield"/></svg>
-   <div class="sp"><b>Need to send a config to someone?</b><div class="mute small">Sanitize makes a safe copy: passwords, keys and certificates removed, IP addresses scrambled consistently, names and comments replaced. FortiGate, Cisco ASA and Sophos files.</div></div>
-   <button onclick="go('sanitize')">Sanitize a file</button></div>`;
+  <div class="card row" style="padding:8px 13px"><svg class="ic" style="width:20px;height:20px;color:var(--acc)"><use href="#i-shield"/></svg>
+   <b>Sanitize</b><span class="mute small sp">safe copy to share: secrets removed, IPs scrambled, names replaced</span>
+   <button class="sm" onclick="go('sanitize')">Open</button></div>`;
 }
 function mDevCard(m) {
   const c = m.counts;
@@ -392,7 +404,7 @@ function sOverview() {
    <span>File size</span><span class="num" style="color:inherit">${s.lines.toLocaleString()} lines</span></div></div>
    <div class="card"><h3>Ports in use</h3>${table("ov-if", [{k: "name", l: "Port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"}, {k: "alias", l: "Alias"}, {k: "role", l: "Role"}, {k: "refs", l: "Used by", cls: "num"}],
      s.interfaces.filter(i => i.ip || i.refs > 1 || i.type !== "physical" && i.type !== "tunnel"), {empty: "No configured interfaces."})}</div></div>
-  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Ark copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
+  <div class="card"><h3>Encrypted secrets (${s.secrets.length})</h3><p class="mute small" style="margin:0 0 5px">Copied as-is (ENC) &middot; load when private-data-encryption is off &middot; test admin login before cut-over</p>
    ${s.secrets.length ? `<div class="small">${[...new Set(s.secrets.map(x => x.where))].slice(0, 60).map(w => `<span class="chip">${esc(w)}</span>`).join(" ")}</div>` : ""}</div>`;
 }
 function sIfaces() {
@@ -420,7 +432,7 @@ function sRouting() {
 function sPolicies() {
   const s = S.sum;
   const prof = r => Object.entries(r.profiles).map(([k, v]) => `<span class="chip" title="${esc(k)}">${esc(v)}</span>`).join("");
-  return `<p class="mute small" style="margin:0 0 8px">In the order the FortiGate checks them (first match wins). # is the position, ID the policy number. A policy with no action set denies.</p>`
+  return `<p class="mute small" style="margin:0 0 6px">First match wins &middot; # = position &middot; no action = deny</p>`
     + table("pol", [{k: "seq", l: "#", cls: "num"}, {k: "id", l: "ID", cls: "num"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comments ? `<div class="mute small">${esc(r.comments)}</div>` : ""}`},
       {k: "srcintf", l: "From", f: r => chips(r.srcintf, "i")}, {k: "dstintf", l: "To", f: r => chips(r.dstintf, "i")}, {k: "srcaddr", l: "Source", f: r => chips(r.srcaddr)},
       {k: "dstaddr", l: "Destination", f: r => chips(r.dstaddr)}, {k: "service", l: "Service", f: r => chips(r.service)},
@@ -445,7 +457,7 @@ function sVpn() {
      <span>Address pool</span><span style="color:inherit">${esc(v.pools)}</span><span>Certificate</span><span style="color:inherit">${esc(v.cert)}</span><span>Default portal</span><span style="color:inherit">${esc(v.default_portal)}</span></div></div>`
       + table("sslr", [{k: "groups", l: "Groups"}, {k: "users", l: "Users"}, {k: "portal", l: "Portal"}], v.rules, {empty: "No authentication rules."})
       + `<h2 style="margin-top:16px">Portals</h2>` + table("sslp", [{k: "name", l: "Portal"}, {k: "tunnel", l: "Tunnel mode"}, {k: "web", l: "Web mode"}, {k: "split", l: "Split tunnel"}], v.portals)
-      + `<div class="help warn" style="margin-top:12px">FortiOS 7.6.3 and later no longer have SSL VPN tunnel mode. It still works on 7.4, but plan the move to IPsec (FortiClient) before upgrading the new box past 7.6.2.</div>`;
+      + `<div class="help warn" style="margin-top:8px">SSL VPN tunnel mode is removed in FortiOS 7.6.3+ (OK on 7.4). Plan IPsec before upgrading.</div>`;
   } else h += `<p class="mute">SSL VPN is not configured.</p>`;
   return h;
 }
@@ -470,7 +482,7 @@ function sNat() {
     + `<h2 style="margin-top:16px">IP pools (source NAT)</h2>` + table("ipp", [{k: "name", l: "Name", cls: "mono"}, {k: "type", l: "Type"}, {k: "start", l: "Start", cls: "mono"}, {k: "end", l: "End", cls: "mono"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.ippools, {menu: "obj"});
 }
 function sProf() {
-  return `<p class="mute small" style="margin:0 0 8px">"Used" counts the firewall policies that apply the profile. Profiles not used by any policy are often factory defaults.</p>`
+  return `<p class="mute small" style="margin:0 0 6px">Used = policies using it</p>`
     + table("pf", [{k: "kind", l: "Kind"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>`}, {k: "detail", l: "Detail"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], S.sum.profiles);
 }
 function sUsers() {
@@ -524,17 +536,16 @@ function mapView() {
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Map the ports</h1><span class="tag n">${esc(s.model)} &rarr; ${esc(t.model)}</span><span class="sp"></span>
     <button class="sm" onclick="sameNames()">Same names</button><button class="sm" onclick="clearMap()">Clear all</button>
     <button class="sm" onclick="saveMap()">${ic("dl")} Save mapping</button><button class="sm" onclick="loadMap()">${ic("up")} Load mapping</button></div>
-  <div class="help">Pick the new port for each old port. Every policy, route, zone, SD-WAN member, DHCP server, VIP and VPN that uses the old port moves with it.
-   Ports with no address and nothing using them can be left out. Logical interfaces (VLANs, the <span class="mono">lan</span> switch, tunnels, zones) keep their names; their members follow the ports.</div>
-  ${dup ? `<div class="help bad">Two old ports point at the same new port. Each new port can take only one old port.</div>` : ""}
-  ${need.length ? `<div class="help warn">${need.length} port${need.length > 1 ? "s are" : " is"} in use but not mapped yet: ${need.map(i => `<b class="mono">${esc(i.name)}</b>`).join(", ")}. Whatever uses ${need.length > 1 ? "them" : "it"} would be removed.</div>` : ""}
+  <div class="help">Old port &rarr; new port. All references follow (policies, routes, zones, SD-WAN, DHCP, VIPs, VPN). VLANs, switches and zones keep their names.</div>
+  ${dup ? `<div class="help bad">Same new port used twice.</div>` : ""}
+  ${need.length ? `<div class="help warn">Unmapped but in use (their references will be removed): ${need.map(i => `<b class="mono">${esc(i.name)}</b>`).join(", ")}</div>` : ""}
   <div class="mapgrid"><div class="card" style="padding:0">
    <div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old port</th><th>Alias</th><th>Address</th><th>Role</th><th>Member of</th><th>Used by</th><th>New port</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>
    <div><div class="card"><h3>${esc(t.model)} ports</h3><div class="panel">${panel}</div>
      <div class="legend"><span><i style="background:var(--acc)"></i>mapped</span><span><i style="border-style:dashed"></i>in the built-in switch (<span class="mono">lan</span>)</span></div>
-     <p class="small mute" style="margin:8px 0 0">Ports you map that sit in the new box's built-in switch are taken out of it automatically, unless the old port was itself in the switch.</p></div>
+     <p class="small mute" style="margin:6px 0 0">Mapped switch ports leave the lan switch automatically.</p></div>
     <div class="card"><h3>Options</h3>
-     <label class="small mute" for="hn">Hostname on the new box</label><input id="hn" style="width:100%;margin:3px 0 10px" maxlength="35" value="${esc(S.host)}" oninput="S.host=this.value">
+     <label class="small mute" for="hn">New hostname</label><input id="hn" style="width:100%;margin:3px 0 10px" maxlength="35" value="${esc(S.host)}" oninput="S.host=this.value">
      <button class="pri" style="width:100%" ${dup ? "disabled" : ""} onclick="runConvert()">Convert and review &rarr;</button></div></div></div>`;
 }
 let DD = null;
@@ -610,7 +621,7 @@ function review() {
    <button class="kpi" onclick="document.getElementById('chg').scrollIntoView()"><b>${r.changes.length}</b><span>changes made</span></button>
    <button class="kpi" onclick="go('export')"><b>${r.cli.length}</b><span>CLI sections</span></button></div>
   ${n("error") ? `<div class="help bad"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" ${S.ack ? "checked" : ""} onchange="S.ack=this.checked;render()">
-     I have read the ${n("error")} "must fix" item${n("error") > 1 ? "s" : ""}. Go back and fix the mapping, or tick this to export anyway.</label></div>` : `<div class="help">Nothing blocks loading. Read the "check" items, then <a href="#export">export</a>.</div>`}
+     Accept ${n("error")} must-fix item${n("error") > 1 ? "s" : ""} and allow export</label></div>` : `<div class="help">No blockers. Check the warnings, then <a href="#export">export</a>.</div>`}
   <div class="card" style="padding:4px 8px"><div class="tabs" style="margin:0 0 4px">${["all", "error", "warn", "info"].map(l => `<button class="${LEVEL === l ? "on" : ""}" onclick="setLevel('${l}')">${l === "all" ? "All" : lv[l][1]}<em>${l === "all" ? r.issues.length : n(l)}</em></button>`).join("")}</div>
    ${list.map(i => `<div class="iss"><div><span class="tag ${lv[i.level][0]}">${lv[i.level][1]}</span></div><div class="mute small">${esc(i.area)}</div><div>${esc(i.msg)}${i.fix ? `<div class="fix">${esc(i.fix)}</div>` : ""}</div></div>`).join("") || `<div class="empty">Nothing here.</div>`}</div>
   <h2 id="chg">Changes made (${r.changes.length})</h2>` + table("chg", [{k: "where", l: "Where"}, {k: "field", l: "Field", cls: "mono"}, {k: "old", l: "Was", cls: "mono"}, {k: "new", l: "Now", cls: "mono"}], r.changes)
@@ -628,27 +639,21 @@ function exportView() {
   const sel = store("cliSel") || {};
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Export</h1><span class="sp"></span><button class="sm" onclick="download('report.html')">${ic("dl")} Migration report</button></div>
   <div class="out">
-   <div class="card"><h2>${ic("file")} Config file A <span class="tag ok">try first</span></h2><p>The whole configuration for the ${esc(r.tgt.model)}, ready for System &gt; Configuration &gt; Restore.
-     ${older ? `The header keeps FortiOS ${esc(r.src.version)}, so the ${esc(r.tgt.model)} converts the old syntax itself while it loads it (the same as a firmware upgrade).` : ""}</p>
+   <div class="card"><h2>${ic("file")} Config file A <span class="tag ok">try first</span></h2><p>Full config &middot; System &gt; Configuration &gt; Restore${older ? ` &middot; header FortiOS ${esc(r.src.version)}: the box converts syntax on load` : ""}</p>
      <button class="pri" onclick="download('conf-a')">${ic("dl")} Download file A</button></div>
-   <div class="card"><h2>${ic("file")} Config file B</h2><p>The same configuration already rewritten for FortiOS ${esc(r.tgt.version)} (header says ${esc(r.tgt.version)}). Use it if the box refuses file A.</p>
+   <div class="card"><h2>${ic("file")} Config file B</h2><p>Same, pre-converted to FortiOS ${esc(r.tgt.version)} &middot; use if A is refused</p>
      <button onclick="download('conf-b')">${ic("dl")} Download file B</button></div>
-   <div class="card"><h2>${ic("copy")} CLI scripts</h2><p>For a new box you want to build by hand: paste the sections below in order. They are written for FortiOS ${esc(r.tgt.version)}, without uuid lines, and leave out what the new box already has.</p>
+   <div class="card"><h2>${ic("copy")} CLI scripts</h2><p>Paste in order &middot; FortiOS ${esc(r.tgt.version)} syntax &middot; no uuid &middot; skips what the box has</p>
      <div class="row"><button onclick="copyAll()">${ic("copy")} Copy selected</button><button onclick="dlCli()">${ic("dl")} Download .txt</button></div></div>
   </div>
-  <div class="card"><h3>Before and after loading</h3><ol class="checklist small" style="margin:0;padding-left:20px">
-   <li>Back up the new box as it is now. That file is your way back.</li>
-   <li>Work over the console cable or the <span class="mono">mgmt</span> port, not a port the new config changes.</li>
-   <li>Restore file A (or paste the CLI sections in order). The box reboots after a restore.</li>
-   <li>Log in and run <code>diagnose debug config-error-log read</code> <b>before any other reboot</b>: it lists every line the box refused, and the list is lost on reboot.
-     <button class="sm" onclick="copy('diagnose debug config-error-log read','Command')">${ic("copy")}</button></li>
-   <li>Test admin login, internet access, VPNs and every published server, then move the cables one link at a time.</li></ol></div>
+  <div class="card"><h3>Load checklist</h3><ol class="checklist small" style="margin:0;padding-left:18px">
+   <li>Back up the new box first</li><li>Work over console or <span class="mono">mgmt</span></li><li>Restore file A (reboots) or paste CLI in order</li>
+   <li><code>diagnose debug config-error-log read</code> before any reboot <button class="sm" onclick="copy('diagnose debug config-error-log read','Command')">${ic("copy")}</button></li>
+   <li>Test admin, internet, VPN, VIPs &rarr; move cables one link at a time</li></ol></div>
   <div class="row" style="margin:16px 0 8px"><h2 style="margin:0">CLI sections (${r.cli.length})</h2><span class="sp"></span>
    <button class="sm" onclick="selAll(true)">Select all</button><button class="sm" onclick="selAll(false)">Select none</button>
    <button class="sm" onclick="expandAll()">Expand / collapse all</button></div>
-  <p class="mute small" style="margin:0 0 8px">Listed in the order to paste them: later sections use objects made by earlier ones.
-   Entries the new box already has are left out; entries it has in another form are made to match the old box. Not included on purpose:
-   HA, FortiGuard, central management, automation, replacement messages, wireless and FortiSwitch settings, and the new box's own certificates.</p>
+  <p class="mute small" style="margin:0 0 6px">Paste order &middot; not included: HA, FortiGuard, central mgmt, automation, replacemsg, wireless/FortiSwitch, box certificates</p>
   ${r.cli.length ? "" : `<div class="help warn">No CLI scripts for this backup (multi-VDOM). Use file A or file B.</div>`}
   ${r.cli.map((c, n) => `<div class="sec" data-id="${esc(c.id)}">
     <div class="sh" onclick="toggleSec(event,${jsq(c.id)})"><input type="checkbox" aria-label="Include ${esc(c.title)}" ${sel[c.id] === false ? "" : "checked"} onclick="event.stopPropagation()" onchange="selOne(${jsq(c.id)},this.checked)">
@@ -676,12 +681,12 @@ function msummaryView() {
   const views = {
     overview: () => `<div class="kpis">${[["interfaces", "interfaces"], ["zones", "zones"], ["rules", "rules"], ["nat", "NAT rules"], ["routes", "routes"], ["vpns", "VPNs"], ["addresses", "addresses"], ["addr_groups", "address groups"], ["services", "services"], ["svc_groups", "service groups"]]
         .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${c[k]}</b><span>${l}</span></div>`).join("")}</div>
-      ${m.notes.length ? `<div class="help warn">${m.notes.length} items need attention when this file is converted: see <a href="#summary/notes">Notes</a>.</div>` : ""}
+      ${m.notes.length ? `<div class="help warn">${m.notes.length} notes &middot; <a href="#summary/notes">view</a></div>` : ""}
       ${m.zones.length ? `<h2>Zones</h2>` + table("mz", [{k: "name", l: "Zone", cls: "mono"}, {k: "interfaces", l: "Interfaces", f: r => list(r.interfaces)}], m.zones) : ""}`,
     interfaces: () => table("mi", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "kind", l: "Type"}, {k: "port", l: "Hardware port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"},
         {k: "zone", l: "Zone"}, {k: "level", l: "Security level", cls: "num"}, {k: "vlan", l: "VLAN", cls: "num"}, {k: "description", l: "Description"},
         {k: "refs", l: "Used by", cls: "num"}, {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag warn">down</span>`}], m.rows),
-    rules: () => `<p class="mute small" style="margin:0 0 8px">In the order the firewall checks them. <span class="tag warn">guessed</span> means the destination interface was worked out from the routes (the old firewall does not state it).</p>`
+    rules: () => `<p class="mute small" style="margin:0 0 6px">First match wins &middot; <span class="tag warn">guessed</span> = destination taken from routes</p>`
       + table("mr", [{k: "id", l: "#", cls: "num"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comment ? `<div class="mute small">${esc(r.comment)}</div>` : ""}`},
         {k: "src_if", l: "From", f: r => chips(r.src_if, "i")}, {k: "dst_if", l: "To", f: r => chips(r.dst_if, "i") + (r.guessed ? ` <span class="tag warn">guessed</span>` : "")},
         {k: "src", l: "Source", f: r => list(r.src)}, {k: "dst", l: "Destination", f: r => list(r.dst)}, {k: "services", l: "Service", f: r => list(r.services)},
@@ -753,11 +758,9 @@ function xmapView() {
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Map the interfaces</h1><span class="tag n">${esc(VL[sv])} &rarr; ${esc(VL[tv])}${S.tgt && !S.tgt.generic ? " " + esc(S.tgt.model) : ""}</span><span class="sp"></span>
     <label class="small" style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" ${S.showAll ? "checked" : ""} onchange="S.showAll=this.checked;render()"> Show unused interfaces</label>
     <button class="sm" onclick="resetIfmap()">Reset to suggestions</button></div>
-  <div class="help">Choose where each interface of the old ${esc(VL[sv])} goes on the new ${esc(VL[tv])}${tv === "sophos" ? ", and its Sophos zone (rules on Sophos are zone to zone)" : tv === "asa" ? ", with its nameif and security level" : ""}.
-   Every rule, NAT, route and VPN that uses an interface follows it. Interfaces you leave out are reported with everything that used them.
-   ${S.tgt && S.tgt.generic ? "No backup of the new box was loaded, so you can also type port names." : ""}</div>
-  ${dupPort ? `<div class="help bad">Two interfaces point at the same new port.</div>` : ""}${dupIf ? `<div class="help bad">Two interfaces have the same nameif.</div>` : ""}
-  ${missing.length ? `<div class="help warn">${missing.length} interface${missing.length > 1 ? "s are" : " is"} used but not mapped: ${missing.slice(0, 12).map(r => `<b class="mono">${esc(r.name)}</b>`).join(", ")}${missing.length > 12 ? " ..." : ""}.</div>` : ""}
+  <div class="help">Old interface &rarr; new port${tv === "sophos" ? " + zone" : tv === "asa" ? " + nameif / level" : ""}. Rules, NAT, routes and VPNs follow.${S.tgt && S.tgt.generic ? " Port names can be typed." : ""}</div>
+  ${dupPort ? `<div class="help bad">Same new port used twice.</div>` : ""}${dupIf ? `<div class="help bad">Duplicate nameif.</div>` : ""}
+  ${missing.length ? `<div class="help warn">Unmapped but in use: ${missing.slice(0, 12).map(r => `<b class="mono">${esc(r.name)}</b>`).join(", ")}${missing.length > 12 ? " ..." : ""}.</div>` : ""}
   <div class="card" style="padding:0"><div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old interface</th><th>Type</th><th>Address</th><th>Old zone</th><th>Used by</th><th>New port</th>${head}<th></th></tr></thead><tbody>${body}</tbody></table></div></div>
   <div class="row" style="margin-top:12px"><span class="mute small">${mapped} of ${rows.length} mapped</span><span class="sp"></span>
    <button class="pri" ${dupPort || dupIf ? "disabled" : ""} onclick="runMigrate()">Convert and review &rarr;</button></div>`;
@@ -822,18 +825,15 @@ function xreview() {
    <div class="kpi" style="cursor:default"><b style="color:var(--warn)">${n("warn")}</b><span>to check</span></div><div class="kpi" style="cursor:default"><b>${n("info")}</b><span>notes</span></div>
    ${Object.entries(r.stats || {}).slice(0, 7).map(([k, v]) => `<div class="kpi" style="cursor:default"><b>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</b><span>${esc(k.replace(/_/g, " "))}</span></div>`).join("")}</div>
   ${n("error") ? `<div class="help bad"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" ${S.migAck ? "checked" : ""} onchange="S.migAck=this.checked;render()">
-     I have read the ${n("error")} "must fix" item${n("error") > 1 ? "s" : ""}. Go back and fix the mapping, or tick this to export anyway.</label></div>` : `<div class="help">Nothing blocks the export. Read the "check" items, then <a href="#export">export</a>.</div>`}
+     Accept ${n("error")} must-fix item${n("error") > 1 ? "s" : ""} and allow export</label></div>` : `<div class="help">No blockers. Check the warnings, then <a href="#export">export</a>.</div>`}
   ${notesList(r.notes)}
-  ${r.problems && r.problems.length ? `<h2>References that point to nothing in the old file (${r.problems.length})</h2><ul class="small">${r.problems.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+  ${r.problems && r.problems.length ? `<h2>Broken references in source (${r.problems.length})</h2><ul class="small">${r.problems.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
   <div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" ${S.migAck ? "" : "disabled"} onclick="go('export')">Export &rarr;</button></div>`;
 }
 const HOWTO = {
-  sophos: ["Back up the new Sophos Firewall first (Backup & firmware > Backup).", "Go to Backup & firmware > Import export > Import full configuration, choose the .tar file Ark made, and import it.",
-    "Interfaces are imported switched off on purpose: check each one, then turn it on.", "Check the firewall rules and NAT rules lists in the order shown in the review, then test traffic."],
-  asa: ["Save the current config first (copy running-config to a file or TFTP).", "Enter configuration mode (configure terminal) on a console session and paste the script section by section.",
-    "Read the output after each section; then check with show running-config and packet-tracer before write memory."],
-  fortigate: ["Back up the new FortiGate first (System > Configuration > Backup).", "Paste the script into the CLI console (or a terminal session), one section at a time.",
-    "Then run diagnose debug config-error-log read before any reboot: it lists every line the box refused."],
+  sophos: ["Back up the Sophos first", "Backup & firmware > Import export > Import the .tar", "Interfaces arrive disabled: review, then enable", "Check rule and NAT order, test traffic"],
+  asa: ["Save running-config first", "conf t on console, paste section by section", "Check output, show run, packet-tracer, then write mem"],
+  fortigate: ["Back up the FortiGate first", "Paste the script in the CLI, section by section", "diagnose debug config-error-log read before any reboot"],
 };
 function xexport() {
   const r = S.mig;
@@ -841,9 +841,9 @@ function xexport() {
   const kb = b => b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB";
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Export</h1><span class="tag n">${esc(VL[S.tgtVendor])}</span></div>
   <div class="out">${r.files.map((f, i) => `<div class="card"><h2>${ic(f.kind === "import" ? "file" : "copy")} ${esc(f.name)}</h2>
-     <p>${f.kind === "import" ? "Import file for the new box." : "Script to paste into the new box's CLI."} ${kb(f.size)}.</p>
+     <p>${f.kind === "import" ? "Import file" : "CLI script"} &middot; ${kb(f.size)}</p>
      <div class="row"><button class="${i === 0 ? "pri" : ""}" onclick="download('${i}','mig=1')">${ic("dl")} Download</button>${f.preview ? `<button onclick="copy(S.mig.files[${i}].preview,'Script')">${ic("copy")} Copy</button>` : ""}</div></div>`).join("")}</div>
-  <div class="card"><h3>Loading it</h3><ol class="checklist small" style="margin:0;padding-left:20px">${(HOWTO[S.tgtVendor] || []).map(x => `<li>${esc(x)}</li>`).join("")}</ol></div>
+  <div class="card"><h3>Load checklist</h3><ol class="checklist small" style="margin:0;padding-left:20px">${(HOWTO[S.tgtVendor] || []).map(x => `<li>${esc(x)}</li>`).join("")}</ol></div>
   ${r.files.filter(f => f.preview).map(f => `<div class="sec"><div class="sh"><b class="mono">${esc(f.name)}</b><span class="sp"></span><span class="mute small">preview</span></div><pre>${esc(f.preview)}</pre></div>`).join("")}`;
 }
 
@@ -854,25 +854,25 @@ function sanitizeView() {
   later(() => wireSanDrop());
   const ck = (k, l, d) => `<label style="display:flex;gap:9px;align-items:flex-start;margin:7px 0;cursor:pointer"><input type="checkbox" ${o[k] ? "checked" : ""} onchange="SAN.opts.${k}=this.checked;store('sanOpts',SAN.opts)" style="margin-top:3px"><span><b>${l}</b><br><span class="mute small">${d}</span></span></label>`;
   return `<div class="row" style="margin-bottom:6px"><h1 style="margin:0">Sanitize a configuration</h1><span class="tag n">FortiGate &middot; Cisco ASA &middot; Sophos</span></div>
-  <p class="mute" style="margin:0 0 14px">Makes a copy that is safe to send to someone else, for example to test a migration. The original file is not changed and nothing is kept or sent anywhere: the clean copy is only downloaded to this PC.</p>
+  <p class="mute small lead">Original untouched &middot; nothing stored &middot; copy downloads to this PC</p>
   <div class="grid2"><div class="card"><h3>1 &middot; The file</h3>
     <div class="drop ${SAN.file ? "loaded" : ""}" id="dsan" tabindex="0" role="button" aria-label="Choose the file to sanitize">
      ${SAN.file ? `<b>${esc(SAN.file.name)}</b><span class="mute small">${(SAN.file.size / 1024).toFixed(0)} KB &middot; click to choose another</span>` : `<b>${ic("up")} Drop a config here</b><span class="mute small">FortiGate backup (.conf), Cisco ASA running-config (.txt / .cfg), Sophos export (.tar or Entities.xml)</span>`}</div>
-    <h3 style="margin-top:16px">2 &middot; Customer words to hide</h3>
+    <h3 style="margin-top:10px">2 &middot; Customer words</h3>
     <textarea id="sanw" rows="3" style="width:100%" placeholder="Customer name, site codes, domain words... one per line or comma separated" oninput="SAN.opts.words=this.value;store('sanOpts',SAN.opts)">${esc(o.words)}</textarea>
-    <p class="mute small" style="margin:4px 0 0">Each word is replaced with CUSTOMER everywhere in the file (any case).</p></div>
+    <p class="mute small" style="margin:3px 0 0">&rarr; CUSTOMER (any case)</p></div>
    <div class="card"><h3>3 &middot; What to replace</h3>
-    <div class="help" style="margin-bottom:6px">Always removed: passwords and password hashes, VPN pre-shared keys, certificates and private keys, SNMP communities, RADIUS / TACACS / routing keys.</div>
-    ${ck("pub", "Scramble public IP addresses", "Each real address always becomes the same fake one, and subnets stay subnets, so the file still converts the same way.")}
-    ${ck("priv", "Scramble private IP addresses", "10.x stays 10.x, 192.168.x stays 192.168.x; the middle numbers change.")}
-    ${ck("names", "Replace hostname, user names, e-mail addresses and serial numbers", "")}
-    ${ck("comments", "Replace comments and descriptions", "Comments often name people, customers and places.")}
+    <div class="help" style="margin-bottom:4px">Always removed: passwords/hashes, PSKs, certs/keys, SNMP communities, RADIUS/TACACS/routing keys</div>
+    ${ck("pub", "Scramble public IPs", "consistent; subnets stay subnets")}
+    ${ck("priv", "Scramble private IPs", "10.x / 172.16-31.x / 192.168.x keep their range")}
+    ${ck("names", "Replace hostname, users, e-mails, serials", "")}
+    ${ck("comments", "Replace comments / descriptions", "")}
     <button class="pri" style="width:100%;margin-top:8px" ${SAN.file ? "" : "disabled"} onclick="runSanitize()">${ic("shield")} Make a safe copy</button></div></div>
   ${r ? `<div class="card"><div class="row"><h2 style="margin:0">Safe copy ready</h2><span class="tag ok">${esc(r.vendor === "asa" ? "Cisco ASA" : r.vendor === "sophos" ? "Sophos Firewall" : "FortiGate")}</span><span class="sp"></span>
      <button class="pri" onclick="saveSan()">${ic("dl")} Download ${esc(r.name)}</button></div>
     <div class="kpis" style="margin:12px 0">${[["secrets", "secrets removed"], ["certificates", "certificates / keys removed"], ["ips", "IP addresses scrambled"], ["names", "names replaced"], ["emails", "e-mail addresses"], ["comments", "comments replaced"], ["words", "customer words"], ["serials", "serial numbers"]]
       .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${r.stats[k] || 0}</b><span>${l}</span></div>`).join("")}</div>
-    <p class="mute small">Look through the preview before you send it. Anything still sensitive? Add the word in step 2 and make the copy again.</p>
+    <p class="mute small">Check the preview before sending.</p>
     <pre style="max-height:420px;overflow:auto;background:var(--code);border:1px solid var(--line);padding:10px;font-size:12px;margin:0">${esc(r.text.slice(0, 60000))}${r.text.length > 60000 ? "\n..." : ""}</pre></div>` : ""}`;
 }
 function wireSanDrop() {

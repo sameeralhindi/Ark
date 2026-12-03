@@ -35,6 +35,15 @@ Extra rule keys: "guessed": bool (a destination/source interface was derived fro
 Extra NAT kinds: "static" (1:1 both ways, ASA 'static' object NAT / FortiGate VIP without port forward),
 "identity" (no translation / NAT exemption, e.g. ASA 'source static X X destination static Y Y' for VPN).
 NAT trans_src may be: "interface" (masquerade/PAT on the egress interface), a pool name, an address name or an IP.
+Policy source NAT (FortiGate 'nat enable', a NAT tied to one rule) is rule nat=True with rule pool "" (egress interface
+address) or a pool address name; it covers only that rule's traffic. "snat"/"identity" Nat entries are rule-independent
+(ASA object/twice NAT, FortiGate central SNAT) and the nat list is in precedence order (first match wins).
+DNAT: a rule that allows DNAT'ed traffic names the PUBLIC (pre-NAT) address as dst, i.e. the Nat's orig_dst address
+(the FortiGate reader makes one address per VIP, same name, holding the external IP). Writers that match real addresses
+(ASA 8.3+) use trans_dst instead.
+Extra keys: Iface "alias"; Zone "intrazone": "allow" (member interfaces talk without a rule), "sdwan": True (zone made
+from SD-WAN members); Addr "pool": "overload"|"one-to-one"|... (the address is a source-NAT pool).
+Rule profile kinds: "av", "web", "app", "ips", "ssl", "dns" (other FortiGate profile fields keep their field name).
 
 MODULE CONTRACT (fortigate_ir.py, asa.py, sophos.py):
   detect(text: str) -> bool                       is this file mine?

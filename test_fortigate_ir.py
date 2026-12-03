@@ -1,0 +1,578 @@
+"""Tests for fortigate_ir.py (FortiGate <-> vendor-neutral model): python test_fortigate_ir.py
+Fixtures always run; the real backups in samples/ are used too when present (never committed)."""
+import glob, json, os, re, sys, unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fgt, model, fortigate_ir as F
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIX = os.path.join(HERE, "fixtures", "fortigate")
+SAMPLES = glob.glob(os.path.join(HERE, "samples", "*.conf"))
+
+
+def load(name):
+    with open(os.path.join(FIX, name), encoding="utf-8") as f:
+        return F.read(f.read(), name)
+
+
+def ident(m, skip=("tunnel",)):
+    return {i["name"]: {"port": i["name"]} for i in m["interfaces"] if i["kind"] not in skip}
+
+
+def msgs(notes, level=None):
+    return [n["msg"] for n in notes if level is None or n["level"] == level]
+
+
+def closed_world(tc, text, ports):
+    """Every name the script uses is defined in the script, is a FortiOS built-in, or is a mapped port (13 s6.1)."""
+    root = fgt.parse(text)
+    d = {}
+    for c in root.children:
+        if c.kind == "config":
+            d.setdefault(c.name, []).extend(c.edits())
+    names = lambda t: {e.name for e in d.get(t, [])}
+    addrs = names("firewall address") | names("firewall addrgrp") | names("firewall vip") | names("firewall vipgrp") | {"all"}
+    svcs = names("firewall service custom") | names("firewall service group") | set(F.PRE)
+    ifs = set(ports) | names("system interface") | names("system zone") | names("vpn ipsec phase1-interface") | {"any"}
+    zones = names("system zone")
+    tc.assertNotIn("uuid", text)
+    tc.assertNotIn(" ENC ", text)
+    tc.assertNotIn("PRIVATE KEY", text)
+    for t in ("firewall address", "firewall addrgrp", "firewall vip", "firewall service custom", "firewall service group"):
+        for n in names(t):
+            tc.assertLessEqual(len(n), 79, n)
+            tc.assertFalse(re.search(r"[\"'<>()#?]", n), n)
+    tc.assertFalse(names("firewall address") & names("firewall vip"), "address and VIP share one namespace")
+    for e in d.get("firewall policy", []):
+        g = lambda k: e.get(k) or []
+        tc.assertLessEqual(len(e.get1("name")), 35)
+        tc.assertTrue(set(g("srcintf")) <= ifs, g("srcintf"))
+        tc.assertTrue(set(g("dstintf")) <= ifs, g("dstintf"))
+        tc.assertTrue(set(g("srcaddr")) <= addrs, g("srcaddr"))
+        tc.assertTrue(set(g("dstaddr")) <= addrs, g("dstaddr"))
+        tc.assertTrue(set(g("service")) <= svcs, g("service"))
+        tc.assertTrue(set(g("poolname")) <= names("firewall ippool"), g("poolname"))
+        tc.assertEqual(e.get1("schedule"), "always")
+    for e in d.get("firewall addrgrp", []):
+        tc.assertTrue(set(e.get("member")) <= names("firewall address") | names("firewall addrgrp"), e.get("member"))
+    for e in d.get("firewall service group", []):
+        tc.assertTrue(set(e.get("member")) <= svcs, e.get("member"))
+    for e in d.get("firewall vipgrp", []):
+        tc.assertTrue(set(e.get("member")) <= names("firewall vip"))
+    for e in d.get("system zone", []):
+        tc.assertTrue(set(e.get("interface")) <= ifs - zones)
+    for e in d.get("router static", []):
+        tc.assertIn(e.get1("device"), ifs - zones)
+    for e in d.get("vpn ipsec phase2-interface", []):
+        tc.assertIn(e.get1("phase1name"), names("vpn ipsec phase1-interface"))
+    return d
+
+
+def renumber(text):
+    """'edit 0' (next free id) -> 1, 2, 3... so the script can be read back as a backup."""
+    n = iter(range(1, 100000))
+    return re.sub(r"^(\s*)edit 0$", lambda m: f"{m.group(1)}edit {next(n)}", text, flags=re.M)
+
+
+# ---- reading ----------------------------------------------------------------------------------------------
+class ReadFixtures(unittest.TestCase):
+    def test_every_fixture_reads_clean(self):
+        for f in sorted(glob.glob(os.path.join(FIX, "*.conf"))):
+            with open(f, encoding="utf-8") as fh:
+                t = fh.read()
+            self.assertTrue(F.detect(t), f)
+            m = F.read(t, f)
+            self.assertEqual(model.validate(m), [], f)
+            self.assertFalse([n for n in m["notes"] if "could not be read" in n["msg"]], f)
+            json.dumps(m)                                # plain JSON for the browser
+
+    def test_batfish_address(self):
+        m = load("fgt-batfish-address.conf")
+        a = {x["name"]: x for x in m["addresses"]}
+        self.assertEqual(a["ipmask"]["value"], "1.1.1.0/24")
+        self.assertEqual(a["ipmask"]["comment"], "Hello world")
+        self.assertEqual(a["iprange"], model.addr("iprange", "range", "1.1.1.0-1.1.1.255"))
+        self.assertEqual((a["fqdn"]["type"], a["geography"]["value"]), ("fqdn", "AQ"))
+        self.assertEqual(a["interface-subnet"]["value"], "1.1.1.0/24")
+        self.assertEqual(len([n for n in a if len(n) == 79]), 1)
+        for gone in ("wildcard", "mac", "dynamic", "undefined-refs", "iprange-default", "wildcard-default"):
+            self.assertNotIn(gone, a)
+            self.assertTrue(any(gone in x for x in msgs(m["notes"])), gone)
+        self.assertNotIn("ipmask-default", a)            # 0.0.0.0/0 -> the model's 'any'
+        self.assertEqual(m["zones"], [{"name": "zoneA", "interfaces": ["port2"]}])
+
+    def test_batfish_policy_set_append_and_defaults(self):
+        m = load("fgt-batfish-firewall-policy.conf")
+        r = {x["id"]: x for x in m["rules"]}
+        self.assertEqual([x["id"] for x in m["rules"]], ["0", "4294967294", "1", "2", "3"])
+        self.assertFalse(r["0"]["enabled"])
+        self.assertEqual(r["4294967294"]["action"], "deny")    # no action = deny
+        self.assertEqual(r["1"]["src_if"], ["port1", "port2"])
+        self.assertEqual(r["1"]["services"], ["custom_tcp_11", "custom_tcp_12_from_11"])
+        self.assertEqual(r["3"]["src_if"], ["zone1", "port2", "zone3", "zone2"])
+        self.assertEqual(r["3"]["dst_if"], ["zone1", "zone3"])      # later 'set' replaces, 'append' adds
+        self.assertEqual((r["2"]["src"], r["2"]["services"], r["2"]["src_if"]), (["any"], ["any"], ["any"]))
+        s = {x["name"]: x for x in m["services"]}
+        self.assertEqual((s["custom_tcp_12_from_11"]["dst"], s["custom_tcp_12_from_11"]["src"]), ([[12, 12]], [[11, 11]]))
+
+    def test_small_services_vip_nat_users_schedule(self):
+        m = load("fgt72-small.conf")
+        g = {x["name"]: x for x in m["svc_groups"]}
+        s = {x["name"]: x for x in m["services"]}
+        self.assertEqual(g["ENIP"]["members"], ["ENIP-tcp", "ENIP-udp"])      # tcp and udp ports differ -> split
+        self.assertEqual(s["ENIP-tcp"]["dst"], [[44818, 44818], [2222, 2222]])
+        self.assertEqual((s["ICMP-ECHO"]["proto"], s["ICMP-ECHO"]["icmp_type"]), ("icmp", 8))
+        self.assertEqual(s["RDP"]["dst"], [[3389, 3389]])                      # built-in missing from the file
+        n = m["nat"][0]
+        self.assertEqual((n["kind"], n["orig_dst"], n["trans_dst"], n["orig_port"], n["in_if"]),
+                         ("dnat", "hist-vip", "10.30.5.10", "443", "port1"))
+        r = {x["id"]: x for x in m["rules"]}
+        self.assertEqual(r["7"]["dst"], ["hist-vip"])
+        self.assertTrue(r["4"]["nat"])
+        self.assertEqual(r["5"]["users"], ["Engineers"])
+        self.assertEqual(r["6"]["schedule"], "business-hours")
+        self.assertEqual(r["9"]["action"], "deny")
+        self.assertNotIn("20", r)                        # policy6
+        self.assertTrue(any("IPv6 policies" in x for x in msgs(m["notes"])))
+        self.assertTrue(any("business-hours" in x for x in msgs(m["notes"], "warn")))
+        self.assertEqual({i["name"]: i["zone"] for i in m["interfaces"]}, {"port1": "", "port2": "internal-zone", "port3": "internal-zone"})
+
+    def test_multivdom_vlan_lag_pool_vpn_routes(self):
+        m = load("fgt72-hq-vdom.conf")
+        self.assertTrue(any("only VDOM 'OFFICE'" in x for x in msgs(m["notes"], "warn")))
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertNotIn("mgmt", i)                      # root VDOM
+        self.assertEqual((i["VL10-DATA"]["kind"], i["VL10-DATA"]["vlan"], i["VL10-DATA"]["parent"]), ("vlan", 10, "LAG-CORE"))
+        self.assertEqual((i["LAG-CORE"]["kind"], i["LAG-CORE"]["members"]), ("aggregate", ["x1", "x2"]))
+        self.assertEqual((i["ADVPN-WAN1"]["kind"], i["ADVPN-WAN1"]["zone"]), ("tunnel", "OVERLAY"))
+        self.assertEqual(i["wan1"]["access"], ["ping"])
+        self.assertEqual(m["zones"][0]["intrazone"], "allow")
+        r = {x["id"]: x for x in m["rules"]}
+        pool = next(a for a in m["addresses"] if a.get("pool"))
+        self.assertEqual((pool["name"], pool["value"], pool["pool"]), ("POOL-GUEST", "203.0.113.4", "overload"))
+        self.assertEqual((r["2"]["nat"], r["2"]["pool"]), (True, "POOL-GUEST"))
+        self.assertEqual(r["1"]["profiles"], {"ssl": "certificate-inspection", "av": "default", "web": "default", "app": "default"})
+        self.assertEqual(r["11"]["action"], "deny")
+        v = {x["name"]: x for x in m["vpns"]}
+        self.assertEqual((v["VPN-DC"]["peer"], v["VPN-DC"]["ike"], v["VPN-DC"]["local"], v["VPN-DC"]["remote"]),
+                         ("203.0.113.130", 2, ["10.10.0.0/16"], ["10.40.0.0/16"]))
+        self.assertEqual(v["ADVPN-WAN1"]["peer"], "dynamic")
+        self.assertEqual([(x["dst"], x["interface"], x["distance"]) for x in m["routes"]],
+                         [("0.0.0.0/0", "wan1", 10), ("0.0.0.0/0", "wan2", 20), ("172.16.10.0/24", "vlod0", 10),
+                          ("10.40.0.0/16", "VPN-DC", 10)])
+        self.assertNotIn("PLACEHOLDER", json.dumps(m))   # PSKs are never read
+
+    def test_vigil_static_vip_and_left_out(self):
+        m = load("fgt74-vigil-demo.conf")
+        n = {x["name"]: x for x in m["nat"]}
+        self.assertEqual((n["web-vip"]["kind"], n["sftp-vip"]["kind"]), ("static", "dnat"))
+        self.assertTrue(any("local-in" in x for x in msgs(m["notes"])))
+        self.assertEqual(m["hostname"], "FGT-DEMO")
+
+
+class ReadFocused(unittest.TestCase):
+    HEAD = "#config-version=FG100F-7.2.10-FW-build1706-240808:opmode=0:vdom=0:user=admin\n"
+
+    def conf(self, body):
+        return F.read(self.HEAD + body)
+
+    IFS = ('config system interface\n    edit "port1"\n        set ip 10.0.0.1 255.255.255.0\n    next\n'
+           '    edit "port2"\n        set ip 192.0.2.1 255.255.255.0\n        set role wan\n    next\nend\n')
+
+    def test_bad_reference_disables_or_drops_rule(self):
+        m = self.conf(self.IFS + '''config firewall address
+    edit "wc"
+        set type wildcard
+        set wildcard 10.0.0.1 255.0.0.255
+    next
+    edit "h1"
+        set subnet 10.0.0.5 255.255.255.255
+    next
+end
+config firewall policy
+    edit 1
+        set srcintf "port1"
+        set dstintf "port2"
+        set srcaddr "wc" "h1"
+        set dstaddr "all"
+        set action accept
+        set service "ALL"
+    next
+    edit 2
+        set srcintf "port1"
+        set dstintf "port2"
+        set srcaddr "wc"
+        set dstaddr "all"
+        set service "ALL"
+    next
+end
+''')
+        self.assertEqual(len(m["rules"]), 1)
+        r = m["rules"][0]
+        self.assertEqual((r["enabled"], r["src"]), (False, ["h1"]))
+        self.assertTrue(any("Policy 2" in x and "deny rule" in x for x in msgs(m["notes"], "error")))
+        self.assertEqual(model.validate(m), [])
+
+    def test_service_forms(self):
+        m = self.conf('''config firewall service custom
+    edit "S1"
+        set tcp-portrange 80 443:1024-65535
+    next
+    edit "S2"
+        set tcp-portrange 53
+        set udp-portrange 53
+    next
+    edit "GRE2"
+        set protocol IP
+        set protocol-number 47
+    next
+    edit "TS"
+        set protocol ICMP
+        set icmptype 3
+        set icmpcode 4
+    next
+    edit "BOUND"
+        set tcp-portrange 22
+        set iprange 10.0.0.1
+    next
+    edit "PROXY"
+        set protocol HTTP
+    next
+end
+config firewall service group
+    edit "G"
+        set member "S2" "BOUND"
+    next
+end
+''')
+        s = {x["name"]: x for x in m["services"]}
+        g = {x["name"]: x for x in m["svc_groups"]}
+        self.assertEqual(g["S1"]["members"], ["S1-tcp1", "S1-tcp2"])      # different source ports -> two entries
+        self.assertEqual(s["S1-tcp2"]["src"], [[1024, 65535]])
+        self.assertEqual((s["S2"]["proto"], s["S2"]["dst"]), ("tcp-udp", [[53, 53]]))
+        self.assertEqual((s["GRE2"]["proto"], s["GRE2"]["ipproto"]), ("ip", 47))
+        self.assertEqual((s["TS"]["icmp_type"], s["TS"]["icmp_code"]), (3, 4))
+        self.assertNotIn("BOUND", s)
+        self.assertNotIn("PROXY", s)
+        self.assertEqual(g["G"]["members"], ["S2"])
+        self.assertTrue(any("Service group G" in x for x in msgs(m["notes"], "warn")))
+
+    def test_sdwan_zone_and_routes(self):
+        m = self.conf(self.IFS + '''config system sdwan
+    set status enable
+    config zone
+        edit "virtual-wan-link"
+        next
+    end
+    config members
+        edit 1
+            set interface "port2"
+            set gateway 192.0.2.254
+        next
+    end
+end
+config router static
+    edit 1
+        set sdwan-zone "virtual-wan-link"
+    next
+    edit 2
+        set dst 10.9.0.0 255.255.0.0
+        set blackhole enable
+    next
+    edit 3
+        set dst 10.8.0.0/16
+        set gateway 10.0.0.254
+        set device "port1"
+        set status disable
+    next
+end
+''')
+        self.assertEqual(m["zones"], [{"name": "virtual-wan-link", "interfaces": ["port2"], "sdwan": True}])
+        self.assertEqual([(r["dst"], r["gateway"], r["interface"], r["enabled"]) for r in m["routes"]],
+                         [("0.0.0.0/0", "192.0.2.254", "port2", True), ("10.8.0.0/16", "10.0.0.254", "port1", False)])
+        self.assertTrue(any("blackhole" in x for x in msgs(m["notes"], "warn")))
+
+    def test_central_snat(self):
+        m = self.conf(self.IFS + '''config system settings
+    set central-nat enable
+end
+config firewall address
+    edit "LAN"
+        set subnet 10.0.0.0 255.255.255.0
+    next
+end
+config firewall central-snat-map
+    edit 1
+        set srcintf "port1"
+        set dstintf "port2"
+        set orig-addr "LAN"
+        set dst-addr "all"
+    next
+end
+config firewall policy
+    edit 1
+        set srcintf "port1"
+        set dstintf "port2"
+        set srcaddr "LAN"
+        set dstaddr "all"
+        set action accept
+        set service "ALL"
+        set nat enable
+    next
+end
+''')
+        n = m["nat"][0]
+        self.assertEqual((n["kind"], n["orig_src"], n["out_if"], n["trans_src"]), ("snat", "LAN", "port2", "interface"))
+        self.assertFalse(m["rules"][0]["nat"])           # central NAT mode ignores the policy flag
+
+    def test_odd_input_never_raises(self):
+        for data in (b"\x00\x01\x02binary", "", "garbage {{{ \n end end next", b"\xff\xfe config system interface",
+                     "config firewall policy\n    edit 1\n        set srcintf\n    next\nend\n"):
+            m = F.read(data)
+            self.assertIsInstance(m, dict)
+            self.assertEqual(model.validate(m), [])
+
+    def test_detect(self):
+        self.assertTrue(F.detect(self.HEAD))
+        for f in glob.glob(os.path.join(HERE, "fixtures", "asa", "*")) + glob.glob(os.path.join(HERE, "fixtures", "sophos", "*")):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                self.assertFalse(F.detect(fh.read()), f)
+
+
+# ---- writing ----------------------------------------------------------------------------------------------
+def mk(**kw):
+    m = model.empty(kw.pop("vendor", "sophos"))
+    m.update(kw)
+    return m
+
+
+class WriteFixtures(unittest.TestCase):
+    def test_closed_world_every_fixture(self):
+        for f in sorted(glob.glob(os.path.join(FIX, "*.conf"))):
+            m = load(os.path.basename(f))
+            ifmap = ident(m, skip=())
+            out = F.write(m, {"ifmap": ifmap})
+            self.assertEqual(out["files"][0]["kind"], "script")
+            closed_world(self, out["files"][0]["content"], [v["port"] for v in ifmap.values()])
+
+    def test_vigil_round_trip(self):
+        m = load("fgt74-vigil-demo.conf")
+        out = F.write(m, {"ifmap": ident(m)})
+        text = out["files"][0]["content"]
+        self.assertIn('set dstaddr "web-vip"', text)
+        self.assertNotIn('edit "HTTP"', text)            # same as the target's built-in: reused, not redefined
+        self.assertIn('edit "SUBMISSION"', text)
+        back = F.read(renumber(text))
+        key = lambda r: (r["name"], r["action"], r["enabled"], r["src_if"], r["dst_if"], r["src"], r["dst"], r["services"], r["nat"], r["log"])
+        self.assertEqual([key(r) for r in back["rules"]], [key(r) for r in m["rules"]])
+        self.assertEqual({(n["name"], n["kind"], n["trans_dst"], n["orig_port"]) for n in back["nat"]},
+                         {(n["name"], n["kind"], n["trans_dst"], n["orig_port"]) for n in m["nat"]})
+
+    def test_hq_round_trip_pool_vlan(self):
+        m = load("fgt72-hq-vdom.conf")
+        ifmap = ident(m)
+        out = F.write(m, {"ifmap": ifmap})
+        text = out["files"][0]["content"]
+        self.assertIn('edit "VL10-DATA"\n        set vdom "root"\n        set interface "LAG-CORE"\n        set vlanid 10', text)
+        self.assertIn('set type aggregate\n        set member "x1" "x2"', text)
+        self.assertLess(text.index('edit "LAG-CORE"'), text.index('edit "VL10-DATA"'))     # parent before its VLANs
+        self.assertIn('set poolname "POOL-GUEST"', text)
+        self.assertIn('edit "VPN-DC"', text)             # simple tunnel: written with a random key
+        self.assertNotIn("PLACEHOLDER", text)
+        self.assertTrue(any("RANDOM pre-shared key" in x for x in msgs(out["notes"])))
+        self.assertTrue(any("ADVPN-WAN1" in x and "not written" in x for x in msgs(out["notes"])))
+        back = F.read(renumber(text))
+        self.assertEqual([(r["name"], r["pool"]) for r in back["rules"] if r["nat"]],
+                         [("LAN-verso-Internet", ""), ("Ospiti-verso-Internet", "POOL-GUEST"), ("Test-temporaneo", "")])
+
+    def test_unmapped_interfaces(self):
+        m = load("fgt72-hq-vdom.conf")
+        out = F.write(m, {"ifmap": {"wan1": {"port": "port1"}, "VL50-GUEST": {"port": "VL50-GUEST"}}})
+        text = out["files"][0]["content"]
+        self.assertNotIn("VL50-GUEST", text)             # VLAN whose parent is not mapped
+        self.assertTrue(any("VLAN VL50-GUEST not written" in x for x in msgs(out["notes"], "error")))
+        self.assertTrue(any("Blocca-ospiti-verso-sede" in x and "deny rule" in x for x in msgs(out["notes"], "error")))
+        self.assertEqual(text.count("config firewall policy"), 0)
+
+
+class WriteFocused(unittest.TestCase):
+    def sophos_like(self):
+        return mk(
+            interfaces=[model.iface("Port1", ip="10.0.0.1/24", zone="LAN", access=["Ping", "HTTPS", "UserPortal"]),
+                        model.iface("Port2", ip="198.51.100.2/24", zone="WAN", role="wan"),
+                        model.iface("Port3", ip="172.16.0.1/24", zone="DMZ")],
+            zones=[{"name": "LAN", "interfaces": ["Port1"]}, {"name": "WAN", "interfaces": ["Port2"]},
+                   {"name": "DMZ", "interfaces": ["Port3"]}],
+            addresses=[model.addr("LAN-NET", "subnet", "10.0.0.0/24"), model.addr("BIG", "subnet", "10.0.0.0/16"),
+                       model.addr("Web-Public", "host", "198.51.100.10"), model.addr("Web-Real", "host", "172.16.0.10"),
+                       model.addr("VPN-NET", "subnet", "10.50.0.0/16"), model.addr("Web", "host", "172.16.0.99"),
+                       model.addr("Bad<Name>(x)?", "host", "10.0.0.7"), model.addr("N" * 90, "fqdn", "example.com")],
+            services=[model.svc("HTTP", "tcp", [[80, 80]]), model.svc("NTP", "udp", [[123, 123]]),
+                      model.svc("HTTPS", "tcp", [[443, 443]]), model.svc("H323-t", "tcp", [[1720, 1720], [1503, 1503]]),
+                      model.svc("H323-u", "udp", [[1719, 1719]]), model.svc("SRC", "tcp-udp", [[5000, 5001]], [[1024, 65535]]),
+                      model.svc("PROTO50", "ip", ipproto=50), model.svc("UNREACH", "icmp", icmp_type=3, icmp_code=1)],
+            svc_groups=[{"name": "H323", "members": ["H323-t", "H323-u"], "comment": ""}],
+            rules=[model.rule(1, name="lan-out", src_if=["LAN"], dst_if=["WAN"], src=["LAN-NET"], services=["HTTP", "NTP", "H323"], action="accept"),
+                   model.rule(2, name="big-out", src_if=["LAN"], dst_if=["WAN"], src=["BIG"], services=["SRC"], action="accept"),
+                   model.rule(3, name="web-in", src_if=["WAN"], dst_if=["DMZ"], dst=["Web-Public"], services=["HTTPS"], action="accept", log=True),
+                   model.rule(4, name="to-vpn", src_if=["LAN"], dst_if=["WAN"], src=["LAN-NET"], dst=["VPN-NET"], action="accept"),
+                   model.rule(5, name="x" * 50, src_if=["LAN"], dst_if=["DMZ"], src=["Bad<Name>(x)?", "N" * 90], dst=["Web"],
+                              services=["PROTO50", "UNREACH"], action="reject"),
+                   model.rule(6, name="sched", src_if=["LAN"], dst_if=["DMZ"], action="accept", schedule="WorkHours"),
+                   model.rule(7, name="users", src_if=["LAN"], dst_if=["DMZ"], action="accept", users=["Staff"])],
+            nat=[model.nat("Web", "dnat", in_if="Port2", orig_dst="Web-Public", trans_dst="Web-Real", proto="tcp",
+                           orig_port="443", trans_port="8443"),
+                 model.nat("no-nat-vpn", "identity", orig_src="LAN-NET", orig_dst="VPN-NET"),
+                 model.nat("pat", "snat", out_if="WAN", orig_src="LAN-NET", trans_src="interface"),
+                 model.nat("pat-big", "snat", out_if="Port2", orig_src="10.0.0.0/8", trans_src="198.51.100.20-198.51.100.21")])
+
+    IFMAP = {"Port1": {"port": "port1"}, "Port2": {"port": "wan1"}, "Port3": {"port": "dmz"}}
+
+    def write(self, m, ifmap=None):
+        out = F.write(m, {"ifmap": ifmap or self.IFMAP})
+        d = closed_world(self, out["files"][0]["content"], [v["port"] for v in (ifmap or self.IFMAP).values()])
+        return out, d, {e.get1("name"): e for e in d.get("firewall policy", [])}
+
+    def test_zones_vip_snat_names(self):
+        m = self.sophos_like()
+        self.assertEqual(model.validate(m), [])
+        out, d, pol = self.write(m)
+        text = out["files"][0]["content"]
+        self.assertEqual({e.name: e.get("interface") for e in d["system zone"]}, {"LAN": ["port1"], "WAN": ["wan1"], "DMZ_2": ["dmz"]})
+        self.assertTrue(any("Zone DMZ is written as DMZ_2" in x for x in msgs(out["notes"])))   # zone vs port name
+        # NAT: covered rule gets interface NAT, exemption wins over PAT, wider source only partly covered by the first NAT
+        self.assertEqual(pol["lan-out"].get1("nat"), "enable")
+        self.assertEqual(pol["to-vpn"].get1("nat"), "")
+        self.assertEqual(pol["big-out"].get1("nat"), "")
+        self.assertTrue(any("big-out" in x and "only part" in x for x in msgs(out["notes"])))
+        # DNAT: the rule's public destination becomes the VIP; the address named like the NAT is renamed
+        vip = d["firewall vip"][0]
+        self.assertEqual((vip.name, vip.get1("extip"), vip.get1("mappedip"), vip.get1("extintf"), vip.get1("extport"), vip.get1("mappedport")),
+                         ("Web", "198.51.100.10", "172.16.0.10", "wan1", "443", "8443"))
+        self.assertEqual(pol["web-in"].get("dstaddr"), ["Web"])
+        self.assertTrue(any("turns port 443 into 8443" in x for x in msgs(out["notes"])))
+        self.assertEqual(pol["web-in"].get1("logtraffic"), "all")
+        self.assertIn("Web_2", {e.name for e in d["firewall address"]})
+        self.assertNotIn("Web-Public", {e.name for e in d["firewall address"]})
+        # names: policy 35, address 79, forbidden characters replaced
+        p5 = next(e for n, e in pol.items() if n.startswith("xxx"))
+        self.assertEqual(len(p5.get1("name")), 35)
+        self.assertIn("Bad_Name__x__", p5.get("srcaddr"))
+        self.assertIn("N" * 79, p5.get("srcaddr"))
+        self.assertEqual((p5.get1("action"), p5.get1("send-deny-packet")), ("deny", "enable"))
+        # services: built-in reused when identical, renamed when not
+        svc = {e.name: e for e in d["firewall service custom"]}
+        self.assertNotIn("HTTP", svc)
+        self.assertNotIn("HTTPS", svc)
+        self.assertEqual(pol["lan-out"].get("service"), ["HTTP", "NTP_2", "H323"])
+        self.assertEqual(svc["NTP_2"].get("udp-portrange"), ["123"])
+        self.assertEqual((svc["SRC"].get("tcp-portrange"), svc["SRC"].get("udp-portrange")), (["5000-5001:1024-65535"], ["5000-5001:1024-65535"]))
+        self.assertEqual((svc["PROTO50"].get1("protocol"), svc["PROTO50"].get1("protocol-number")), ("IP", "50"))
+        self.assertEqual((svc["UNREACH"].get1("icmptype"), svc["UNREACH"].get1("icmpcode")), ("3", "1"))
+        # rules that cannot be expressed are disabled with a note
+        self.assertEqual(pol["sched"].get1("status"), "disable")
+        self.assertEqual(pol["users"].get1("status"), "disable")
+        self.assertTrue(any("WorkHours" in x for x in msgs(out["notes"])))
+        self.assertTrue(any("source NAT pat-big" in x.lower() or "Source NAT pat-big" in x for x in msgs(out["notes"])))
+        # interface: Sophos access names mapped, unknown reported; IP written with mask
+        self.assertIn('edit "port1"\n        set mode static\n        set ip 10.0.0.1 255.255.255.0\n        set allowaccess ping https', text)
+        self.assertTrue(any("UserPortal" in x for x in msgs(out["notes"])))
+        self.assertEqual(out["stats"]["rules"], 7)
+
+    def test_snat_pool_and_unmapped(self):
+        m = self.sophos_like()
+        m["nat"] = [model.nat("pool", "snat", out_if="WAN", orig_src="BIG", trans_src="198.51.100.20-198.51.100.21")]
+        out, d, pol = self.write(m)
+        self.assertEqual((pol["lan-out"].get1("ippool"), pol["lan-out"].get("poolname")), ("enable", ["pool-198.51.100.20-198.51.100.21"]))
+        self.assertEqual(d["firewall ippool"][0].get1("startip"), "198.51.100.20")
+        out, d, pol = self.write(m, {"Port1": {"port": "port1"}})      # WAN and DMZ not mapped
+        self.assertEqual(pol, {})
+        self.assertTrue(any("lan-out" in x and "not mapped" in x for x in msgs(out["notes"], "warn")))
+        self.assertTrue(any("x" * 20 in x and "deny rule" in x for x in msgs(out["notes"], "error")))
+
+    def test_failed_nat_drops_rules_to_public_address(self):
+        m = self.sophos_like()
+        m["nat"][0]["trans_dst"] = "some.fqdn.example"
+        out, d, pol = self.write(m)
+        self.assertNotIn("web-in", pol)
+        self.assertTrue(any("NAT Web not written" in x for x in msgs(out["notes"])))
+
+    def test_vlan_and_vpn(self):
+        m = mk(vendor="asa",
+               interfaces=[model.iface("Gi0/0", ip="203.0.113.2/24", role="wan"), model.iface("Gi0/1"),
+                           model.iface("Gi0/1.10", kind="vlan", vlan=10, parent="Gi0/1", ip="10.10.0.1/24"),
+                           model.iface("Gi0/1.20", kind="vlan", vlan=20, parent="Gi0/1", ip="10.20.0.1/24", mode="static")],
+               routes=[model.route("0.0.0.0/0", "203.0.113.1", "Gi0/0", 1), model.route("10.99.0.0/16", "10.10.0.254", "")],
+               vpns=[{"name": "to-branch", "interface": "Gi0/0", "peer": "198.51.100.7", "ike": 2, "p1": ["aes256-sha256"],
+                      "p2": ["aes256-sha256"], "dh": ["14"], "local": ["10.10.0.0/24"], "remote": ["10.60.0.0/24", "10.61.0.0/24"],
+                      "psk": True, "comment": ""},
+                     {"name": "asa-style", "interface": "Gi0/0", "peer": "198.51.100.8", "ike": 1, "p1": ["aes-256"],
+                      "p2": ["esp-aes-256"], "dh": ["2"], "local": [], "remote": [], "psk": True, "comment": ""}])
+        ifmap = {"Gi0/0": {"port": "wan1"}, "Gi0/1": {"port": "port2"}, "Gi0/1.10": {"port": "vlan10"},
+                 "Gi0/1.20": {"port": "a-very-long-vlan-name"}}
+        out = F.write(m, {"ifmap": ifmap})
+        text = out["files"][0]["content"]
+        d = closed_world(self, text, ["wan1", "port2", "vlan10"])
+        self.assertIn('edit "vlan10"\n        set vdom "root"\n        set interface "port2"\n        set vlanid 10', text)
+        self.assertNotIn("a-very-long", text)
+        self.assertEqual(len(d["vpn ipsec phase2-interface"]), 2)
+        self.assertEqual(d["vpn ipsec phase1-interface"][0].name, "to-branch")
+        psk = d["vpn ipsec phase1-interface"][0].get1("psksecret")
+        self.assertNotEqual(psk, fgt.parse(F.write(m, {"ifmap": ifmap})["files"][0]["content"]).children[2].edits()[0].get1("psksecret"))
+        routes = [(e.get1("dst"), e.get("dst"), e.get1("device")) for e in d["router static"]]
+        self.assertIn(("10.60.0.0", ["10.60.0.0", "255.255.255.0"], "to-branch"), routes)
+        self.assertIn(("10.99.0.0", ["10.99.0.0", "255.255.0.0"], "vlan10"), routes)      # interface found from the gateway
+        self.assertTrue(any("asa-style" in x and "FortiGate form" in x for x in msgs(out["notes"])))
+        self.assertTrue(any("Gi0/1.20" in x and "15 characters" in x for x in msgs(out["notes"], "error")))
+
+    def test_dhcp_route_and_group_cycle(self):
+        m = mk(interfaces=[model.iface("Port1", mode="dhcp"), model.iface("Port2", ip="10.0.0.1/24")],
+               routes=[model.route("0.0.0.0/0", "", "Port1")],
+               addresses=[model.addr("A", "host", "10.0.0.5"), model.addr("G", "geo", "XYZ")],
+               addr_groups=[{"name": "G1", "members": ["A", "G2", "G"], "comment": ""}, {"name": "G2", "members": ["G1"], "comment": ""}],
+               rules=[model.rule(1, src_if=["Port2"], dst_if=["Port1"], src=["G1"], action="accept")])
+        out = F.write(m, {"ifmap": {"Port1": {"port": "wan1"}, "Port2": {"port": "port2"}}})
+        d = closed_world(self, out["files"][0]["content"], ["wan1", "port2"])
+        self.assertEqual(d["router static"][0].get1("dynamic-gateway"), "enable")
+        self.assertEqual(d["firewall addrgrp"][0].get("member"), ["A"])
+        self.assertTrue(any("Address group G1" in x for x in msgs(out["notes"])))
+
+    def test_asa_real_address_rules_get_vips(self):
+        m = mk(vendor="asa", interfaces=[model.iface("outside", ip="203.0.113.2/24"), model.iface("dmz", ip="10.60.0.1/24")],
+               addresses=[model.addr("WEB", "host", "10.60.0.10"), model.addr("WEB-PUB", "host", "203.0.113.10")],
+               rules=[model.rule("OUT:1", src_if=["outside"], dst_if=["dmz"], dst=["WEB"], action="accept"),
+                      model.rule("DMZ:1", src_if=["dmz"], dst_if=["outside"], dst=["WEB"], action="accept")],
+               nat=[model.nat("WEB-nat", "static", in_if="outside", out_if="dmz", orig_dst="WEB-PUB", trans_dst="WEB")])
+        out, d, pol = self.write(m, {"outside": {"port": "wan1"}, "dmz": {"port": "dmz"}})
+        self.assertEqual(pol["rule-OUT:1"].get("dstaddr"), ["WEB", "WEB-nat"])      # real address kept, VIP added
+        self.assertEqual(pol["rule-DMZ:1"].get("dstaddr"), ["WEB"])                 # not from the public side
+        self.assertEqual(d["firewall vip"][0].get1("extip"), "203.0.113.10")
+
+    def test_empty_model(self):
+        out = F.write(model.empty("asa"), {})
+        self.assertEqual(out["files"][0]["content"], "")
+        self.assertTrue(msgs(out["notes"], "error"))
+
+
+@unittest.skipUnless(SAMPLES, "real samples not present")
+class RealSamples(unittest.TestCase):
+    def test_read_write_samples(self):
+        for f in SAMPLES:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                t = fh.read()
+            m = F.read(t, f)
+            self.assertEqual(model.validate(m), [], f)
+            self.assertFalse([n for n in m["notes"] if "could not be read" in n["msg"]], f)
+            dump = json.dumps(m)
+            self.assertNotIn(" ENC ", dump)
+            self.assertNotIn("PRIVATE KEY", dump)
+            ifmap = ident(m)
+            out = F.write(m, {"ifmap": ifmap})
+            text = out["files"][0]["content"]
+            closed_world(self, text, [v["port"] for v in ifmap.values()])
+            if m["rules"]:
+                back = F.read(renumber(text))
+                self.assertEqual(len(back["rules"]), out["stats"].get("rules", 0), f)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
