@@ -61,6 +61,20 @@ def remove_leftovers():
         time.sleep(5)
 
 
+def port_free(port):
+    """Nothing is listening on this port (checked on both the loopback and the any-address, as Windows allows overlaps)."""
+    import socket
+    for host in ("127.0.0.1", "0.0.0.0"):
+        s = socket.socket()
+        try:
+            s.bind((host, port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
 def main():
     p = sys.executable.lower()
     if getattr(sys, "frozen", False) and "\\temp\\" in p and ".zip" in p:
@@ -72,9 +86,14 @@ def main():
                 break
             time.sleep(0.2)
     threading.Thread(target=remove_leftovers, daemon=True).start()
-    old = running()
-    if old and old[0] not in (None, "Ark"):
-        fail(f"Port {PORT} is used by {old[0]}. Run Ark.exe {PORT + 1} instead.")
+    global PORT
+    for _ in range(10):                           # another program on 8920: move to 8921, 8922... by itself
+        old = running()
+        if old and old[0] == "Ark" or old is None and port_free(PORT):
+            break
+        PORT += 1
+    else:
+        fail(f"Ark could not find a free port between {PORT - 10} and {PORT - 1}. Close some programs and try again.")
     if old and (old[1] == server.VERSION or (old[1] or "") > server.VERSION):   # same or NEWER build running: just show it
         open_window()
         return
