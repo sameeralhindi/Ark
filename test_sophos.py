@@ -47,8 +47,7 @@ IFMAP = {"port1": {"port": "Port1", "zone": "LAN"}, "port2": {"port": "Port2", "
 def write(m, ifmap=IFMAP, **kw):
     out = sophos.write(m, dict(ifmap=ifmap, **kw))
     xml = out["files"][0]["content"]
-    probs = sophos.check(xml, {v["port"] for v in ifmap.values()})
-    assert not probs, probs
+    # write() runs check() on its own output, trusting only the ports it tells the engineer to create or check
     assert not any(n["area"] == "check" for n in out["notes"]), msgs(out["notes"])
     return out, xml
 
@@ -204,6 +203,14 @@ class TestRead(unittest.TestCase):
         self.assertEqual(sophos._Reader.icmp(False, "Echo", "any code"), (8, None))
         self.assertEqual(sophos._Reader.icmp(True, "Echo Request", "No Code"), (128, 0))
         self.assertEqual(sophos._Reader.icmp(False, "Echo Request", "No Code")[0], False)   # v6 name in v4 table
+
+    def test_disabled_linked_nat_is_not_switched_on(self):
+        x = """<Configuration><FirewallRule><Name>r1</Name><Status>Enable</Status><NetworkPolicy><Action>Accept</Action>
+          </NetworkPolicy></FirewallRule><NATRule><Name>n1</Name><Status>Disable</Status><LinkedFirewallrule>r1</LinkedFirewallrule>
+          <TranslatedSource>MASQ</TranslatedSource></NATRule></Configuration>"""
+        m = sophos.read(x)
+        self.assertEqual((m["rules"][0]["nat"], m["nat"]), (False, []))
+        self.assertIn("'n1' (source NAT linked to rule 'r1') is disabled", msgs(m["notes"], "warn"))
 
     def test_legacy_and_business_rules(self):
         x = """<Configuration APIVersion="1702.1">
@@ -426,6 +433,82 @@ class TestWrite(unittest.TestCase):
         self.assertEqual([x.text for x in els(xml, "FirewallRule")[0].iter("Network")], ["h_10.2.0.10", "pub"])
         self.assertNotIn("No firewall rule allows", msgs(out["notes"]))
 
+    def test_port_forward_rule_names_server_port(self):
+        """ASA ACLs name the real address and port; Sophos rules match the public address and port."""
+        m = base()
+        m["vendor"] = "asa"
+        m["addresses"].append(model.addr("h_10.2.0.10", "host", "10.2.0.10"))
+        m["services"] = [model.svc("tcp_80", "tcp", dst=[[80, 80]])]
+        m["nat"] = [model.nat("WEB-nat", "dnat", in_if="wan1", out_if="port2", orig_dst="pub", trans_dst="srv", proto="tcp",
+                              orig_port="8080", trans_port="80")]
+        rule = lambda dst, svc: [model.rule("OUT:1", name="OUT-1", src_if=["wan1"], dst_if=["port2"], dst=dst, services=svc,
+                                            action="accept")]
+        for dst in (["h_10.2.0.10"], ["h_10.2.0.10", "pub"]):          # writer adds pub / reader already added it
+            m["rules"] = rule(dst, ["tcp_80"])
+            out, xml = write(m)
+            self.assertEqual([x.text for x in els(xml, "FirewallRule")[0].iter("Network")], dst)
+            w = msgs(out["notes"], "warn")
+            self.assertIn("'OUT-1' (id OUT:1) allows port forward 'WEB-nat' (tcp 8080 on pub -> 80 on the server)", w)
+            self.assertIn("No firewall rule allows traffic to the public address of DNAT 'WEB-nat'", w)
+        n = els(xml, "NATRule")[0]
+        self.assertIsNone(n.find("OutboundInterfaces"))                  # DNAT: inbound only, as Sophos's NAT template
+        self.assertEqual(n.findtext("InboundInterfaces/Interface"), "Port3")
+        m["rules"] = rule(["h_10.2.0.10"], [ANY])                         # any service: the public port is covered
+        out, xml = write(m)
+        self.assertEqual([x.text for x in els(xml, "FirewallRule")[0].iter("Network")], ["h_10.2.0.10", "pub"])
+        self.assertNotIn("port forward", msgs(out["notes"]))
+        self.assertNotIn("No firewall rule allows", msgs(out["notes"]))
+        m["services"].append(model.svc("tcp_443", "tcp", dst=[[443, 443]]))   # rule about another port: no warning
+        m["rules"] = rule(["h_10.2.0.10", "pub"], ["tcp_443"])
+        out, xml = write(m)
+        self.assertNotIn("allows port forward", msgs(out["notes"]))
+        self.assertIn("No firewall rule allows", msgs(out["notes"]))
+
+    def test_vlan_on_parent_not_created(self):
+        m = base()
+        m["interfaces"] += [model.iface("LAG-CORE", kind="aggregate", members=["x1", "x2"]),
+                            model.iface("VL10", kind="vlan", vlan=10, parent="LAG-CORE", ip="10.10.10.1/24"),
+                            model.iface("VL20", kind="vlan", vlan=20, parent="x9", ip="10.10.20.1/24")]
+        m["routes"] = [model.route("10.99.0.0/16", "", "VL10"), model.route("10.98.0.0/16", "", "vlan10")]
+        ifmap = dict(IFMAP, **{"LAG-CORE": {"port": "Port5", "zone": "LAN"}, "VL10": {"port": "Port5.10", "zone": "LAN"},
+                               "VL20": {"port": "Port7.20", "zone": "LAN"}, "vlan10": {"port": "Port9", "zone": "DMZ"}})
+        del ifmap["port1"]                                               # vlan10's parent is not mapped: left out
+        out, xml = write(m, ifmap)
+        v = {e.findtext("Hardware"): e.findtext("Interface") for e in els(xml, "VLAN")}
+        self.assertEqual(v, {"Port5.10": "Port5", "Port7.20": "Port7"})
+        w = msgs(out["notes"], "warn")
+        self.assertIn("VLAN(s) Port5.10 sit on Port5, which this import does not create ('LAG-CORE' is a aggregate on "
+                      "the source): create Port5 on Sophos BEFORE the import", w)
+        self.assertIn("VLAN(s) Port7.20 sit on Port7, which this import does not create: it must already exist", w)
+        self.assertEqual([e.findtext("Interface") for e in els(xml, "UnicastRoute")], ["Port5.10"])
+        self.assertIn("Route 10.98.0.0/16 via vlan10 not converted", w)  # never points at the left-out VLAN
+        self.assertIn("unknown parent port 'Port7'", " ".join(sophos.check(xml, {"Port5"})))
+
+    def test_fqdn_rules(self):
+        ok = ["www.example.com", "*.absher.sa", "a_b.x-y.example.com", "x--y.example.com"]
+        bad = ["mailserver", "example.com.", "-a.example.com", "a-.example.com", "*.com", "a.*.b.com", "a b.com", "", "a" * 64 + ".com"]
+        self.assertEqual([v for v in ok + bad if sophos.sfos_fqdn(v)], ok)
+        self.assertFalse(sophos.sfos_fqdn("a" + "-a" * 5000 + "!.com"))   # no catastrophic backtracking
+        m = base()
+        m["addresses"] = [model.addr(f"f{k}", "fqdn", v) for k, v in enumerate(ok + bad[:3])]
+        m["rules"] = [model.rule(1, name="r", src_if=["port1"], dst_if=["wan1"], dst=["f1", "f4"], action="accept")]
+        out, xml = write(m)
+        self.assertEqual([e.findtext("FQDN") for e in els(xml, "FQDNHost")], ok)
+        self.assertEqual(msgs(out["notes"], "warn").count("Sophos accepts only names with at least one dot"), 3)
+        r = els(xml, "FirewallRule")[0]
+        self.assertEqual((r.findtext("Status"), [x.text for x in r.iter("Network")]), ("Disable", ["f1"]))
+
+    def test_ifmap_zone_rows(self):
+        m = base()
+        m["rules"] = [model.rule(1, name="blk", src_if=["unused"], dst_if=["wan1"], action="deny")]
+        out, xml = write(m, dict(IFMAP, port1={"port": "Port1", "zone": "Guest Wifi"},
+                                 port2={"port": "Port2", "zone": "Guest Wifi"}, wan1={"port": "Port3", "zone": ""}))
+        self.assertNotIn("Port3", [e.findtext("Hardware") for e in els(xml, "Interface")])
+        self.assertIn("No Sophos zone given for 'wan1' (port Port3)", msgs(out["notes"], "error"))
+        self.assertEqual(msgs(out["notes"], "info").count("Zone 'Guest Wifi' renamed 'Guest_Wifi'"), 1)
+        self.assertIn("'blk' (id 1) not converted: none of its source interfaces (unused) are mapped to a Sophos port. "
+                      "This is a BLOCK rule", msgs(out["notes"], "warn"))
+
     def test_dnat_without_rule_and_refusals(self):
         m = base()
         m["nat"] = [model.nat("lonely", "dnat", in_if="wan1", orig_dst="pub", trans_dst="srv"),
@@ -508,7 +591,8 @@ class TestEndToEnd(unittest.TestCase):
         with open(path, "rb") as f:
             data = f.read()
         vendor = vendor or migrate.detect(data)
-        m = migrate.read(vendor, data if vendor == "sophos" else data.decode("utf-8", "replace"), path)
+        # module reader, not migrate.read: migrate switches ASA off in the app until it is verified
+        m = migrate.module(vendor).read(data if vendor == "sophos" else data.decode("utf-8", "replace"), path)
         ifmap = _ifmap_for(m)
         out, xml = write(m, ifmap)
         for n in out["notes"]:

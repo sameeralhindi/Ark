@@ -1,5 +1,5 @@
 """Exports: Excel summary of a backup, the CLI script file, and a printable migration report (HTML)."""
-import datetime, html as H, io, re
+import csv, datetime, html as H, io, json, re
 
 
 def _j(v):
@@ -135,3 +135,213 @@ CHECKLIST = [
     "Check every 'Must fix' and 'Check' finding above, then test admin login, internet access, VPN and each published server (VIP).",
     "Only then move the cables from the old box, one link at a time.",
 ]
+
+
+# ==== cross-vendor and feature reports (F1, F3, F5, F7-F11, F13, F15) ===============================================
+
+NOT_CONVERTED, WITH_CHANGES = ("manual", "unsupported", "ignored"), ("changed", "partial", "disabled")
+LEDGER_COLS = ("kind", "name", "status", "reason", "action", "target", "line")
+CAVEAT = ("Findings come from the configuration alone. A rule can look redundant but match logging or accounting "
+          "intent. Check hit counts before deleting.")
+HOWTO = {"fortigate": "Run <span class=mono>diagnose debug config-error-log read</span> right after loading, before any reboot.",
+         "sophos": "Check Log Viewer &gt; Admin for import errors right after the import.",
+         "asa": "Check <span class=mono>show running-config</span> and test flows with <span class=mono>packet-tracer</span>."}
+
+
+def csv_text(head, rows):
+    """CSV with every cell made safe for Excel (no formulas)."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(head)
+    for r in rows:
+        w.writerow([_j(x) for x in r])
+    return buf.getvalue()
+
+
+def ledger_csv(rows, status=None):
+    want = set(status.split(",")) if status else None
+    return csv_text(LEDGER_COLS, [[r.get(k) for k in LEDGER_COLS] for r in rows if want is None or r["status"] in want])
+
+
+def names_csv(renames):
+    return csv_text(("old", "new", "kind"), [(a, b, k) for k, d in sorted((renames or {}).items()) for a, b in d.items()])
+
+
+def unparsed_txt(rows):
+    rows = rows or []
+    ok = [r["line"] for r in rows if isinstance(r.get("line"), int)]
+    head = f"# last line parsed successfully: {min(ok) - 1}\n" if ok else "# no unparsed lines reported by the reader\n"
+    return head + "".join(f"{r.get('line', '?')}: {r.get('text', '')}   # {r.get('why', '')}\n" for r in rows)
+
+
+def ifmap_txt(ifmap):
+    out = ["# Ark interface map: source -> target [zone=Z] [nameif=N] [level=L]"]
+    for k, v in (ifmap or {}).items():
+        v = v if isinstance(v, dict) else {"port": v}
+        extra = " ".join(f"{a}={v[a]}" for a in ("zone", "nameif", "level") if v.get(a) not in (None, "", 0))
+        out.append(f"{k} -> {v.get('port') or ''}" + (f" {extra}" if extra else ""))
+    return "\n".join(out) + "\n"
+
+
+def vpn_rows(m, keys=None, enc=None, plain=None):
+    """F13: one row per IPsec tunnel with its key status; never the key. enc/plain: tunnel names whose key the file holds
+    encrypted / in clear text (FortiGate backups); keys: {tunnel: True if the output holds the key the engineer typed}."""
+    out, keys = [], keys or {}
+    for v in m.get("vpns") or []:
+        n = v["name"]
+        st = ("entered" if keys.get(n) else "entered, not in the output: re-enter on the box" if n in keys else "certificate" if not v.get("psk", True) else
+              v.get("psk_status") or ("present in file" if n in (plain or ()) else
+                                      "encrypted, cannot be carried" if n in (enc or ()) else "missing"))
+        out.append({"tunnel": n, "peer": v.get("peer") or "", "ike": v.get("ike") or "", "status": st})
+    return out
+
+
+def vpn_csv(rows):
+    return csv_text(("Tunnel", "Peer", "IKE", "Key"), [(r["tunnel"], r["peer"], r["ike"], "") for r in rows])
+
+
+def checklist(tgt, c):
+    """Load-and-test list, only items that apply."""
+    e = H.escape
+    items = ["Back up the new box as it is now and note its firmware."]
+    certs = (c.get("counts_extra") or {}).get("Certificates")
+    if certs and c["meta"]["src_vendor"] != tgt:
+        items.append(f"Re-import certificates: the old file has {certs}.")
+    sec = [r for r in c.get("vpns") or [] if r["status"] not in ("present in file", "entered")] + (c.get("secrets") or [])
+    if sec:
+        items.append(f"Re-enter {len(sec)} secrets (table 'Secrets to re-enter').")
+    if tgt == "sophos" and c.get("ifmap"):
+        items.append("Interfaces were imported switched off: enable them one by one: " +
+                     e(", ".join(sorted({v.get("port", "") for v in c["ifmap"].values() if v.get("port")}))) + ".")
+    dis = [r["name"] for r in c.get("ledger") or [] if r["kind"] == "rule" and r["status"] == "disabled"]
+    if dis:
+        items.append(f"Rules written disabled ({len(dis)}): {e(', '.join(dis[:40]))}{' ...' if len(dis) > 40 else ''}.")
+    items.append(HOWTO.get(tgt, HOWTO["fortigate"]))
+    items.append("After cutover: clear ARP on neighbours, ping each gateway, one flow per VPN tunnel and per NAT/VIP, "
+                 "check logs reach the collector, confirm admin access from the management network.")
+    return items
+
+
+def _tbl(head, rows, mono=()):
+    e = H.escape
+    if not rows:
+        return "<p><i>None.</i></p>"
+    h = "".join(f"<th>{e(x)}</th>" for x in head)
+    b = "".join("<tr>" + "".join(f"<td{' class=mono' if i in mono else ''}>{e('' if v is None else str(v))}</td>"
+                                 for i, v in enumerate(r)) + "</tr>" for r in rows)
+    return f"<table><tr>{h}</tr>{b}</table>"
+
+
+def _ledger_tbl(rows):
+    return _tbl(("Kind", "Name", "Status", "Reason", "What to do", "Line"),
+                [(r["kind"], r["name"], r["status"], r["reason"], r["action"], r.get("line") or "") for r in rows], (1,))
+
+
+def sections(c):
+    """Report sections shared by the pre/post reports and appended to the FortiGate to FortiGate report."""
+    e, out, led = H.escape, [], c.get("ledger") or []
+    if c.get("support"):
+        out.append("<h2>What Ark can carry</h2>" + _tbl(("Feature", "Status", "What exactly", "In this file"),
+                   [(r["feature"], r["status"], r["detail"], "" if r["count"] is None else r["count"]) for r in c["support"]]))
+    if c.get("options"):
+        out.append("<h2>Selected options</h2>" + _tbl(("Option", "Value"), [(k, _j(v)) for k, v in c["options"].items()], (0,)))
+    if c.get("ifmap"):
+        out.append("<h2>Interface mapping</h2>" + _tbl(("Source", "Target", "Zone"),
+                   [(k, v.get("port") or "left out", v.get("zone") or "") for k, v in c["ifmap"].items()], (0, 1)))
+    rn = [(k, a, b) for k, d in (c.get("renames") or {}).items() for a, b in d.items()]
+    if rn or c["kind"] == "post":
+        out.append(f"<h2>Renamed objects ({len(rn)})</h2>" + _tbl(("Kind", "Old", "New"), rn, (1, 2)))
+    if c.get("merged"):
+        out.append("<h2>Merged duplicates</h2>" + _tbl(("Kind", "Kept", "Removed", "References rewritten"),
+                   [(x["kind"], x["keep"], ", ".join(x["removed"]), x["refs"]) for x in c["merged"]], (1, 2)))
+    if c["kind"] == "post":
+        out.append("<h2>Not carried over</h2>" + _ledger_tbl([r for r in led if r["status"] == "skipped"]))
+        out.append("<h2>Rules written disabled</h2>" + _ledger_tbl([r for r in led if r["kind"] == "rule" and r["status"] == "disabled"]))
+        if c.get("decisions"):
+            out.append("<h2>Rule actions chosen</h2>" + _tbl(("Rule", "Action"), sorted(c["decisions"].items()), (0,)))
+        rv = c.get("review") or {"items": [], "forced": False}
+        done, todo = [i for i in rv["items"] if i["choice"]], [i for i in rv["items"] if not i["choice"]]
+        if done:
+            out.append("<h2>Decisions</h2>" + _tbl(("Kind", "Name", "Issue", "Decision", "Note"), [
+                (i["kind"], i["name"], i["msg"], "fixed outside Ark" if i["choice"] == "fixed" else "accepted", i["note"])
+                for i in done], (1,)))
+        if todo:
+            out.append(f"<h2>Unresolved at export ({len(todo)})</h2>" + ("<p><b>Exported with these open.</b></p>" if rv["forced"] else "")
+                       + _tbl(("Level", "Kind", "Name", "Issue"), [(i["level"], i["kind"], i["name"], i["msg"]) for i in todo], (2,)))
+        out.append("<h2>Not converted</h2>" + _ledger_tbl([r for r in led if r["status"] in NOT_CONVERTED]))
+        out.append("<h2>Converted with changes</h2>" + _ledger_tbl([r for r in led if r["status"] in ("changed", "partial")]))
+    an = c.get("analysis")
+    if an:
+        cnt = an["counts"]
+        out.append("<h2>Rule analysis</h2><p>" + e(", ".join(f"{k}: {cnt.get(k, 0)}" for k in
+                   ("shadowed", "redundant", "disabled", "expired", "overlap", "mergeable", "empty", "duplicates", "unreferenced")))
+                   + (" (limited to the first rules)" if cnt.get("limited") else "") + f"</p><p><i>{e(CAVEAT)}</i></p>"
+                   + _tbl(("Finding", "Rule", "Name", "Base rule", "Why"),
+                          [(f["type"], f["rule"], f["rule_name"], f["base"], f["why"]) for f in an["rules"]], (1, 3)))
+    if c.get("unparsed"):
+        out.append("<h2>Unparsed lines</h2>" + _tbl(("Line", "Text", "Why"),
+                   [(r.get("line"), r.get("text"), r.get("why")) for r in c["unparsed"]], (1,)))
+    probs = [n for n in c.get("notes") or [] if n.get("level") in ("error", "warn")]
+    if probs:
+        lv = {"error": "Must fix", "warn": "Check"}
+        out.append("<h2>Errors and warnings</h2><table><tr><th>Level</th><th>Area</th><th>Finding</th></tr>" + "".join(
+            f"<tr><td class=l-{n['level']}>{lv[n['level']]}</td><td>{e(n.get('area', ''))}</td><td>{e(n.get('msg', ''))}</td></tr>"
+            for n in probs) + "</table>")
+    if c.get("vpns") or c.get("secrets"):
+        out.append("<h2>Secrets to re-enter</h2><p>Names and status only; Ark never prints a key.</p>"
+                   + _tbl(("Tunnel", "Peer", "IKE", "Key status"), [(r["tunnel"], r["peer"], r["ike"], r["status"]) for r in c.get("vpns") or []], (0, 1))
+                   + (_tbl(("Where", "Field"), [(s["where"], s["field"]) for s in c["secrets"]], (0,)) if c.get("secrets") else ""))
+    if c.get("diff"):
+        out.append("<h2>Changes since the first run</h2>" + _tbl(("Kind", "Item", "Status", "Fields"),
+                   [(d["kind"], d["key"], d["status"], "; ".join(f"{f['field']}: {f['was']} -> {f['now']}" for f in d["fields"]))
+                    for d in c["diff"]], (1,)))
+    return "".join(out)
+
+
+def mig_html(c):
+    """Pre- or post-migration report (c: context built by app.py)."""
+    e, mt = H.escape, c["meta"]
+    kind = "Pre-migration report" if c["kind"] == "pre" else "Migration report"
+    host = mt.get("hostname") or "firewall"
+    out = [f"<!doctype html><html><head><meta charset=utf-8><title>{e(host)} {e(kind.lower())}</title><style>{CSS}"
+           ".bar{background:#2f5597;height:8px;display:inline-block;vertical-align:middle}</style></head><body>",
+           f"<div class=kind>{e(kind)}</div><h1>{e(host)}: {e(mt.get('src_label', ''))} &rarr; {e(mt.get('tgt_label', ''))}</h1>",
+           "<table class=meta>",
+           f"<tr><td>Old box</td><td><b>{e(mt.get('model') or '')}</b> {e(mt.get('version') or '')} &nbsp; {e(mt.get('file') or '')}</td></tr>",
+           f"<tr><td>New box</td><td><b>{e(mt.get('tgt_label') or '')}</b> {e(mt.get('tgt_file') or '')}</td></tr>",
+           f"<tr><td>Made</td><td>{datetime.datetime.now():%Y-%m-%d %H:%M} by Ark {e(mt.get('ark', ''))}</td></tr></table>"]
+    before, led = c.get("counts") or {}, c.get("ledger") or []
+    if c["kind"] == "post":
+        kinds = {"interfaces": "interface", "zones": "zone", "addresses": "address", "addr_groups": "addr_group",
+                 "services": "service", "svc_groups": "svc_group", "rules": "rule", "nat": "nat", "routes": "route", "vpns": "vpn"}
+        rows = []
+        for k, n in before.items():
+            after = sum(1 for r in led if r["kind"] == kinds.get(k) and r["status"] in ("converted",) + WITH_CHANGES)
+            w = int(100 * after / n) if n else 0
+            rows.append(f"<tr><td>{e(k)}</td><td>{n}</td><td>{after}</td><td><span class=bar style='width:{w}px'></span></td></tr>")
+        out.append("<h2>Before / after</h2><table><tr><th>Category</th><th>Before</th><th>After</th><th></th></tr>"
+                   + "".join(rows) + "</table>")
+        st = {}
+        for r in led:
+            st[r["status"]] = st.get(r["status"], 0) + 1
+        out.append("<p>" + e(" · ".join(f"{k} {v}" for k, v in sorted(st.items()))) + "</p>")
+    else:
+        out.append("<h2>Source</h2>" + _tbl(list(before), [list(before.values())]))
+    out.append(sections(c))
+    out.append("<h2>Checklist</h2><ol>" + "".join(f"<li>{x}</li>" for x in checklist(mt.get("tgt_vendor", ""), c)) + "</ol>")
+    out.append("</body></html>")
+    return "".join(out)
+
+
+def report_json(c):
+    """report.json: meta, stats, ledger, notes (+ warnings as {feature, message, context}), decisions. No secrets."""
+    notes = c.get("notes") or []
+    return json.dumps({"meta": dict(c["meta"], options=c.get("options") or {}),
+                       "stats": {"source": c.get("counts") or {}, "target": c.get("stats") or {},
+                                 "analysis": (c.get("analysis") or {}).get("counts", {})},
+                       "ledger": c.get("ledger") or [], "notes": notes,
+                       "warnings": [{"feature": n.get("area", ""), "message": n.get("msg", ""), "context": n.get("level", "")}
+                                    for n in notes if n.get("level") in ("error", "warn")],
+                       "decisions": [{"rule": k, "action": v} for k, v in (c.get("decisions") or {}).items()],
+                       "review": c.get("review") or {"items": [], "forced": False},
+                       "vpns": c.get("vpns") or []}, indent=1)

@@ -32,9 +32,12 @@ Note   = {level: error|warn|info, area: str, msg: str}
 
 Extra rule keys: "guessed": bool (a destination/source interface was derived from routes, not stated in the file),
 "src_negate"/"dst_negate": bool, "line": int (position in the source file, for the report).
-Extra NAT kinds: "static" (1:1 both ways, ASA 'static' object NAT / FortiGate VIP without port forward),
+Extra NAT kinds: "static" (1:1 both ways, ASA 'static' object NAT / FortiGate VIP without port forward and with
+nat-source-vip; a FortiGate VIP without nat-source-vip is a one-way "dnat" with no ports),
 "identity" (no translation / NAT exemption, e.g. ASA 'source static X X destination static Y Y' for VPN).
 NAT trans_src may be: "interface" (masquerade/PAT on the egress interface), a pool name, an address name or an IP.
+"static" uses the dnat fields (in_if = public side, orig_dst = public, trans_dst = real; the reverse SNAT is implied).
+NAT orig_dst may be "interface" (the in_if address, e.g. an ASA port forward 'static interface service tcp 80 8080').
 Policy source NAT (FortiGate 'nat enable', a NAT tied to one rule) is rule nat=True with rule pool "" (egress interface
 address) or a pool address name; it covers only that rule's traffic. "snat"/"identity" Nat entries are rule-independent
 (ASA object/twice NAT, FortiGate central SNAT) and the nat list is in precedence order (first match wins).
@@ -42,7 +45,8 @@ DNAT: a rule that allows DNAT'ed traffic names the PUBLIC (pre-NAT) address as d
 (the FortiGate reader makes one address per VIP, same name, holding the external IP). Writers that match real addresses
 (ASA 8.3+) use trans_dst instead.
 Extra keys: Iface "alias"; Zone "intrazone": "allow" (member interfaces talk without a rule), "sdwan": True (zone made
-from SD-WAN members); Addr "pool": "overload"|"one-to-one"|... (the address is a source-NAT pool).
+from SD-WAN members); Addr "pool": "overload"|"one-to-one"|... (the address is a source-NAT pool);
+Route "priority": int (FortiGate static-route priority: between routes of equal distance the lower one wins).
 Rule profile kinds: "av", "web", "app", "ips", "ssl", "dns" (other FortiGate profile fields keep their field name).
 
 MODULE CONTRACT (fortigate_ir.py, asa.py, sophos.py):
@@ -263,3 +267,39 @@ WELL_KNOWN = {   # name -> (proto, port) used to map built-in service names betw
     "LDAPS": ("tcp", 636), "RDP": ("tcp", 3389), "SYSLOG": ("udp", 514), "TFTP": ("udp", 69), "KERBEROS": ("tcp-udp", 88),
     "MS-SQL": ("tcp", 1433), "MYSQL": ("tcp", 3306), "SMB": ("tcp", 445), "RADIUS": ("udp", 1812), "BGP": ("tcp", 179),
 }
+
+
+# ---- ledger: one row per source object and what happened to it (F1) ------------------------------
+LEDGER_STATUS = ("converted", "changed", "partial", "disabled", "manual", "unsupported", "ignored", "skipped")
+LISTS = {"interfaces": "interface", "zones": "zone", "addresses": "address", "addr_groups": "addr_group",
+         "services": "service", "svc_groups": "svc_group", "rules": "rule", "nat": "nat", "routes": "route", "vpns": "vpn"}
+
+
+def ledger(m, kind, name, status, reason="", action="", target="", line=None):
+    """Record what happened to one source object (readers and writers call this beside note())."""
+    if status not in LEDGER_STATUS:
+        raise ValueError(f"ledger status {status!r}")
+    row = {"kind": kind, "name": str(name), "status": status, "reason": reason, "action": action, "target": target,
+           "line": line}
+    m.setdefault("ledger", []).append(row)
+    return row
+
+
+def unparsed(m, line, text, why):
+    """A source line the reader could not use."""
+    m.setdefault("unparsed", []).append({"line": line, "text": text, "why": why})
+
+
+def rename(m, kind, old, new):
+    """Remember old -> new so references are rewritten the same way everywhere."""
+    if old != new:
+        m.setdefault("renames", {}).setdefault(kind, {})[old] = new
+
+
+def key_of(kind, obj):
+    """Ledger/diff name of a model object: rules by id, routes by destination and next hop, the rest by name."""
+    if kind == "rule":
+        return str(obj["id"])
+    if kind == "route":
+        return f"{obj['dst']} via {obj.get('gateway') or '-'} on {obj.get('interface') or '-'}"
+    return obj if isinstance(obj, str) else obj["name"]

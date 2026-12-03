@@ -130,6 +130,15 @@ def _block(r):
     return "" if r.get("action") == "accept" else " This is a BLOCK rule: traffic it stopped may now be allowed by later rules."
 
 
+_LABEL = re.compile(r"[A-Za-z0-9_]+(?:-+[A-Za-z0-9_]+)*")   # same language as migrate.pl's label, without its backtracking
+
+
+def sfos_fqdn(v):
+    """Sophos migrate.pl is_valid_sfos_fqdn: at least one dot, first label <= 63, an optional leading '*.'."""
+    labels = (v[2:] if v.startswith("*.") else v).split(".")
+    return len(labels) > 1 and len(labels[0]) <= 63 and all(_LABEL.fullmatch(x) for x in labels)
+
+
 def _rng(s):
     """'80' / '1:65535' / '80-90' -> (lo, hi) or None."""
     m = re.fullmatch(r"\s*(\d+)\s*(?:[:\-]\s*(\d+))?\s*", str(s or ""))
@@ -683,7 +692,11 @@ class _Reader:
             link = _txt(e, "LinkedFirewallrule")
             if link and link.lower() != "none" and link in rules and not tdn and tsn and ports == [("", "")]:
                 r = rules[link]                                 # linked SNAT: matching criteria come from the rule
-                r["nat"], r["pool"] = True, "" if tsn == "interface" else tsn
+                if en:
+                    r["nat"], r["pool"] = True, "" if tsn == "interface" else tsn
+                else:
+                    self.note("warn", "nat", f"NAT rule '{n}' (source NAT linked to rule '{link}') is disabled: not "
+                                             f"carried over, rule '{link}' is read without NAT. Recreate it by hand if needed.")
                 continue
             ins = [self.ifname.get(x, x) for x in _items(e, "InboundInterfaces", "Interface")] or [ANY]
             outs = [self.ifname.get(x, x) for x in _items(e, "OutboundInterfaces", "Interface")] or [ANY]
@@ -788,8 +801,9 @@ class _Writer:
         self.by_ip = {}               # "10.0.0.1" -> existing IPHost name of HostType IP
         self.net, self.svc = {}, {}   # model name -> [Sophos names] | ANY | None
         self.tainted = set()
-        self.vip = {}                 # NAT name -> public Sophos names (FortiGate-style VIP references in rules)
-        self.real = {}                # real address model name -> [(public names, in_if)] (ASA-style rules)
+        self.vip = {}                 # NAT name -> (public Sophos names, NAT rule name, port info) (FortiGate-style rules)
+        self.real = {}                # real address model name -> [(public names, in_if, NAT rule name, port info)] (ASA)
+        self.fwd_warned = set()
         self.dnat_used, self.dnats = set(), []
         self.emitted, self.synth = [], {}
         self.stats = {}
@@ -831,7 +845,7 @@ class _Writer:
             root.extend(self.out[t])
         ET.indent(root, "  ")
         xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
-        for p in check(xml, {r["port"] for r in self.ifmap.values()}):
+        for p in check(xml, self.ext_ports):
             self.note("error", "check", "Internal reference check failed (please report): " + p)
         data = xml.encode("utf-8")
         st = {t: len(v) for t, v in self.out.items()}
@@ -842,7 +856,7 @@ class _Writer:
 
     # ---- interfaces and zones ----
     def zone_name(self, z):
-        z = str(z or "LAN").strip()
+        z = str(z or "").strip()
         if z.lower() in BUILTIN_ZONES:
             return BUILTIN_ZONES[z.lower()]
         if z.lower() in ("local", "any"):
@@ -855,6 +869,7 @@ class _Writer:
     def interfaces(self):
         by = {i["name"]: i for i in self.m["interfaces"]}
         self.if_zone, self.if_port, owner, zone_type, zmembers, access = {}, {}, {}, {}, {}, []
+        renamed, manual, written, vlan_on = set(), {}, set(), {}     # manual: port -> source iface not created here
         n_if = 0
         for name, row in self.ifmap.items():
             i = by.get(name)
@@ -866,12 +881,17 @@ class _Writer:
                 self.note("error", "interfaces", f"Target port name '{port}' (for {name}) is not a valid Sophos interface "
                                                  "name; the interface and everything on it are left out.")
                 continue
+            if not str(row.get("zone") or "").strip():
+                self.note("error", "interfaces", f"No Sophos zone given for '{name}' (port {port}); the interface and "
+                                                 "everything on it are left out. Pick a zone in the interface map.")
+                continue
             zone = self.zone_name(row.get("zone"))
             if zone is None:
                 self.note("error", "interfaces", f"'{row.get('zone')}' cannot be an interface zone on Sophos ({name}); "
                                                  "the interface and everything on it are left out.")
                 continue
-            if zone not in BUILTIN_ZONES.values() and zone != str(row.get("zone")).strip():
+            if zone not in BUILTIN_ZONES.values() and zone != str(row.get("zone")).strip() and zone not in renamed:
+                renamed.add(zone)
                 self.note("info", "zones", f"Zone '{row.get('zone')}' renamed '{zone}' (Sophos zone names: letters, digits, _).")
             if port.lower() in owner:
                 first = owner[port.lower()]
@@ -897,12 +917,14 @@ class _Writer:
                 self.note("warn", "interfaces", f"'{name}' ({i.get('description') or kind}) is not created on Sophos: create {port} by hand"
                           + (f" (members {', '.join(i.get('members') or [])})" if kind == "aggregate" else "")
                           + (f" with {i['ip']}" if i.get("ip") else "") + f". Rules still use its zone {zone}.")
+                manual[port] = f"'{name}' is a {kind} on the source"
                 continue
             ipv4 = self.ipv4(i)
             if vm or kind == "vlan":
                 parent, vid = (vm.group(1), int(vm.group(2))) if vm else (self.if_port.get(i.get("parent"), ""), i.get("vlan"))
                 if not parent or not vid or not 1 <= int(vid) <= 4094:
                     self.note("error", "interfaces", f"VLAN '{name}': no parent port or VLAN id for {port}; left out.")
+                    del self.if_port[name], owner[port.lower()]     # routes/NAT on it then get their own note
                     continue
                 hw = f"{parent}.{vid}"
                 if kind == "vlan" and i.get("vlan") and int(i["vlan"]) != int(vid):
@@ -912,6 +934,7 @@ class _Writer:
                                           E("IPv6Configuration", "Disable"), E("IPv6Assignment", "Static"),
                                           E("Status", "Disabled"), transactionid=""))
                 self.if_port[name] = hw
+                vlan_on.setdefault(parent, []).append(hw)
             else:
                 if kind == "vlan":
                     self.note("warn", "interfaces", f"VLAN '{name}' (tag {i.get('vlan')}) is mapped to untagged port {port}.")
@@ -922,7 +945,17 @@ class _Writer:
                     E("BreakoutMembers", "0"), E("BreakoutSource", ""), E("MTU", "1500"),
                     E("MSS", E("OverrideMSS", "Disable"), E("MSSValue", "1460")), E("Status", "Disabled"),
                     E("MACAddress", "Default"), transactionid=""))
+                written.add(port)
             n_if += 1
+        self.ext_ports = set(manual)              # ports this file uses but does not create (check() trusts them)
+        for parent, vl in vlan_on.items():
+            if parent in written:
+                continue
+            self.ext_ports.add(parent)
+            self.note("warn", "interfaces", f"VLAN(s) {', '.join(vl)} sit on {parent}, which this import does not create"
+                      + (f" ({manual[parent]}): create {parent} on Sophos BEFORE the import" if parent in manual else
+                         ": it must already exist on the Sophos box") +
+                      ", or these VLANs and every route and NAT rule on them fail to import.")
         for z, t in zone_type.items():
             self.out["Zone"].append(E("Zone", E("Name", z), E("Type", t), E("Description", "Created by Ark migration"),
                                       E("ApplianceAccess", E("AdminServices", E("HTTPS", "Disable"), E("SSH", "Disable")),
@@ -1008,8 +1041,9 @@ class _Writer:
                                             transactionid=""))
                 self.host_type[s] = "IPRange"
             elif t == "fqdn":
-                if "*" in v or not re.fullmatch(r"[A-Za-z0-9.\-_]+", v):
-                    raise ValueError("wildcard or unusual FQDN (Sophos support not confirmed)")
+                if not sfos_fqdn(v):
+                    raise ValueError("Sophos accepts only names with at least one dot, labels of letters, digits, '_' "
+                                     "and inner '-', and an optional leading '*.'")
                 s = self.name("net", nm, 60)
                 self.out["FQDNHost"].append(E("FQDNHost", E("Name", s), E("Description", desc), E("FQDN", v), transactionid=""))
                 self.host_type[s] = "FQDN"
@@ -1269,7 +1303,7 @@ class _Writer:
                     sn = self.natrule(f"{nm}_out", n.get("enabled", True), n.get("comment"), src=[realn], outs=pin, ts=pubn)
                     self.note("info", "nat", f"{tag} (1:1 static) written as two Sophos NAT rules: '{dn}' (DNAT) and "
                                              f"'{sn}' (SNAT for traffic the server starts).")
-                self.remember(nm, n, [pubn], real, pub_if, vendor)
+                self.remember(nm, n, [pubn], real, pub_if, vendor, pport, rport)
             elif kind == "dnat":
                 pubr = self.net_ref(n.get("orig_dst"), n.get("in_if"))
                 realn = self.one(n.get("trans_dst"), ("IP",), n.get("out_if"))
@@ -1284,9 +1318,10 @@ class _Writer:
                 if osv is None or tsv is None or src is None or ts is None:
                     self.note("error", "nat", f"{tag} (DNAT) not converted: service/source/translated-source cannot be expressed.")
                     continue
+                # no OutboundInterfaces on a DNAT: Sophos's own NAT template sets it only for source NAT
                 self.dnats.append(self.natrule(nm, n.get("enabled", True), n.get("comment"), src=src, dst=pubr, svcs=osv,
-                                               ins=ins, outs=outs, ts=ts, td=realn, tsv="Original" if tsv == ANY else tsv[0]))
-                self.remember(nm, n, pubr, n.get("trans_dst"), n.get("in_if"), vendor)
+                                               ins=ins, ts=ts, td=realn, tsv="Original" if tsv == ANY else tsv[0]))
+                self.remember(nm, n, pubr, n.get("trans_dst"), n.get("in_if"), vendor, n.get("orig_port"), n.get("trans_port"))
             elif kind in ("snat", "identity"):
                 src, dst = self.net_ref(n.get("orig_src")), self.net_ref(n.get("orig_dst"))
                 svcs = self.nat_svc(n.get("proto"), n.get("orig_port"))
@@ -1308,12 +1343,35 @@ class _Writer:
             else:
                 self.note("warn", "nat", f"{tag}: NAT kind '{kind}' is not supported; not converted.")
 
-    def remember(self, nm, n, pub, real, in_if, vendor):
-        self.vip[nm] = (pub, self.dnats[-1])
+    def remember(self, nm, n, pub, real, in_if, vendor, pport="", rport=""):
+        info = (str(n.get("proto") or "tcp").lower(), str(pport), str(rport or pport)) if pport else None
+        self.vip[nm] = (pub, self.dnats[-1], info)
         if vendor == "asa" and real:                   # ASA ACLs name the real address, by object or by 'host IP'
             for k in (real, self.host_key(real)):
                 if k:
-                    self.real.setdefault(k, []).append((pub, in_if, self.dnats[-1]))
+                    self.real.setdefault(k, []).append((pub, in_if, self.dnats[-1], info))
+
+    def fwd(self, rule, dn, pub, info):
+        """Does the rule pass port forward `dn` on Sophos, which matches the PUBLIC address and port? -> 'ok', 'no' (the
+        rule is about other ports) or 'bad' (it names the server port of a forward that changes the port: warned)."""
+        if not info or rule["svc"] == ANY:
+            return "ok"
+        have = self.sset(rule["services"])
+
+        def cov(port):
+            r = _rng(port)
+            return bool(r) and self.scov(have, ({"_p"}, [model.svc("_p", info[0], dst=[list(r)])]))
+        if cov(info[1]):
+            return "ok"
+        if info[2] == info[1] or not cov(info[2]):
+            return "no"
+        if (rule["tag"], dn) not in self.fwd_warned:
+            self.fwd_warned.add((rule["tag"], dn))
+            self.note("warn", "rules", f"{rule['tag']} allows port forward '{dn}' ({info[0]} {info[1]} on {', '.join(pub)} -> "
+                                       f"{info[2]} on the server) but names the server port. Sophos matches rules on the "
+                                       f"public address and port, so this rule does not pass the forwarded traffic: add "
+                                       f"a rule for destination {', '.join(pub)} with {info[0]} {info[1]} by hand.")
+        return "bad"
 
     def host_key(self, name):
         a = self.addr.get(name)
@@ -1331,7 +1389,6 @@ class _Writer:
             r = table.get(x)
             if r is None and rule is not None and x in self.vip:     # FortiGate-style: policy names the VIP
                 r = self.vip[x][0]
-                self.dnat_used.add(self.vip[x][1])
             if r == ANY:
                 return ANY, [], []
             if not r:
@@ -1342,15 +1399,14 @@ class _Writer:
             out += r
             if rule is not None:
                 hits = self.real.get(x) or self.real.get(self.host_key(x)) or []
-                for pub, in_if, dn in hits:                              # ASA-style: ACL names the real address
+                for pub, in_if, dn, info in hits:                        # ASA-style: ACL names the real address
                     zs = rule["zs"]
                     zin = {self.if_zone[i] for i in self.members(in_if) if i in self.if_zone} if in_if and in_if != ANY else None
-                    if zs is None or zin is None or zin & zs:
+                    if (zs is None or zin is None or zin & zs) and self.fwd(rule, dn, pub, info) == "ok":
                         out += pub
-                        self.dnat_used.add(dn)
-        if rule is not None:                                             # rule already names the public address
-            for pub, label in self.vip.values():
-                if any(p in out for p in pub):
+        if rule is not None:                                             # rule names the public address
+            for pub, label, info in self.vip.values():
+                if any(p in out for p in pub) and self.fwd(rule, label, pub, info) == "ok":
                     self.dnat_used.add(label)
         return list(dict.fromkeys(out)), miss, bad
 
@@ -1364,15 +1420,15 @@ class _Writer:
             zd, od, md = self.zones_for(r.get("dst_if"))
             if zs == set() or zd == set():
                 self.note("warn", "rules", f"{tag} not converted: none of its {'source' if zs == set() else 'destination'} "
-                                           f"interfaces ({', '.join(ms if zs == set() else md)}) are mapped to a Sophos port.")
+                                           f"interfaces ({', '.join(ms if zs == set() else md)}) are mapped to a Sophos port."
+                                           + _block(r))
                 skipped += 1
                 continue
             if ms or md:
                 self.note("info", "rules", f"{tag}: unmapped interface(s) {', '.join(ms + md)} left out of the rule.")
-            ctx = {"zs": zs}
             src, m1, b1 = self.refs(r.get("src"), self.net)
-            dst, m2, b2 = self.refs(r.get("dst"), self.net, ctx)
             svc, m3, b3 = self.refs(r.get("services"), self.svc)
+            dst, m2, b2 = self.refs(r.get("dst"), self.net, {"zs": zs, "svc": svc, "tag": tag, "services": r.get("services")})
             why = []
             if m1 or m2 or m3:
                 if (m1 and src == []) or (m2 and dst == []) or (m3 and svc == []):
@@ -1589,7 +1645,8 @@ def tar_bytes(xml_bytes):
 
 def check(xml_text, ports=()):
     """Closed-world check of a written Entities.xml: every name an entity uses is defined earlier in the file or is a
-    verified built-in. Also name limits. Returns a list of problems (empty = fine)."""
+    verified built-in. `ports`: interfaces used but not created by the file (they must exist on the box beforehand).
+    Also name limits. Returns a list of problems (empty = fine)."""
     root = ET.fromstring(xml_text)
     nets, svcs, zones, rules, prob = set(), set(), {"LAN", "WAN", "DMZ", "VPN", "WiFi"}, set(), []
     ports = set(ports)
@@ -1603,6 +1660,8 @@ def check(xml_text, ports=()):
         who = f"{e.tag} '{n}'"
         if e.tag in ("Interface", "VLAN"):
             need("zone", zones, [_txt(e, "NetworkZone" if e.tag == "Interface" else "Zone")], who)
+            if e.tag == "VLAN":
+                need("parent port", ports, [_txt(e, "Interface")], who)
             ports.add(_txt(e, "Hardware"))
             continue
         if e.tag == "UnicastRoute":

@@ -168,7 +168,7 @@ access-list INSIDE_IN extended permit ip object LAN any
 access-list INSIDE_IN extended permit tcp object LAN host 10.1.1.99 eq www
 access-list INSIDE_IN extended permit tcp user CORP\bob object LAN any eq https
 access-list INSIDE_IN extended deny ip any 10.200.0.0 255.255.0.0
-access-list INSIDE_IN extended permit tcp any any eq https security-group name FOO
+access-list INSIDE_IN extended permit tcp security-group name FOO any any eq https
 access-list EGRESS extended deny tcp any any eq smtp
 access-list EGRESS extended permit ip any any
 access-list EGRESS extended deny ip any any
@@ -371,6 +371,13 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(r["OUTSIDE_IN:2"]["dst_if"], ["dmz"])
         self.assertEqual(r["OUTSIDE_IN:2"]["comment"], "Public web to DMZ (real IPs, ASA 8.3+)")
         self.assertEqual(r["OUTSIDE_IN:4"]["schedule"], "BUSINESS_HOURS")
+        # model.py: rules name the PUBLIC address of DNAT'ed traffic; the real one stays (ASA also routes to it)
+        self.assertEqual(r["OUTSIDE_IN:2"]["dst"], ["DMZ-SERVERS", "h_203.0.113.10", "h_203.0.113.11"])
+        self.assertEqual(r["OUTSIDE_IN:4"]["dst"], ["APP-REAL", "h_203.0.113.11"])
+        self.assertEqual(r["DMZ_IN:2"]["dst"], ["INSIDE-NET"])
+        out = asa.write(m, {"ifmap": ident_map(m)})["files"][0]["content"]
+        self.assertIn("access-list outside_access_in extended permit object-group WEB-SVCS any4 object-group "
+                      "DMZ-SERVERS\n", out)                                    # writer maps public back to real
         self.assertNotIn("OUTSIDE_IN:8", r)                                 # any6 rule
         self.assertEqual(r["PARTNER_IN:2"]["services"], ["ROUTING-PROTOS"])
         self.assertEqual(r["GLOBAL_POLICY:2"]["src_if"], [ANY])
@@ -460,7 +467,7 @@ class Synthetic(unittest.TestCase):
 
     def test_names_substitution(self):
         r = self.r["OUTSIDE_IN:3"]
-        self.assertEqual(r["dst"], ["h_10.1.1.10"])
+        self.assertEqual(r["dst"][0], "h_10.1.1.10")
         self.assertEqual(r["comment"], "Web to the server / second remark line")
         a = {x["name"]: x for x in self.m["addresses"]}
         self.assertEqual(a["LAB"]["value"], "10.9.0.0")
@@ -553,8 +560,9 @@ class Synthetic(unittest.TestCase):
         self.assertFalse([x for x in self.m["rules"] if x["id"].startswith("implicit")])
         m = asa.read(SYN, opts={"implicit_permit": True})
         imp = [x for x in m["rules"] if x["id"].startswith("implicit")]
-        self.assertEqual([(x["src_if"], x["dst_if"]) for x in imp], [(["users"], ["outside", "dmz", "isp2"])])
-        self.assertEqual(m["rules"][-1]["id"], "implicit:users")
+        self.assertEqual([(x["src_if"], x["dst_if"]) for x in imp],
+                         [(["users"], ["outside", "dmz", "isp2"]), (["dmz"], ["outside", "isp2"])])
+        self.assertEqual(m["rules"][-1]["id"], "implicit:dmz")
 
     def test_nat(self):
         n = {x["name"]: x for x in self.m["nat"]}
@@ -564,6 +572,8 @@ class Synthetic(unittest.TestCase):
                           w["out_if"]), ("dnat", "WEB-PUB", "8080", "WEB", "80", "outside", "inside"))
         self.assertEqual((n["LAN-nat"]["kind"], n["LAN-nat"]["trans_src"]), ("snat", "interface"))
         self.assertEqual(n["USERS-nat"]["trans_src"], "POOL")
+        self.assertEqual(a["POOL"]["pool"], "overload")                            # pat-pool wins over dynamic use
+        self.assertEqual(self.r["OUTSIDE_IN:3"]["dst"], ["h_10.1.1.10", "WEB-PUB"])   # port forward's public address
         self.assertEqual(a[n["DMZ-NET-nat"]["orig_dst"]]["value"], "198.51.100.0/24")
         self.assertEqual(a[n["RNG-nat"]["orig_dst"]]["value"], "198.51.100.50-198.51.100.60")
         self.assertTrue(any("V6" in x and "IPv6" in x for x in msgs(self.m)))
@@ -617,7 +627,9 @@ class OtherInputs(unittest.TestCase):
         self.assertTrue(any("Allow_Web" in x and "Snort" in x for x in msgs(m, "error")))
         self.assertEqual(r["Block_Telnet"]["action"], "deny")
         self.assertTrue(r["Block_Telnet"]["enabled"])
-        self.assertEqual(r["CSM_FW_ACL_-6"]["action"], "accept")                       # trust
+        self.assertEqual(r["CSM_FW_ACL_-9"]["action"], "accept")                       # trust
+        self.assertEqual(r["CSM_FW_ACL_-9"]["dst_if"], ["outside"])
+        self.assertEqual(r["DEFAULT TUNNEL ACTION RULE"]["services"], ["ip_4"])         # ipinip
         self.assertTrue(any("LINA" in x for x in msgs(m)))
 
     def test_pre83(self):
@@ -669,7 +681,8 @@ def fgt_like():
     m["rules"] = [
         R("1", name="lan-out", src_if=["LANZ"], dst_if=["wan1"], src=["LANS"], services=[ANY], action="accept",
           nat=True, log=True),
-        R("2", name="pub-web", src_if=["wan1"], dst_if=["dmz"], dst=["SRV-PUB"], services=["HTTP"], action="accept"),
+        R("2", name="pub-web", src_if=["wan1"], dst_if=["dmz"], dst=["SRV-PUB"], services=["HTTP", "DNS"],
+          action="accept", nat=True),
         R("3", src_if=[ANY], dst_if=[ANY], src=["GEO-CN"], action="deny"),
         R("4", src_if=["port1"], dst_if=["port2"], src=["LAN0", "RNG"], dst=["LAN1"], services=["WEBG", "DNS"],
           action="accept", schedule="workhours"),
@@ -759,10 +772,10 @@ class Writer(unittest.TestCase):
         self.assertNotIn("Management", t)
 
     def test_objects(self):
-        self.assertIn("object service WEB2\n", self.t.replace("object-group service WEB2\n", "object service WEB2\n"))
         self.assertIn("object-group service WEB2\n service-object tcp destination eq 80\n"
                       " service-object tcp destination eq 443", self.t)
-        self.assertIn("object service DNS\n service tcp-udp destination eq 53", self.t)
+        self.assertIn("object-group service DNS\n service-object tcp-udp destination eq 53", self.t)  # no 'object'
+        self.assertNotRegex(self.t, r"(?m)^ service tcp-udp")
         self.assertIn("object service ALL_TCP\n service tcp\n", self.t)
         self.assertIn("object service SRCP\n service udp source eq 500 destination eq 500", self.t)
         self.assertIn("object-group service WEBG\n service-object object HTTP\n group-object WEB2\n"
@@ -770,6 +783,11 @@ class Writer(unittest.TestCase):
         self.assertIn("object service GRE\n service 47", self.t)
         self.assertIn("object service PING\n service icmp 8", self.t)
         self.assertIn("object network RNG\n range 10.0.0.50 10.0.0.60", self.t)
+        m = fgt_like()
+        m["addresses"].append(model.addr("10.0.0.7", "host", "10.0.0.7"))
+        m["rules"] = [model.rule("1", src_if=["port1"], dst_if=["wan1"], src=["10.0.0.7"], action="accept")]
+        t = asa.write(m, {"ifmap": FGT_MAP})["files"][0]["content"]
+        self.assertIn("object network obj_10.0.0.7\n host 10.0.0.7", t)       # an IP-like name reads as an IP
         self.note("GEO-CN", "no ASA equivalent")
         self.note("WILD", "no ASA equivalent")
         self.note("ZERO", "no ASA equivalent")
@@ -782,8 +800,27 @@ class Writer(unittest.TestCase):
         self.note("twice NAT scoped by source and destination")
 
     def test_vip_swap_to_real(self):
-        self.has("access-list outside_access_in extended permit object HTTP any4 object SRV")
-        self.note("1: ", "SRV-PUB -> SRV") if False else self.note("2: SRV-PUB -> SRV")
+        # FortiGate policies match the REAL port: HTTP (80) does not reach the 80->8080 forward, DNS reaches 53->53
+        self.has("access-list outside_access_in extended permit tcp any4 object SRV eq 53")
+        self.has("access-list outside_access_in extended permit udp any4 object SRV eq 53")
+        self.assertNotRegex(self.t, r"access-list .*(eq 8080|SRV-PUB)")
+        self.note("2: SRV-PUB -> SRV")
+        self.note("Rule 2", "port forward", "not written")                    # VIP + NAT: no useless twice NAT
+        self.assertNotIn("nat (outside,dmz)", self.t)
+
+    def test_literal_real_ip(self):
+        """FortiGate VIPs carry the real server as a literal IP (trans_dst '172.16.0.20')."""
+        m = fgt_like()
+        m["addresses"].append(model.addr("VIP2", "host", "203.0.113.7"))
+        m["nat"] = [model.nat("vip2", "dnat", in_if="wan1", out_if=ANY, orig_dst="VIP2", trans_dst="172.16.0.20",
+                              proto="tcp", orig_port="443", trans_port="8443")]
+        m["rules"] = [model.rule("1", src_if=["wan1"], dst_if=["dmz"], dst=["VIP2"], action="accept")]
+        out = asa.write(m, {"ifmap": FGT_MAP})
+        t = out["files"][0]["content"]
+        self.assertIn("object network h_172.16.0.20\n host 172.16.0.20", t)
+        self.assertIn("object network h_172.16.0.20\n nat (dmz,outside) static VIP2 service tcp 8443 443", t)
+        self.assertIn("access-list outside_access_in extended permit tcp any4 object h_172.16.0.20 eq 8443", t)
+        self.assertFalse([n for n in out["notes"] if n["area"] == "Check"])
 
     def test_any_src_replicated_and_deny(self):
         self.note("GEO-CN")
@@ -815,9 +852,8 @@ class Writer(unittest.TestCase):
 
     def test_disabled_and_same_security(self):
         self.has("access-list inside_access_in extended permit ip any4 any4 inactive")
-        self.has("same-security-traffic permit inter-interface")
-        self.assertNotIn("intra-interface", self.t)                         # only the disabled rule needed it... no:
-        self.note("destination interfaces", "1")
+        self.has("same-security-traffic permit inter-interface")           # rule 4: inside -> inside2 (both 100)
+        self.assertNotIn("intra-interface", self.t)                         # rule 7 (port1 -> port1) is disabled
 
     def test_dst_if_lost_note(self):
         self.note("limited to destination interfaces")
@@ -829,21 +865,25 @@ class Writer(unittest.TestCase):
         self.assertIn(" nat (dmz,outside) static SRV-PUB service udp 53 53", t)
         self.assertRegex(t, r"object network SRV_nat\n host 172.16.0.10")      # copies for a 2nd/3rd object NAT
         self.note("vip-range", "one tcp/udp port")
-        self.assertIn("object network LAN0\n nat (inside,outside) dynamic interface", t)
+        self.has("nat (inside,outside) after-auto source dynamic LAN0 interface")     # snat: twice NAT, in order
         self.note("snat-any", "specific outgoing interface")
         self.has("nat (inside2,outside) after-auto source dynamic LANS pat-pool POOL1")
-        self.assertRegex(t, r"object network LAN1\n nat \(inside2,outside\) dynamic h_203.0.113.6")
+        m = fgt_like()
+        next(a for a in m["addresses"] if a["name"] == "POOL1")["pool"] = "one-to-one"
+        t2 = asa.write(m, {"ifmap": FGT_MAP})["files"][0]["content"]
+        self.assertIn("nat (inside2,outside) after-auto source dynamic LANS POOL1\n", t2)   # dynamic NAT, no PAT
+        self.has("nat (inside2,outside) after-auto source dynamic LAN1 h_203.0.113.6")
+        self.assertNotRegex(t, r"(?m)^ nat \(\S+\) dynamic")                     # no object NAT for snat
+        self.note("ident", "after snat-if", "NOT translated")
         self.has("nat (inside,outside) source static LAN0 LAN0 destination static LAN1 LAN1 no-proxy-arp route-lookup")
-        self.assertRegex(t, r"object network LAN0_nat\S*\n nat \(inside,outside\) static SRV-PUB")
+        self.note("static1", "differ in size")                                 # /24 -> one host: not 1:1
         self.note("off", "disabled")
         self.note("svc-snat", "service")
-        self.has("nat (voice,outside) after-auto source dynamic a_very_long_address_name_that_is_far_longer_than_the_"
-                 "sixty_four pat-pool POOL1".replace("sixty_four", "sixty_four")[:0] or
-                 next(l for l in t.splitlines() if l.startswith("nat (voice,outside)")))
+        self.assertRegex(t, r"\nnat \(voice,outside\) after-auto source dynamic a_very_long_\S+ pat-pool POOL1\n")
 
     def test_routes(self):
         self.has("route outside 0.0.0.0 0.0.0.0 203.0.113.1 10")
-        self.has("route inside 10.50.0.0 255.255.0.0 10.0.0.254 1")              # interface from connected net
+        self.has("route inside 10.50.0.0 255.255.0.0 10.0.0.254 10")             # interface from connected net
         self.note("10.60.0.0/16", "disabled")
         self.note("10.70.0.0/16", "gateway")
         self.note("10.80.0.0/16", "port9")
@@ -858,8 +898,7 @@ class Writer(unittest.TestCase):
         out = asa.write(m, {"ifmap": FGT_MAP})
         t = out["files"][0]["content"]
         for nif in ("inside", "inside2", "dmz", "voice"):
-            self.assertIn(f"access-list {nif}_access_in extended deny ip any any\naccess", t + "\naccess") if False \
-                else self.assertIn(f"access-list {nif}_access_in extended deny ip any any", t)
+            self.assertIn(f"access-list {nif}_access_in extended deny ip any any", t)
             self.assertIn(f"access-group {nif}_access_in in interface {nif}", t)
 
     def test_sophos_like_zones(self):
@@ -881,6 +920,21 @@ class Writer(unittest.TestCase):
         self.assertIn("access-list outside_access_in extended deny ip any any", t)
         self.assertTrue(any("r3" in n["msg"] and "LOCAL" in n["msg"] for n in out["notes"]))
 
+    def test_question_marks_and_fqdn_nat(self):
+        m = model.empty("fortigate")
+        m["interfaces"] = [model.iface("a", ip="10.0.0.1/24", description="uplink? yes"), model.iface("b", ip="10.1.0.1/24")]
+        m["addresses"] = [model.addr("F", "fqdn", "x.example.com"), model.addr("P", "host", "203.0.113.9")]
+        m["rules"] = [model.rule("1", src_if=["a"], dst_if=["b"], action="accept", comment="why? because\nnew line")]
+        m["nat"] = [model.nat("n1", "static", in_if="a", out_if="b", orig_dst="P", trans_dst="F")]
+        out = asa.write(m, {"ifmap": {"a": {"port": "GigabitEthernet0/0", "nameif": "a", "level": 0},
+                                      "b": {"port": "GigabitEthernet0/1", "nameif": "b", "level": 100}}})
+        t = out["files"][0]["content"]
+        self.assertNotIn("?", t)                                    # '?' opens CLI help when pasted
+        self.assertIn("access-list a_access_in remark rule 1 why because new line", t)
+        self.assertIn(" description uplink yes", t)
+        self.assertNotIn(" nat (", t)
+        self.assertTrue(any("n1" in n["msg"] and "FQDN" in n["msg"] for n in out["notes"]))
+
     def test_merge_two_ports_and_no_ifmap(self):
         m = fgt_like()
         ifmap = dict(FGT_MAP, port2={"port": "GigabitEthernet0/1", "nameif": "x", "level": 100})
@@ -890,6 +944,196 @@ class Writer(unittest.TestCase):
         out = asa.write(asa.read(SYN), {})
         self.assertFalse([n for n in out["notes"] if n["area"] == "Check"])
         self.assertNotIn("\ninterface ", out["files"][0]["content"])
+
+
+def small(vendor="fortigate"):
+    """outside 203.0.113.2/24, inside 10.0.0.1/24, dmz 172.16.0.1/24; ifmap keeps the names."""
+    m = model.empty(vendor, hostname="R")
+    m["interfaces"] = [model.iface("outside", ip="203.0.113.2/24", role="wan"),
+                       model.iface("inside", ip="10.0.0.1/24", role="lan"),
+                       model.iface("dmz", ip="172.16.0.1/24", role="dmz")]
+    A = model.addr
+    m["addresses"] = [A("pub", "host", "203.0.113.7"), A("pub2", "host", "203.0.113.8"), A("ws", "host", "172.16.0.7"),
+                      A("ws2", "host", "172.16.0.8"), A("other", "host", "172.16.0.99"), A("net", "subnet", "10.0.0.0/8"),
+                      A("net2", "subnet", "10.0.1.0/24"), A("partner", "subnet", "198.51.100.0/24"),
+                      A("poolB", "host", "203.0.113.9"), A("geo", "geo", "CN"), A("if-ip", "host", "203.0.113.2")]
+    m["services"] = [model.svc("HTTP", "tcp", [[80, 80]]), model.svc("ALT", "tcp", [[8080, 8080]])]
+    return m
+
+
+SMALL_MAP = {"outside": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0},
+             "inside": {"port": "GigabitEthernet0/1", "nameif": "inside", "level": 100},
+             "dmz": {"port": "GigabitEthernet0/2", "nameif": "dmz", "level": 50}}
+
+
+def wr(m):
+    out = asa.write(m, {"ifmap": SMALL_MAP})
+    return out["files"][0]["content"], out["notes"]
+
+
+class ReviewFixes(unittest.TestCase):
+    """One regression per review finding."""
+
+    def clean(self, notes):
+        self.assertFalse([n for n in notes if n["area"] == "Check"], notes)
+
+    def test_vip_group_swapped_inside(self):
+        m = small()
+        m["addr_groups"] = [{"name": "vips", "members": ["pub", "pub2"], "comment": ""},
+                            {"name": "mixed", "members": ["pub", "other"], "comment": ""}]
+        m["nat"] = [model.nat("d1", "dnat", in_if="outside", out_if="dmz", orig_dst="pub", trans_dst="ws"),
+                    model.nat("d2", "dnat", in_if="outside", out_if="dmz", orig_dst="pub2", trans_dst="ws2")]
+        m["rules"] = [model.rule("1", src_if=["outside"], dst_if=["dmz"], dst=["vips"], services=["HTTP"],
+                                 action="accept"),
+                      model.rule("2", src_if=["outside"], dst_if=["dmz"], dst=["mixed"], services=["HTTP"],
+                                 action="accept")]
+        t, notes = wr(m)
+        self.clean(notes)
+        acl = [l for l in t.splitlines() if " extended " in l and "deny ip any any" not in l]
+        self.assertEqual(len(acl), 2)
+        self.assertFalse([l for l in acl if re.search(r"\b(vips|mixed|pub2?)\b", l)], acl)
+        g = {x: re.search(rf"object-group network {x}\n((?: .*\n)+)", t) for x in
+             re.findall(r"object-group (ark_net_\d+)", "\n".join(acl))}
+        self.assertEqual([sorted(re.findall(r"network-object object (\S+)", v[1])) for v in g.values()], [["ws", "ws2"], ["other", "ws"]])
+
+    def test_snat_keeps_source_order(self):
+        m = small()
+        m["nat"] = [model.nat("s1", "snat", in_if="inside", out_if="outside", orig_src="net", orig_dst="partner",
+                              trans_src="poolB"),
+                    model.nat("s2", "snat", in_if="inside", out_if="outside", orig_src="net", trans_src="interface"),
+                    model.nat("s3", "snat", in_if="inside", out_if="outside", orig_src="net2", trans_src="poolB")]
+        t, notes = wr(m)
+        self.clean(notes)
+        lines = [l for l in t.splitlines() if l.startswith("nat ") or l.startswith(" nat ")]
+        self.assertEqual(lines, ["nat (inside,outside) after-auto source dynamic net poolB destination static partner "
+                                 "partner", "nat (inside,outside) after-auto source dynamic net interface",
+                                 "nat (inside,outside) after-auto source dynamic net2 poolB"])
+
+    def test_disabled_rule_nat_not_live(self):
+        m = small()
+        m["rules"] = [model.rule("9", src_if=["inside"], dst_if=["outside"], action="accept", nat=True, enabled=False),
+                      model.rule("10", src_if=["inside"], dst_if=["outside"], action="accept", nat=True,
+                                 schedule="night")]
+        t, notes = wr(m)
+        self.assertNotRegex(t, r"(?m)^nat ")
+        self.assertIn("access-list inside_access_in extended permit ip any4 any4 inactive", t)
+        for rid in ("9", "10"):
+            self.assertTrue(any(f"Rule {rid} is written inactive" in n["msg"] and "after-auto source dynamic any "
+                                "interface" in n["msg"] for n in notes), rid)
+
+    def test_icmp_code_dropped(self):
+        m = small()
+        m["services"] += [model.svc("ping", "icmp", icmp_type=8, icmp_code=0),
+                          model.svc("frag", "icmp", icmp_type=3, icmp_code=4)]
+        m["rules"] = [model.rule("1", src_if=["inside"], dst_if=["outside"], services=["ping", "frag"],
+                                 action="accept")]
+        t, notes = wr(m)
+        self.assertIn("object service ping\n service icmp 8\n", t)
+        self.assertIn("object service frag\n service icmp 3\n", t)
+        warn = [n["msg"] for n in notes if "ICMP" in n["msg"] and n["level"] == "warn"]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("frag", warn[0])
+
+    def test_skipped_deny_is_error(self):
+        m = small()
+        m["rules"] = [model.rule("6", name="block-geo", src_if=["outside"], dst_if=["dmz"], src=["geo"]),
+                      model.rule("7", src_if=["outside"], dst_if=["dmz"], src=["geo"], action="accept"),
+                      model.rule("8", src_if=["wan9"], dst_if=["dmz"]),
+                      model.rule("9", src_if=["outside"], dst_if=["dmz"], src=["geo"], enabled=False)]
+        _, notes = wr(m)
+        lv = {r: next(n for n in notes if n["msg"].startswith(f"Rule {r}")) for r in ("6", "7", "8", "9")}
+        self.assertEqual(lv["6"]["level"], "error")
+        self.assertIn("deny/reject rule", lv["6"]["msg"])
+        for r in ("7", "8", "9"):
+            self.assertNotIn("deny/reject rule", lv[r]["msg"])
+
+    def test_static_both_ways_warned(self):
+        m = small()
+        m["nat"] = [model.nat("web-vip", "dnat", in_if="outside", out_if="dmz", orig_dst="pub", trans_dst="ws"),
+                    model.nat("ssh-vip", "dnat", in_if="outside", out_if="dmz", orig_dst="pub2", trans_dst="ws2",
+                              proto="tcp", orig_port="22", trans_port="22")]
+        t, notes = wr(m)
+        self.assertIn("object network ws\n nat (dmz,outside) static pub", t)
+        w = [n["msg"] for n in notes if "both ways" in n["msg"]]
+        self.assertEqual(len(w), 1)
+        self.assertIn("web-vip", w[0])
+        self.assertNotIn("ssh-vip", w[0])
+
+    def test_no_swap_when_nat_not_written(self):
+        m = small()
+        m["addr_groups"] = [{"name": "srvgrp", "members": ["ws", "ws2"], "comment": ""}]
+        m["nat"] = [model.nat("d1", "dnat", in_if="outside", out_if="dmz", orig_dst="pub", trans_dst="srvgrp")]
+        m["rules"] = [model.rule("1", src_if=["outside"], dst_if=["dmz"], dst=["pub"], services=["HTTP"],
+                                 action="accept")]
+        t, notes = wr(m)
+        self.assertIn("access-list outside_access_in extended permit object HTTP any4 object pub", t)
+        self.assertNotRegex(t, r"access-list .*srvgrp")
+        self.assertTrue(any(n["level"] == "warn" and "pub is the public address of a NAT that was not written" in
+                            n["msg"] for n in notes))
+        self.assertFalse(any("replaced by the real ones" in n["msg"] for n in notes))
+
+    def test_port_forwards_one_ace_each(self):
+        def run(vendor, svcs):
+            m = small(vendor)
+            m["nat"] = [model.nat("f1", "dnat", in_if="outside", out_if="dmz", orig_dst="pub", trans_dst="ws",
+                                  proto="tcp", orig_port="8080", trans_port="80"),
+                        model.nat("f2", "dnat", in_if="outside", out_if="dmz", orig_dst="pub", trans_dst="ws2",
+                                  proto="tcp", orig_port="22", trans_port="22")]
+            m["rules"] = [model.rule("6", src_if=["outside"], dst_if=["dmz"], dst=["pub"], services=svcs,
+                                     action="accept")]
+            t, notes = wr(m)
+            self.clean(notes)
+            return [l.split(" extended ")[1] for l in t.splitlines() if l.startswith("access-list outside_access_in "
+                                                                                     "extended permit")], notes
+        acl, _ = run("fortigate", [ANY])
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80", "permit tcp any4 object ws2 eq 22"])
+        acl, _ = run("fortigate", ["HTTP"])                  # FortiGate: the policy service is the real port
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80"])
+        acl, _ = run("sophos", ["ALT"])                      # Sophos: the rule names the public service
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80"])
+        acl, notes = run("sophos", ["HTTP"])
+        self.assertEqual(acl, [])
+        self.assertTrue(any("Rule 6" in n["msg"] and "let nothing through" in n["msg"] for n in notes))
+
+    def test_check_ignores_free_text(self):
+        m = small()
+        m["interfaces"][1]["description"] = "uplink object store"
+        m["addresses"][4]["comment"] = "backup object-group member"
+        m["rules"] = [model.rule("1", name="allow object store", src_if=["inside"], dst_if=["dmz"], dst=["other"],
+                                 action="accept")]
+        t, notes = wr(m)
+        self.assertIn("remark allow object store", t)
+        self.clean(notes)
+
+    def test_interface_address_port_forward(self):
+        m = small("sophos")
+        m["nat"] = [model.nat("web", "dnat", orig_dst="if-ip", trans_dst="ws", proto="tcp", orig_port="443",
+                              trans_port="443"),
+                    model.nat("all", "dnat", orig_dst="if-ip", trans_dst="ws2")]
+        m["rules"] = [model.rule("1", src_if=["outside"], dst_if=["dmz"], dst=["if-ip"], action="accept")]
+        t, notes = wr(m)
+        self.clean(notes)
+        self.assertIn("object network ws\n nat (dmz,outside) static interface service tcp 443 443", t)
+        self.assertNotIn("object network if-ip", t)
+        self.assertTrue(any("all (dnat)" in n["msg"] and "every port" in n["msg"] for n in notes))
+        self.assertIn("access-list outside_access_in extended permit tcp any4 object ws eq 443", t)
+
+
+class ReaderRobust(unittest.TestCase):
+    def test_bare_crypto_line(self):
+        m = asa.read(SYN + "crypto\ncrypto ipsec\n")
+        self.assertTrue(m["rules"] and m["vpns"])
+        self.assertFalse([x for x in msgs(m, "error") if "could not be read" in x])
+
+    def test_one_bad_pass_keeps_the_rest(self):
+        orig = asa._Reader.pass_vpn
+        asa._Reader.pass_vpn = lambda self: [][1]
+        try:
+            m = asa.read(SYN)
+        finally:
+            asa._Reader.pass_vpn = orig
+        self.assertTrue(m["rules"] and m["nat"])
+        self.assertTrue(any("could not be read" in x for x in msgs(m, "error")))
 
 
 class RoundTrip(unittest.TestCase):
@@ -904,10 +1148,11 @@ class RoundTrip(unittest.TestCase):
         r1 = [r for r in m["rules"] if r["enabled"]]
         r2 = [r for r in m2["rules"] if r["enabled"] and not r["comment"].startswith("Synth")]
         self.assertGreaterEqual(len(r2), len([r for r in r1 if r["src_if"] != [ANY]]))
-        self.assertIn("object network WEB\n nat (inside,outside) static WEB-PUB service tcp 80 8080", t)
+        self.assertIn(" nat (inside,outside) static WEB-PUB service tcp 80 8080", t)    # object NAT (on a copy)
+        self.assertIn(" nat (inside,outside) static WEB-PUB service tcp 8080 80", t)    # twice NAT dst + service
         self.assertIn("nat (inside,outside) source static LAN LAN destination static VPN-REMOTE VPN-REMOTE "
                       "no-proxy-arp route-lookup", t)
-        self.assertIn("object network USERS\n nat (users,outside) dynamic pat-pool POOL", t)
+        self.assertIn("\nnat (users,outside) after-auto source dynamic USERS pat-pool POOL\n", t)
 
 
 if __name__ == "__main__":
