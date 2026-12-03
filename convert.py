@@ -478,7 +478,10 @@ def switch_ports(conf):
 def suggest(src, tgt):
     """Default mapping: same-name ports carry over; everything else is left for the engineer."""
     tnames = {p["name"] for p in target_ports(tgt)}
-    return {e.name: (e.name if e.name in tnames else "") for e in physical(src)}
+    out = {e.name: (e.name if e.name in tnames else "") for e in physical(src)}
+    if "ha" in tnames and "ha" not in out.values() and out.get("ha1") == "":
+        out["ha1"] = "ha"                                  # two HA ports on the old model, one on the new
+    return out
 
 
 # ---- conversion -------------------------------------------------------------------

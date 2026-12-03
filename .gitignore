@@ -10,3 +10,4 @@ release/
 *.exe
 __pycache__/
 .rewire-key
+build.log
