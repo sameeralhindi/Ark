@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC test fixture (not a real export). Element names only from Sophos migrate.pl templates + docs.sophos.com API pages. See docs/research/10. -->
+<Configuration APIVersion="2105.1" IPS_CAT_VER="0">
+  <IPHost transactionid="">
+    <Name>LAN_Users</Name><Description>User LAN</Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.10.0.0</IPAddress><Subnet>255.255.0.0</Subnet><HostType>Network</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>SRV_Web01</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.20.0.10</IPAddress><HostType>IP</HostType>
+    <HostGroupList><HostGroup>GRP_Servers</HostGroup></HostGroupList>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>SRV_Db01</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.20.0.11</IPAddress><HostType>IP</HostType>
+    <HostGroupList><HostGroup>GRP_Servers</HostGroup></HostGroupList>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>RNG_Dhcp</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <StartIPAddress>10.10.1.100</StartIPAddress><EndIPAddress>10.10.1.200</EndIPAddress><HostType>IPRange</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>LST_Partners</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <ListOfIPAddresses>198.51.100.5,198.51.100.6</ListOfIPAddresses><HostType>IPList</HostType>
+  </IPHost>
+  <FQDNHost transactionid="">
+    <Name>FQDN_Updates</Name><Description></Description><FQDN>updates.example.com</FQDN>
+  </FQDNHost>
+  <Services transactionid="">
+    <Name>TCP_8443</Name><Type>TCPorUDP</Type>
+    <ServiceDetails>
+      <ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>8443</DestinationPort><Protocol>TCP</Protocol></ServiceDetail>
+    </ServiceDetails>
+  </Services>
+  <Services transactionid="">
+    <Name>TCPUDP_5060</Name><Type>TCPorUDP</Type>
+    <ServiceDetails>
+      <ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>5060</DestinationPort><Protocol>TCP</Protocol></ServiceDetail>
+      <ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>5060</DestinationPort><Protocol>UDP</Protocol></ServiceDetail>
+      <ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>10000:20000</DestinationPort><Protocol>UDP</Protocol></ServiceDetail>
+    </ServiceDetails>
+  </Services>
+  <Services transactionid="">
+    <Name>IP_GRE</Name><Type>IP</Type>
+    <ServiceDetails><ServiceDetail><ProtocolName>GRE</ProtocolName></ServiceDetail></ServiceDetails>
+  </Services>
+  <Services transactionid="">
+    <Name>ICMP_Echo</Name><Type>ICMP</Type>
+    <ServiceDetails><ServiceDetail><ICMPType>Echo</ICMPType><ICMPCode>No Code</ICMPCode></ServiceDetail></ServiceDetails>
+  </Services>
+  <IPHostGroup transactionid="">
+    <Name>GRP_Servers</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <HostList><Host>SRV_Web01</Host><Host>SRV_Db01</Host></HostList>
+  </IPHostGroup>
+  <ServiceGroup transactionid="">
+    <Name>SG_Web</Name><Description></Description>
+    <ServiceList><Service>HTTP</Service><Service>HTTPS</Service><Service>TCP_8443</Service></ServiceList>
+  </ServiceGroup>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv4</IPFamily><DestinationIP>0.0.0.0</DestinationIP><Netmask>0.0.0.0</Netmask>
+    <Gateway>203.0.113.1</Gateway><Interface></Interface>
+    <Distance>0</Distance><AdministrativeDistance>1</AdministrativeDistance>
+    <Description>default</Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv4</IPFamily><DestinationIP>172.16.0.0</DestinationIP><Netmask>255.255.0.0</Netmask>
+    <Gateway>10.10.0.254</Gateway><Interface></Interface>
+    <Distance>0</Distance><AdministrativeDistance>10</AdministrativeDistance>
+    <Description>branch</Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+  <FirewallRule transactionid="">
+    <Name>LAN_to_WAN_web</Name><Description>fgt policy 1</Description>
+    <Status>Enable</Status><Position>Top</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones>
+      <DestinationZones><Zone>WAN</Zone></DestinationZones>
+      <SourceNetworks><Network>LAN_Users</Network></SourceNetworks>
+      <Services><Service>SG_Web</Service></Services>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>LAN_to_SRV</Name><Description>fgt policy 2</Description>
+    <Status>Enable</Status><Position>After</Position><PolicyType>Network</PolicyType>
+    <After><Name>LAN_to_WAN_web</Name></After>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones>
+      <DestinationZones><Zone>DMZ</Zone></DestinationZones>
+      <SourceNetworks><Network>LAN_Users</Network></SourceNetworks>
+      <DestinationNetworks><Network>GRP_Servers</Network></DestinationNetworks>
+      <Services><Service>TCP_8443</Service><Service>ICMP_Echo</Service></Services>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>Deny_rest</Name><Description>fgt policy 99 (implicit deny made explicit)</Description>
+    <Status>Enable</Status><Position>After</Position><PolicyType>Network</PolicyType>
+    <After><Name>LAN_to_SRV</Name></After>
+    <NetworkPolicy><Action>Drop</Action><LogTraffic>Enable</LogTraffic></NetworkPolicy>
+  </FirewallRule>
+  <NATRule transactionid="">
+    <Name>SNAT_LAN_to_WAN</Name><Description>fgt policy 1 nat enable</Description><IPFamily>IPv4</IPFamily>
+    <Status>Enable</Status><Position>Bottom</Position>
+    <LinkedFirewallrule>LAN_to_WAN_web</LinkedFirewallrule>
+    <OriginalSourceNetworks><Network>LAN_Users</Network></OriginalSourceNetworks>
+    <TranslatedSource>MASQ</TranslatedSource>
+    <TranslatedDestination>Original</TranslatedDestination>
+    <TranslatedService>Original</TranslatedService>
+    <HealthCheck>Disable</HealthCheck><NATMethod>0</NATMethod>
+    <OverrideInterfaceNATPolicy>Disable</OverrideInterfaceNATPolicy>
+  </NATRule>
+</Configuration>

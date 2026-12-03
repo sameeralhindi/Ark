@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC test fixture. DNAT/port-forward pattern: FirewallRule WAN->DMZ on public IP + NATRule. UserPolicy block per docs.sophos.com (not seen in a real export). -->
+<Configuration APIVersion="2105.1" IPS_CAT_VER="0">
+  <IPHost transactionid="">
+    <Name>PUB_203_0_113_20</Name><Description>VIP public</Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>203.0.113.20</IPAddress><HostType>IP</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>SRV_Web01</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.20.0.10</IPAddress><HostType>IP</HostType>
+  </IPHost>
+  <Services transactionid="">
+    <Name>TCP_8443</Name><Type>TCPorUDP</Type>
+    <ServiceDetails><ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>8443</DestinationPort><Protocol>TCP</Protocol></ServiceDetail></ServiceDetails>
+  </Services>
+  <Services transactionid="">
+    <Name>TCP_443_ext</Name><Type>TCPorUDP</Type>
+    <ServiceDetails><ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>443</DestinationPort><Protocol>TCP</Protocol></ServiceDetail></ServiceDetails>
+  </Services>
+  <FirewallRule transactionid="">
+    <Name>DNAT_web_in</Name><Description>fgt VIP web01</Description>
+    <Status>Enable</Status><Position>Top</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>WAN</Zone></SourceZones>
+      <DestinationZones><Zone>DMZ</Zone></DestinationZones>
+      <DestinationNetworks><Network>PUB_203_0_113_20</Network></DestinationNetworks>
+      <Services><Service>TCP_443_ext</Service></Services>
+    </NetworkPolicy>
+  </FirewallRule>
+  <NATRule transactionid="">
+    <Name>DNAT_web_01</Name><Description>fgt VIP web01 443 -> 8443</Description><IPFamily>IPv4</IPFamily>
+    <Status>Enable</Status><Position>Bottom</Position>
+    <LinkedFirewallrule>DNAT_web_in</LinkedFirewallrule>
+    <OriginalDestinationNetworks><Network>PUB_203_0_113_20</Network></OriginalDestinationNetworks>
+    <OriginalServices><Service>TCP_443_ext</Service></OriginalServices>
+    <InboundInterfaces><Interface>Port3</Interface></InboundInterfaces>
+    <TranslatedSource>Original</TranslatedSource>
+    <TranslatedDestination>SRV_Web01</TranslatedDestination>
+    <TranslatedService>TCP_8443</TranslatedService>
+    <HealthCheck>Disable</HealthCheck><NATMethod>0</NATMethod>
+    <OverrideInterfaceNATPolicy>Disable</OverrideInterfaceNATPolicy>
+  </NATRule>
+  <FirewallRule transactionid="">
+    <Name>VPN_users_to_LAN</Name><Description>user-based policy, identity must exist on target</Description>
+    <Status>Enable</Status><Position>After</Position><PolicyType>User</PolicyType>
+    <After><Name>DNAT_web_in</Name></After>
+    <UserPolicy>
+      <Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <MatchIdentity>Enable</MatchIdentity>
+      <Identity><Member>Open Group</Member></Identity>
+      <SourceZones><Zone>VPN</Zone></SourceZones>
+      <DestinationZones><Zone>LAN</Zone></DestinationZones>
+    </UserPolicy>
+  </FirewallRule>
+</Configuration>

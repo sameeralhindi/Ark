@@ -1,4 +1,4 @@
-"""Tests for Rewire: python test_rewire.py
+"""Tests for Wallaby: python test_wallaby.py
 Synthetic configs always run; the real sample backups in samples/ are used too when they are present (never committed)."""
 import glob, os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

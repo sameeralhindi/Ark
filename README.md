@@ -1,10 +1,10 @@
 <p align="center"><img src="logo-readme.png" width="96" alt=""></p>
 
-# Rewire
+# Wallaby
 
-**FortiGate configuration converter.** Moves a FortiGate backup to a new model (for example FortiGate 100E on FortiOS 7.0 to FortiGate 121G on 7.4) without FortiConverter.
+**Firewall migration tool.** (formerly Rewire) Moves a FortiGate backup to a new model (for example FortiGate 100E on FortiOS 7.0 to FortiGate 121G on 7.4) without FortiConverter.
 
-Runs on one Windows PC as `Rewire.exe` (its own window and a tray icon). Backups hold passwords and keys, so Rewire listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
+Runs on one Windows PC as `Wallaby.exe` (its own window and a tray icon). Backups hold passwords and keys, so Wallaby listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
 
 ## What it does
 
@@ -21,6 +21,10 @@ Hardware-only sections (`system npu`, `physical-switch`, `storage`, `log disk se
 
 FortiOS changes handled between versions include the `timezone` index becoming a name (7.4.2), `ssh-*-algo` moving to `system ssh-config` (7.4.4), `dlp-sensor` becoming `dlp-profile` (7.2), `log-invalid-packet` becoming `extended-log`, HA `upgrade-mode`, and SSL VPN tunnel mode removal (7.6.3). Any other `set` line that Fortinet's own schema says the new firmware dropped is removed and reported (`schema/fortios_schema.json`, generated from Fortinet's Ansible collection by `tools/make_schema.py`).
 
+## Sanitize (share a config safely)
+
+The shield button makes a copy of a FortiGate, Cisco ASA or Sophos config that is safe to send: passwords, hashes, pre-shared keys, certificates, keys and SNMP communities removed; IP addresses scrambled consistently (subnets stay subnets, private stays private, so the copy still converts the same way); hostname, user names, e-mails, serials, comments and any customer words you type replaced. Nothing is stored; the copy is only downloaded.
+
 ## Use
 
 1. On the old FortiGate: System > Configuration > Backup (unencrypted). Drop the file on the left.
@@ -31,11 +35,11 @@ FortiOS changes handled between versions include the `timezone` index becoming a
 ## Build and test
 
 ```
-python test_rewire.py
+python test_wallaby.py
 build.bat
 ```
 
-`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs the tests and writes `dist\Rewire.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py` and open http://localhost:8920.
+`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs the tests and writes `dist\Wallaby.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py` and open http://localhost:8920.
 
 Real customer backups go in `samples\` (ignored by git); the tests use them when they are present.
 
@@ -44,7 +48,7 @@ Real customer backups go in `samples\` (ignored by git); the tests use them when
 - A converted config is not supported by Fortinet. Test it on the new box before it goes into service.
 - Encrypted secrets are copied unchanged. They load on another FortiGate when private-data-encryption is off; test an admin login before moving cables.
 - Multi-VDOM backups are converted, but check each VDOM afterwards; the CLI script output covers single-VDOM backups.
-- Time zone names other than Riyadh (index 38) are best matches; Rewire asks you to check them.
+- Time zone names other than Riyadh (index 38) are best matches; Wallaby asks you to check them.
 - Fortinet to Sophos is planned next.
 
 Created by Sameer Alhindi. Not affiliated with Fortinet; FortiGate and FortiOS are trademarks of Fortinet, Inc.

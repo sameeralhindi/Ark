@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC test fixture (not a real export). Interfaces are OFF on purpose (as Sophos's own tool does). Element names from Sophos migrate.pl templates + API docs. -->
+<Configuration APIVersion="2105.1" IPS_CAT_VER="0">
+  <Interface transactionid="">
+    <Hardware>Port2</Hardware><Name>Port2</Name><InterfaceStatus>OFF</InterfaceStatus>
+    <NetworkZone>LAN</NetworkZone>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>Static</IPv4Assignment>
+    <IPAddress>10.10.0.1</IPAddress><Netmask>255.255.0.0</Netmask>
+    <IPv6Configuration>Disable</IPv6Configuration><IPv6Assignment>Static</IPv6Assignment>
+    <InterfaceSpeed>Auto Negotiate</InterfaceSpeed><AutoNegotiation>Enable</AutoNegotiation>
+    <FEC>Off</FEC><BreakoutMembers>0</BreakoutMembers><BreakoutSource></BreakoutSource>
+    <MTU>1500</MTU><MSS><OverrideMSS>Disable</OverrideMSS><MSSValue>1460</MSSValue></MSS>
+    <Status>Disabled</Status><MACAddress>Default</MACAddress>
+  </Interface>
+  <Interface transactionid="">
+    <Hardware>Port3</Hardware><Name>Port3</Name><InterfaceStatus>OFF</InterfaceStatus>
+    <NetworkZone>WAN</NetworkZone>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>DHCP</IPv4Assignment>
+    <IPv6Configuration>Disable</IPv6Configuration><IPv6Assignment>Static</IPv6Assignment>
+    <InterfaceSpeed>Auto Negotiate</InterfaceSpeed><AutoNegotiation>Enable</AutoNegotiation>
+    <FEC>Off</FEC><BreakoutMembers>0</BreakoutMembers><BreakoutSource></BreakoutSource>
+    <MTU>1500</MTU><MSS><OverrideMSS>Disable</OverrideMSS><MSSValue>1460</MSSValue></MSS>
+    <Status>Disabled</Status><MACAddress>Default</MACAddress>
+  </Interface>
+  <VLAN transactionid="">
+    <Zone>DMZ</Zone><Interface>Port2</Interface><Hardware>Port2.120</Hardware><Name>Port2.120</Name>
+    <InterfaceStatus>OFF</InterfaceStatus><VLANID>120</VLANID>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>Static</IPv4Assignment>
+    <IPAddress>10.20.0.1</IPAddress><Netmask>255.255.255.0</Netmask>
+    <IPv6Configuration>Disable</IPv6Configuration><IPv6Assignment>Static</IPv6Assignment>
+    <Status>Disabled</Status>
+  </VLAN>
+  <Alias transactionid="">
+    <Interface>Port2</Interface><Name>Port2:1</Name><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.10.1.1</IPAddress><Netmask>255.255.255.0</Netmask>
+  </Alias>
+  <IPHost transactionid="">
+    <Name>HQ_LAN</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>192.168.100.0</IPAddress><Subnet>255.255.255.0</Subnet><HostType>Network</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>LAN_Users</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.10.0.0</IPAddress><Subnet>255.255.0.0</Subnet><HostType>Network</HostType>
+  </IPHost>
+  <VPNProfile transactionid="">
+    <Name>P_to_HQ</Name><Description>from fgt phase1/2</Description>
+    <KeyingMethod>Automatic</KeyingMethod><AllowReKeying>Enable</AllowReKeying>
+    <KeyNegotiationTries>5</KeyNegotiationTries><AuthenticationMode>MainMode</AuthenticationMode>
+    <PassDataInCompressedFormat>Disable</PassDataInCompressedFormat>
+    <Phase1>
+      <EncryptionAlgorithm1>AES256</EncryptionAlgorithm1><AuthenticationAlgorithm1>SHA2_256</AuthenticationAlgorithm1>
+      <EncryptionAlgorithm2></EncryptionAlgorithm2><AuthenticationAlgorithm2></AuthenticationAlgorithm2>
+      <EncryptionAlgorithm3></EncryptionAlgorithm3><AuthenticationAlgorithm3></AuthenticationAlgorithm3>
+      <SupportedDHGroups><DHGroup>14(DH2048)</DHGroup></SupportedDHGroups>
+      <KeyLife>28800</KeyLife><ReKeyMargin>90 </ReKeyMargin><RandomizeRe-KeyingMarginBy>100</RandomizeRe-KeyingMarginBy>
+      <DeadPeerDetection>Enable</DeadPeerDetection><CheckPeerAfterEvery>30</CheckPeerAfterEvery><WaitForResponseUpto>120</WaitForResponseUpto>
+      <ActionWhenPeerUnreachable>Disconnect</ActionWhenPeerUnreachable>
+    </Phase1>
+    <Phase2>
+      <EncryptionAlgorithm1>AES256</EncryptionAlgorithm1><AuthenticationAlgorithm1>SHA2_256</AuthenticationAlgorithm1>
+      <EncryptionAlgorithm2></EncryptionAlgorithm2><AuthenticationAlgorithm2></AuthenticationAlgorithm2>
+      <EncryptionAlgorithm3></EncryptionAlgorithm3><AuthenticationAlgorithm3></AuthenticationAlgorithm3>
+      <PFSGroup>14(DH2048)</PFSGroup><KeyLife>3600</KeyLife>
+    </Phase2>
+    <sha2_96_truncate>no</sha2_96_truncate><keyexchange>ikev2</keyexchange>
+  </VPNProfile>
+  <VPNIPSecConnection transactionid="">
+    <Configuration>
+      <Name>to_HQ</Name><Description>placeholder PSK, re-enter</Description>
+      <ConnectionType>SiteToSite</ConnectionType><Policy>P_to_HQ</Policy>
+      <ActionOnVPNRestart>RespondOnly</ActionOnVPNRestart><AuthenticationType>PresharedKey</AuthenticationType>
+      <SubnetFamily>IPv4</SubnetFamily><EndpointFamily>IPv4</EndpointFamily>
+      <LocalWANPort>Port3</LocalWANPort><AliasLocalWANPort></AliasLocalWANPort>
+      <RemoteHost>203.0.113.50</RemoteHost><NATedLAN/>
+      <LocalIDType>IP Address</LocalIDType><LocalID></LocalID>
+      <RemoteNetwork><Network>HQ_LAN</Network></RemoteNetwork>
+      <RemoteIDType>IP Address</RemoteIDType><RemoteID></RemoteID>
+      <UserAuthenticationMode>Disable</UserAuthenticationMode>
+      <AllowedUser><User/></AllowedUser>
+      <Protocol>ALL</Protocol><LocalPort/><RemotePort/><DisconnectOnIdleInterval/>
+      <Status>Inactive</Status>
+      <PresharedKey>CHANGE_ME_12345</PresharedKey>
+      <Username/><Password/>
+      <LocalSubnet>LAN_Users</LocalSubnet>
+    </Configuration>
+  </VPNIPSecConnection>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv4</IPFamily><DestinationIP>192.168.200.0</DestinationIP><Netmask>255.255.255.0</Netmask>
+    <Gateway/><Interface>Port2.120</Interface>
+    <Distance>0</Distance><AdministrativeDistance>5</AdministrativeDistance>
+    <Description>interface route</Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+</Configuration>

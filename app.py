@@ -1,19 +1,19 @@
-"""Rewire - FortiGate config converter (stdlib only).
+"""Wallaby - FortiGate config converter (stdlib only).
 Run: python app.py [port]   then open http://localhost:8920 (only this PC can reach it).
-Built into Rewire.exe by build.bat (launcher.py adds the app window and the tray icon).
+Built into Wallaby.exe by build.bat (launcher.py adds the app window and the tray icon).
 Config files hold passwords and keys: they are kept in memory only, never written to disk, never sent anywhere.
 """
 import json, os, re, secrets, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import convert, report
+import convert, report, sanitize
 
-APP = "Rewire"
-VERSION = "2026.12.03.01"     # bump on every release (date + number); a newer exe replaces an older running copy
+APP = "Wallaby"
+VERSION = "2026.12.03.02"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
-QUIT_KEY_FILE = os.path.join(HERE, ".rewire-key")    # only a copy started from this folder may stop this one
+QUIT_KEY_FILE = os.path.join(HERE, ".wallaby-key")    # only a copy started from this folder may stop this one
 MAX_UPLOAD = 60 * 1024 * 1024
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -142,7 +142,7 @@ class H(BaseHTTPRequestHandler):
         self.send({"error": "not found"}, 404)
 
     def do_POST(self):
-        if not self.local() or self.headers.get("Sec-Fetch-Site") == "cross-site" or self.headers.get("X-Rewire") != "1":
+        if not self.local() or self.headers.get("Sec-Fetch-Site") == "cross-site" or self.headers.get("X-Wallaby") != "1":
             return self.send({"error": "refused"}, 403)
         u = urlparse(self.path)
         try:
@@ -186,6 +186,19 @@ class H(BaseHTTPRequestHandler):
             if STATE["src"] is not None:
                 out["ports"] = ports_payload()
             return self.send(out)
+        if u.path == "/api/sanitize":                  # nothing is kept: the clean copy goes straight back to the page
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if data[257:262] == b"ustar":              # Sophos export .tar: clean its Entities.xml
+                data = sanitize.sophos_xml_from_tar(data) or b""
+                if not data:
+                    raise ValueError("No Entities.xml inside that .tar file.")
+                name = re.sub(r"\.tar$", "", name, flags=re.I) + " Entities.xml"
+            words = [w for w in re.split(r"[,;\n]", q.get("words", "")) if w.strip()][:50]
+            text, vendor, stats = sanitize.sanitize(decode(data), "", ips=q.get("pub") != "0", private_ips=q.get("priv") != "0",
+                                                    names=q.get("names") != "0", comments=q.get("comments") != "0", words=words)
+            base, dot, ext = name.rpartition(".")
+            return self.send({"text": text, "vendor": vendor, "stats": stats,
+                              "name": (f"{base} (sanitized).{ext}" if dot else f"{name} (sanitized).txt")})
         if u.path == "/api/clear":
             STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None)
             return self.send({"ok": True})

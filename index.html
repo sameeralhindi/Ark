@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rewire</title>
+<title>Wallaby</title>
 <link rel="icon" href="/logo.svg">
 <style>
 :root{--bg:#f3f5f8;--pane:#fff;--line:#c9d3e0;--line2:#e3e8ef;--band:#f6f8fb;--fg:#1a2433;--mute:#677489;--acc:#0e7490;--acc2:#e0f2f7;
@@ -104,12 +104,13 @@ footer{max-width:1440px;margin:0 auto;padding:10px 22px 20px;color:var(--mute);f
  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></symbol>
  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17v.5"/></symbol>
  <symbol id="i-print" viewBox="0 0 24 24"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="1"/><path d="M7 14h10v6H7z"/></symbol>
+ <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></symbol>
  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></symbol>
  <symbol id="i-where" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
 </defs></svg>
 <header class="noprint">
- <div class="logo" onclick="go('home')" title="Home"><img src="/logo.svg" alt=""><div>Rewire<small>FortiGate config converter</small></div></div>
+ <div class="logo" onclick="go('home')" title="Home"><img src="/logo.svg" alt=""><div>Wallaby<small>Firewall migration tool</small></div></div>
  <div class="navbtns">
   <button title="Home" onclick="go('home')"><svg class="ic"><use href="#i-home"/></svg></button>
   <button title="Back (Alt+Left)" onclick="history.back()"><svg class="ic"><use href="#i-back"/></svg></button>
@@ -118,12 +119,13 @@ footer{max-width:1440px;margin:0 auto;padding:10px 22px 20px;color:var(--mute);f
  </div>
  <nav class="steps" id="steps"></nav>
  <input class="hsearch" id="q" placeholder="Search this page  (Ctrl+F)" autocomplete="off">
- <button class="hbtn" title="How to use Rewire" onclick="helpBox()"><svg class="ic"><use href="#i-help"/></svg></button>
+ <button class="hbtn" title="Make a safe copy of a config to share (removes passwords, keys, real IPs and names)" onclick="go('sanitize')" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-shield"/></svg><span class="small">Sanitize</span></button>
+ <button class="hbtn" title="How to use Wallaby" onclick="helpBox()"><svg class="ic"><use href="#i-help"/></svg></button>
  <button class="hbtn" id="theme" title="Switch light / dark"><svg class="ic"><use href="#i-moon"/></svg></button>
  <button class="hbtn" title="About" onclick="about()"><svg class="ic"><use href="#i-info"/></svg></button>
 </header>
 <main id="view"></main>
-<footer class="noprint"><span>Rewire <span id="ver"></span></span><span class="sp"></span><span>Files stay on this PC: nothing is saved to disk or sent anywhere.</span></footer>
+<footer class="noprint"><span>Wallaby <span id="ver"></span></span><span class="sp"></span><span>Files stay on this PC: nothing is saved to disk or sent anywhere.</span></footer>
 <div id="ctx" role="menu"></div><div id="toast" role="status"></div><div id="busy"><div id="busymsg">Working...</div></div>
 <dialog id="dlg"></dialog>
 <input type="file" id="pick" accept=".conf,.txt,.cfg" hidden>
@@ -137,15 +139,15 @@ const natkey = s => String(s).split(/(\d+)/).map(x => /^\d+$/.test(x) ? x.padSta
 const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source", res: null, ack: false, ver: ""};
 let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
 
-function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("rewire." + k) || "null"); localStorage.setItem("rewire." + k, JSON.stringify(v)); } catch (e) { return null; } }
+function store(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem("wallaby." + k) || "null"); localStorage.setItem("wallaby." + k, JSON.stringify(v)); } catch (e) { return null; } }
 function toast(msg, bad) { const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "#b91c1c" : "#1f2937"; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", bad ? 6000 : 2600); }
 function busy(on, msg) { $("#busymsg").textContent = msg || "Working..."; $("#busy").style.display = on ? "grid" : "none"; }
 async function api(path, body, raw, name) {
-  const h = {"X-Rewire": "1"};
+  const h = {"X-Wallaby": "1"};
   if (name) h["X-Name"] = encodeURIComponent(name).slice(0, 190);
   if (!raw) h["Content-Type"] = "application/json";
   const r = await fetch(path, {method: "POST", headers: h, body: raw ? body : JSON.stringify(body || {})});
-  const j = await r.json().catch(() => ({error: "No answer from Rewire. Is it still running?"}));
+  const j = await r.json().catch(() => ({error: "No answer from Wallaby. Is it still running?"}));
   if (!r.ok || j.error) throw new Error(j.error || r.statusText);
   return j;
 }
@@ -163,7 +165,7 @@ applyTheme(store("theme") || "light");
 /* ---------- routing: every screen has its own address, so Back / Forward work ---------- */
 const STEPS = [["home", "Files"], ["summary", "Summary"], ["map", "Map ports"], ["review", "Review"], ["export", "Export"]];
 function canGo(v) {
-  if (v === "home") return true;
+  if (v === "home" || v === "sanitize") return true;
   if (v === "summary") return !!S.sum;
   if (v === "map") return !!(S.sum && S.tgt);
   return !!S.res;
@@ -183,7 +185,7 @@ function steps() {
 }
 function render() {
   steps(); closeMenus();
-  const f = {home, summary, map: mapView, review, export: exportView}[VIEW] || home;
+  const f = {home, summary, map: mapView, review, export: exportView, sanitize: sanitizeView}[VIEW] || home;
   $("#view").innerHTML = f(); after();
 }
 let AFTER = [];
@@ -195,7 +197,7 @@ function home() {
   const s = S.sum, t = S.tgt;
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
   return `<h1>Move a FortiGate configuration to a new model</h1>
-  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Rewire maps the ports, rewrites every policy,
+  <p class="mute" style="margin:0 0 16px">Load the old box's backup and a backup of the new box. Wallaby maps the ports, rewrites every policy,
   route and VPN that uses them, and gives you a ready file to restore plus clean CLI scripts to paste.</p>
   <div class="grid2">
    <div class="card"><h3>1 &middot; Old FortiGate (the one being replaced)</h3>
@@ -206,7 +208,7 @@ function home() {
    </div>
    <div class="card"><h3>2 &middot; New FortiGate (factory or baseline backup)</h3>
     <div class="drop ${t ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load the new FortiGate backup">
-     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Rewire the new model, its ports and its firmware.</span>`}
+     ${t ? tgtCard(t) : `<b>${ic("up")} Drop the new box's backup here</b><span class="mute small">Power up the new FortiGate, back it up once (System &gt; Configuration &gt; Backup) and load that file. It tells Wallaby the new model, its ports and its firmware.</span>`}
     </div>
     ${t ? `<div class="row" style="margin-top:10px"><button class="pri" ${s ? "" : "disabled"} onclick="go('map')">Map the ports</button><span class="sp"></span><button class="sm" onclick="pickFile('target')">Load another</button></div>` : ""}
    </div>
@@ -217,7 +219,10 @@ function home() {
    <li><b>A full config file</b> for the new model, ready for System &gt; Configuration &gt; Restore.</li>
    <li><b>Clean CLI scripts</b> section by section (no uuid lines, nothing the new box already has), to paste instead.</li>
    <li><b>A review</b> of anything that needs your attention before you load it, and a printable migration report.</li></ul></div>` : ""}
-  ${s && t ? `<div class="help">Both files are loaded. Next: <a href="#map">map the ports</a>.</div>` : ""}`;
+  ${s && t ? `<div class="help">Both files are loaded. Next: <a href="#map">map the ports</a>.</div>` : ""}
+  <div class="card row"><svg class="ic" style="width:28px;height:28px;color:var(--acc)"><use href="#i-shield"/></svg>
+   <div class="sp"><b>Need to send a config to someone?</b><div class="mute small">Sanitize makes a safe copy: passwords, keys and certificates removed, IP addresses scrambled consistently, names and comments replaced. FortiGate, Cisco ASA and Sophos files.</div></div>
+   <button onclick="go('sanitize')">Sanitize a file</button></div>`;
 }
 function devCard(s, src) {
   const c = s.counts;
@@ -323,7 +328,7 @@ function sOverview() {
    <span>File size</span><span class="num" style="color:inherit">${s.lines.toLocaleString()} lines</span></div></div>
    <div class="card"><h3>Ports in use</h3>${table("ov-if", [{k: "name", l: "Port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"}, {k: "alias", l: "Alias"}, {k: "role", l: "Role"}, {k: "refs", l: "Used by", cls: "num"}],
      s.interfaces.filter(i => i.ip || i.refs > 1 || i.type !== "physical" && i.type !== "tunnel"), {empty: "No configured interfaces."})}</div></div>
-  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Rewire copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
+  <div class="card"><h3>Encrypted secrets in this file</h3><p class="mute small" style="margin:0 0 6px">${s.secrets.length} values are stored encrypted (admin and user passwords, VPN keys, certificate keys). Wallaby copies them unchanged; they load on another FortiGate when private-data-encryption is off. Test an admin login on the new box before moving cables.</p>
    ${s.secrets.length ? `<div class="small">${[...new Set(s.secrets.map(x => x.where))].slice(0, 60).map(w => `<span class="chip">${esc(w)}</span>`).join(" ")}</div>` : ""}</div>`;
 }
 function sIfaces() {
@@ -499,7 +504,7 @@ function ddOpen(btn) {
 function sameNames() { const n = new Set(S.tgt.ports.map(p => p.name)); for (const k in S.map) S.map[k] = n.has(k) ? k : ""; store(mapKey(), S.map); S.res = null; render(); }
 function clearMap() { for (const k in S.map) S.map[k] = ""; store(mapKey(), S.map); S.res = null; render(); }
 function saveMap() {
-  const blob = new Blob([JSON.stringify({rewire: 1, from: S.sum.model, to: S.tgt.model, hostname: S.host, map: S.map}, null, 2)], {type: "application/json"});
+  const blob = new Blob([JSON.stringify({wallaby: 1, from: S.sum.model, to: S.tgt.model, hostname: S.host, map: S.map}, null, 2)], {type: "application/json"});
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `mapping ${S.sum.model} to ${S.tgt.model}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 function loadMap() {
@@ -511,7 +516,7 @@ function loadMap() {
       for (const k in m) if (k in S.map && (m[k] === "" || names.has(m[k]))) { S.map[k] = m[k]; n++; }
       if (j.hostname) S.host = j.hostname;
       store(mapKey(), S.map); S.res = null; toast(`Mapping loaded (${n} ports)`); render();
-    } catch (e) { toast("That is not a Rewire mapping file.", true); }
+    } catch (e) { toast("That is not a Wallaby mapping file.", true); }
   };
   p.click();
 }
@@ -593,6 +598,54 @@ function copySec(id) { const c = S.res.cli.find(x => x.id === id); copy(c.text, 
 function copyAll() { const c = selected(); if (!c.length) return toast("No sections selected", true); copy(c.map(x => `# ---- ${x.title}\n${x.text}`).join("\n"), c.length + " sections"); }
 function dlCli() { download("cli", "ids=" + encodeURIComponent(selected().map(c => c.id).join(","))); }
 
+/* ---------- sanitize ---------- */
+const SAN = {res: null, file: null, opts: store("sanOpts") || {pub: true, priv: true, names: true, comments: true, words: ""}};
+function sanitizeView() {
+  const o = SAN.opts, r = SAN.res;
+  later(() => wireSanDrop());
+  const ck = (k, l, d) => `<label style="display:flex;gap:9px;align-items:flex-start;margin:7px 0;cursor:pointer"><input type="checkbox" ${o[k] ? "checked" : ""} onchange="SAN.opts.${k}=this.checked;store('sanOpts',SAN.opts)" style="margin-top:3px"><span><b>${l}</b><br><span class="mute small">${d}</span></span></label>`;
+  return `<div class="row" style="margin-bottom:6px"><h1 style="margin:0">Sanitize a configuration</h1><span class="tag n">FortiGate &middot; Cisco ASA &middot; Sophos</span></div>
+  <p class="mute" style="margin:0 0 14px">Makes a copy that is safe to send to someone else, for example to test a migration. The original file is not changed and nothing is kept or sent anywhere: the clean copy is only downloaded to this PC.</p>
+  <div class="grid2"><div class="card"><h3>1 &middot; The file</h3>
+    <div class="drop ${SAN.file ? "loaded" : ""}" id="dsan" tabindex="0" role="button" aria-label="Choose the file to sanitize">
+     ${SAN.file ? `<b>${esc(SAN.file.name)}</b><span class="mute small">${(SAN.file.size / 1024).toFixed(0)} KB &middot; click to choose another</span>` : `<b>${ic("up")} Drop a config here</b><span class="mute small">FortiGate backup (.conf), Cisco ASA running-config (.txt / .cfg), Sophos export (.tar or Entities.xml)</span>`}</div>
+    <h3 style="margin-top:16px">2 &middot; Customer words to hide</h3>
+    <textarea id="sanw" rows="3" style="width:100%" placeholder="Customer name, site codes, domain words... one per line or comma separated" oninput="SAN.opts.words=this.value;store('sanOpts',SAN.opts)">${esc(o.words)}</textarea>
+    <p class="mute small" style="margin:4px 0 0">Each word is replaced with CUSTOMER everywhere in the file (any case).</p></div>
+   <div class="card"><h3>3 &middot; What to replace</h3>
+    <div class="help" style="margin-bottom:6px">Always removed: passwords and password hashes, VPN pre-shared keys, certificates and private keys, SNMP communities, RADIUS / TACACS / routing keys.</div>
+    ${ck("pub", "Scramble public IP addresses", "Each real address always becomes the same fake one, and subnets stay subnets, so the file still converts the same way.")}
+    ${ck("priv", "Scramble private IP addresses", "10.x stays 10.x, 192.168.x stays 192.168.x; the middle numbers change.")}
+    ${ck("names", "Replace hostname, user names, e-mail addresses and serial numbers", "")}
+    ${ck("comments", "Replace comments and descriptions", "Comments often name people, customers and places.")}
+    <button class="pri" style="width:100%;margin-top:8px" ${SAN.file ? "" : "disabled"} onclick="runSanitize()">${ic("shield")} Make a safe copy</button></div></div>
+  ${r ? `<div class="card"><div class="row"><h2 style="margin:0">Safe copy ready</h2><span class="tag ok">${esc(r.vendor === "asa" ? "Cisco ASA" : r.vendor === "sophos" ? "Sophos Firewall" : "FortiGate")}</span><span class="sp"></span>
+     <button class="pri" onclick="saveSan()">${ic("dl")} Download ${esc(r.name)}</button></div>
+    <div class="kpis" style="margin:12px 0">${[["secrets", "secrets removed"], ["certificates", "certificates / keys removed"], ["ips", "IP addresses scrambled"], ["names", "names replaced"], ["emails", "e-mail addresses"], ["comments", "comments replaced"], ["words", "customer words"], ["serials", "serial numbers"]]
+      .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${r.stats[k] || 0}</b><span>${l}</span></div>`).join("")}</div>
+    <p class="mute small">Look through the preview before you send it. Anything still sensitive? Add the word in step 2 and make the copy again.</p>
+    <pre style="max-height:420px;overflow:auto;background:var(--code);border:1px solid var(--line);padding:10px;font-size:12px;margin:0">${esc(r.text.slice(0, 60000))}${r.text.length > 60000 ? "\n..." : ""}</pre></div>` : ""}`;
+}
+function wireSanDrop() {
+  const d = $("#dsan"); if (!d) return;
+  const pick = () => { const p = $("#pick"); p.value = ""; p.accept = ".conf,.txt,.cfg,.xml,.tar"; p.onchange = () => { if (p.files[0]) { SAN.file = p.files[0]; SAN.res = null; render(); } p.accept = ".conf,.txt,.cfg"; }; p.click(); };
+  d.onclick = pick; d.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } };
+  d.ondragover = e => { e.preventDefault(); d.classList.add("over"); }; d.ondragleave = () => d.classList.remove("over");
+  d.ondrop = e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) { SAN.file = f; SAN.res = null; render(); } };
+}
+async function runSanitize() {
+  const o = SAN.opts;
+  const q = new URLSearchParams({pub: o.pub ? 1 : 0, priv: o.priv ? 1 : 0, names: o.names ? 1 : 0, comments: o.comments ? 1 : 0, words: o.words || ""});
+  busy(true, "Making a safe copy...");
+  try { SAN.res = await api("/api/sanitize?" + q, await SAN.file.arrayBuffer(), true, SAN.file.name); render(); toast("Safe copy ready: check it, then download"); }
+  catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function saveSan() {
+  const r = SAN.res, blob = new Blob([r.text], {type: "text/plain"});
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = r.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}
+
 /* ---------- right-click menus ---------- */
 function closeMenus() { $("#ctx").style.display = "none"; if (DD) { DD.remove(); DD = null; } }
 document.addEventListener("mousedown", e => { if (!e.target.closest("#ctx,.pop")) closeMenus(); });
@@ -635,13 +688,13 @@ document.addEventListener("contextmenu", e => {
 /* ---------- dialogs ---------- */
 function dialog(html) { const d = $("#dlg"); d.innerHTML = html + `<div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" onclick="this.closest('dialog').close()">Close</button></div>`; d.showModal(); }
 function about() {
-  dialog(`<div class="row"><img src="/logo.svg" alt="" style="width:52px;height:52px"><div><h2 style="margin:0">Rewire</h2><div class="mute">FortiGate configuration converter</div></div></div>
+  dialog(`<div class="row"><img src="/logo.svg" alt="" style="width:52px;height:52px"><div><h2 style="margin:0">Wallaby</h2><div class="mute">FortiGate configuration converter</div></div></div>
   <p class="small">Version <b class="num">${esc(S.ver)}</b><br>Created by Sameer Alhindi.</p>
   <p class="small mute">Reads FortiGate backups, maps ports between models and writes a restorable config file and clean CLI scripts. Runs only on this PC: files are held in memory while it runs and are never saved or sent anywhere.</p>
   <p class="small mute">Not made by or affiliated with Fortinet. FortiGate and FortiOS are trademarks of Fortinet, Inc. Always test a converted configuration before putting it in service.</p>`);
 }
 function helpBox() {
-  dialog(`<h2>How to use Rewire</h2><ol class="small" style="padding-left:18px;line-height:1.7">
+  dialog(`<h2>How to use Wallaby</h2><ol class="small" style="padding-left:18px;line-height:1.7">
   <li><b>Old backup.</b> On the old FortiGate: System &gt; Configuration &gt; Backup, unencrypted. Drop the file on the left box. The <b>Summary</b> opens; export it to Excel if you only need the documentation.</li>
   <li><b>New box backup.</b> Power up the new FortiGate (factory default or your baseline), back it up once, drop that file on the right box.</li>
   <li><b>Map the ports.</b> For each old port, choose the new port. Same names are filled in for you. Unused ports can be left out.</li>
