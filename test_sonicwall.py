@@ -569,5 +569,95 @@ class TestSweepFindings(unittest.TestCase):
         self.assertIn("# Warning: address #Port2: renamed #Port2 to _Port2", out["files"][0]["content"])
 
 
+# =====================================================================================================================
+def _src(vendor, name):
+    """A fixture read by its own vendor module (None when that module is not importable: other agents edit them)."""
+    try:
+        mod = __import__({"fortigate": "fortigate_ir"}.get(vendor, vendor))
+    except Exception:
+        return None
+    text = load(os.path.join(HERE, "fixtures", vendor, name)).decode("utf-8")
+    return mod.read(text, name) if vendor == "asa" else mod.read(text)
+
+
+def _props(lst, ph):
+    import fortigate_ir
+    return [fortigate_ir._prop(x, ph) for x in lst]
+
+
+class TestIPsec(unittest.TestCase):
+    def tunnel(self, m, name, ifmap=None, **kw):
+        v = next(x for x in m["vpns"] if x["name"] == name)
+        out, txt = write(m, ifmap or {v["interface"]: {"port": "X1", "zone": "WAN"}}, **kw)
+        return v, out, txt, led(out["ledger"])
+
+    def test_fixture_tunnels_written_and_read_back(self):
+        for vendor, f, name in (("fortigate", "extra/lab-waf-ipsec-hq.conf", "Site1-to-Site2"),
+                                ("asa", "asa922-lab-main.cfg", "outside_map-1"),
+                                ("paloalto", "panos-synthetic-11.1.xml", "to-branch"),
+                                ("huawei", "usg6650-synthetic-full.cfg", "map1")):
+            m = _src(vendor, f)
+            if m is None:
+                continue
+            with self.subTest(f=f):
+                v, out, txt, rows = self.tunnel(m, name, vpn_keys={name: "Key-123!x"})
+                self.assertIn(rows[("vpn", name)]["status"], ("converted", "changed", "partial"))
+                self.assertEqual(out["vpn_keys"], [name])
+                self.assertEqual(sonicwall.check(txt, ["X1 IP"]), [])
+                block = re.search(r"^vpn policy site-to-site \S+\n((?:    .*\n)+)", txt, re.M).group(1)
+                self.assertIn("    enable\n", block)
+                self.assertIn("shared-secret Key-123!x\n", block)
+                back = sonicwall.read(txt)
+                b = next(x for x in back["vpns"] if x["name"] == name)
+                self.assertEqual((b["interface"], b["peer"], b["ike"], b["psk"]), ("X1", v["peer"], v["ike"], True))
+                for k in (1, 2):                                                     # SonicOS: the first it takes
+                    self.assertEqual(_props(b[f"p{k}"], k), [next(x for x in _props(v[f"p{k}"], k) if x)])
+                self.assertEqual(b["dh"], [re.match(r"\d+", v["dh"][0]).group()] if v["dh"] else ["14"])
+                for side in ("local", "remote"):
+                    self.assertEqual(set(sonicwall._vpn_nets(back, b[side])), set(sonicwall._vpn_nets(m, v[side])), side)
+                self.assertEqual(b.get("pfs", ""), v.get("pfs", ""))
+
+    def test_no_key_random_secret_disabled_and_refusals(self):
+        m = _src("paloalto", "panos-synthetic-11.1.xml")
+        ifmap = {"ethernet1/1": {"port": "X1", "zone": "WAN"}, "ae1": {"port": "X2", "zone": "DMZ"}}
+        v, out, txt, rows = self.tunnel(m, "to-branch", ifmap)
+        self.assertEqual((rows[("vpn", "to-branch")]["status"], out["vpn_keys"]), ("partial", []))
+        self.assertIn("RANDOM shared secret", rows[("vpn", "to-branch")]["reason"])
+        self.assertRegex(txt, r"vpn policy site-to-site to-branch\n    no enable\n")
+        self.assertIn("# Error: vpn to-branch: RANDOM shared secret", txt)
+        self.assertRegex(txt, r'address-object ipv4 "to-branch remote"\n    network 10\.50\.0\.0 255\.255\.255\.0\n    zone VPN\n')
+        self.assertIn("    proposal ipsec encryption aes-gcm16-256\n    no proposal ipsec perfect-forward-secrecy\n", txt)
+        self.assertEqual(rows[("route", "10.50.0.0/24 via - on to-branch")]["status"], "converted")   # the policy routes it
+        self.assertRegex(txt, r"access-rule ipv4 from DMZ to VPN action allow")                # PAN-OS zone vpn (tunnel)
+        m = _src("fortigate", "fgt72-hq-vdom.conf")
+        _, out, txt, rows = self.tunnel(m, "VPN-DC", vpn_keys={"VPN-DC": "Key-1234"})
+        self.assertEqual(rows[("vpn", "VPN-DC")]["status"], "unsupported")               # GCM in IKE: phase 2 only on SonicOS
+        self.assertEqual((rows[("vpn", "ADVPN-WAN1")]["status"], out["vpn_keys"]), ("manual", []))
+        self.assertNotIn("vpn policy", txt)
+
+    def test_mapping_limits(self):
+        m = base()
+        t = {"interface": "wan1", "peer": "198.51.100.9", "ike": 1, "mode": "aggressive", "p1": ["aes256-sha256", "3des-sha1"],
+             "p2": ["aes256-sha256"], "dh": ["15", "14"], "local": ["net1"], "remote": ["10.99.0.0/24", "10.98.0.0/24"],
+             "psk": True, "comment": "", "pfs": "16", "life1": 50}
+        m["vpns"] = [dict(t, name="agg"), dict(t, name="bad", dh=["15"]), dict(t, name="off", comment="disabled on the source")]
+        out, txt = write(m, BIFMAP, vpn_keys={"agg": "has space", "off": "Key-1234"})
+        rows = led(out["ledger"])
+        self.assertEqual([rows[("vpn", n)]["status"] for n in ("agg", "bad", "off")], ["partial", "unsupported", "partial"])
+        why = rows[("vpn", "agg")]["reason"]
+        for s in ("RANDOM shared secret", "PFS group 16 is not a SonicOS group", "14 written, 15 left out",
+                  "aes-256 sha-256 written, 1 other(s) left out"):
+            self.assertIn(s, why)
+        self.assertIn("disabled on the source: written disabled", rows[("vpn", "off")]["reason"])
+        self.assertIn("typed key holds a space", msgs(out["notes"], "warn"))
+        agg = txt.split("vpn policy site-to-site agg\n")[1].split("\n    exit\n")[0] + "\n    exit\n"
+        for s in ("no enable", "proposal ike exchange aggressive", "proposal ike dh-group 14", "proposal ike lifetime 28800",
+                  'network remote group "agg remote"', "bound-to interface X1"):
+            self.assertIn("    " + s + "\n", agg)
+        self.assertRegex(txt, r"vpn policy site-to-site off\n    no enable\n")
+        self.assertEqual(out["vpn_keys"], ["off"])
+        self.assertEqual(sonicwall.check(txt), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

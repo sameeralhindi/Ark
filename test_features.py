@@ -1,6 +1,6 @@
 """Tests for the official-tool features (names, analyze, support, ledger, reports, endpoints): python test_features.py
 Uses fixtures/ always and the real backups in samples/ when present. Never prints file content, keys or ENC values."""
-import copy, datetime, glob, http.client, io, json, os, sys, threading, unittest, zipfile
+import base64, copy, csv, datetime, glob, http.client, io, json, os, sys, threading, unittest, zipfile
 from http.server import ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -191,7 +191,8 @@ class Support(unittest.TestCase):
         self.assertEqual(set(support.PAIRS), {(s, t) for s in migrate.VENDORS for t in migrate.VENDORS})
         self.assertEqual(set(support.VENDORS), set(migrate.VENDORS))
         st = lambda s, t, f: next(x[1] for x in support.SUPPORT[(s, t)] if x[0] == f)
-        self.assertEqual(st("huawei", "sonicwall", "IPsec site-to-site"), support.M)          # SonicWall writes no IPsec
+        self.assertEqual(st("huawei", "sonicwall", "IPsec site-to-site"), support.P)          # SonicWall writes site-to-site
+        self.assertEqual(st("sonicwall", "sophos", "IPsec site-to-site"), support.P)
         self.assertEqual(st("sonicwall", "paloalto", "Aggregates"), support.N)               # SonicWall reads no LAG
         self.assertEqual(st("paloalto", "huawei", "Schedules"), support.M)                   # Huawei disables those rules
         for (s, t), tab in support.SUPPORT.items():                                # a pair is never better than its reader
@@ -834,6 +835,118 @@ class Endpoints(unittest.TestCase):
         self.assertIn(" nameif planted_nif", text)
         self.assertIn(" security-level 42", text)
         self.assertTrue(mig["ledger"])
+
+    def test_vdoms_and_fortigate_hits(self):
+        """Multi-VDOM FortiGate: /api/source lists the VDOMs, /api/vdom re-reads the model path; FortiGate hit counts
+        (REST JSON) land on the rules by policy id and feed never_hit; an ASA system config lists its contexts."""
+        j = self.load("source", FIX("fortigate", "fgt72-hq-vdom.conf"))
+        self.assertEqual((j["vdoms"], j["vdom"]), (["root", "OFFICE", "DMZ"], "OFFICE"))
+        d = json.loads(self.ok("POST", "/api/vdom", {"vdom": "DMZ"}))
+        self.assertEqual(d["vdom"], "DMZ")
+        self.assertEqual([r["id"] for r in self.app.STATE["src_model"]["rules"]], ["1"])
+        for bad in ({"vdom": "NOPE"}, {"vdom": ""}, [1]):
+            st, _ = self.call("POST", "/api/vdom", bad)
+            self.assertEqual(st, 400, bad)
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["vdom"], "DMZ")
+        self.ok("POST", "/api/vdom", {"vdom": "OFFICE"})
+        ids = [r["id"] for r in self.app.STATE["src_model"]["rules"]]
+        paste = json.dumps({"results": [{"policyid": int(i), "hit_count": 0 if i == ids[1] else 9} for i in ids] +
+                                       [{"policyid": 9999, "hit_count": 4}]})
+        h = json.loads(self.ok("POST", "/api/hitcounts", paste.encode(), raw=True))
+        self.assertEqual((h["matched"], h["unmatched"], h["rules"][ids[1]]), (len(ids), 1, 0))
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["hits"][ids[0]], 9)
+        an = json.loads(self.ok("POST", "/api/analyze", {}))
+        self.assertIn(ids[1], [f["rule"] for f in an["rules"] if f["type"] == "never_hit"])
+        st, _ = self.call("POST", "/api/hitcounts", json.dumps({"results": [{"policyid": 9999, "hit_count": 1}]}).encode(), raw=True)
+        self.assertEqual(st, 400)                                                   # no rule of this file: counts kept
+        self.assertEqual(self.app.STATE["src_model"]["rules"][1]["hits"], 0)
+        from test_asa import ASA_SYSTEM
+        j = json.loads(self.ok("POST", "/api/source", ASA_SYSTEM.encode(), raw=True, headers={"X-Name": "system.cfg"}))
+        self.assertTrue(j["contexts"] and "vdoms" not in j)
+        st, _ = self.call("POST", "/api/vdom", {"vdom": "root"})
+        self.assertEqual(st, 400)
+        self.assertNotIn("vdoms", self.load("source", FIX("fortigate", "fgt72-small.conf")))
+
+    def test_paloalto_hits(self):
+        self.load("source", FIX("paloalto", "panos-synthetic-11.1.xml"))
+        frag = ('<rules><entry name="lan-to-internet"><hit-count>0</hit-count></entry>'
+                '<entry name="dns-out"><hit-count>7</hit-count></entry><entry name="gone"><hit-count>1</hit-count></entry></rules>')
+        h = json.loads(self.ok("POST", "/api/hitcounts", frag.encode(), raw=True))
+        self.assertEqual((h["matched"], h["unmatched"], h["rules"]), (2, 1, {"1": 0, "2": 7}))
+        an = json.loads(self.ok("POST", "/api/analyze", {}))
+        self.assertIn("1", [f["rule"] for f in an["rules"] if f["type"] == "never_hit"])
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["msummary"]["rules"][1]["hits"], 7)
+        self.load("source", FIX("huawei", "usg6650-synthetic-full.cfg"))
+        st, out = self.call("POST", "/api/hitcounts", frag.encode(), raw=True)
+        self.assertEqual(st, 400, out)
+
+    def test_device_errors_and_report(self):
+        """/api/errors matches a pasted Huawei error to the output line and its ledger row; the post report and
+        report.json carry it; before a run it is refused."""
+        self.load("source", DC)
+        self.ok("POST", "/api/target-vendor", {"vendor": "huawei"})
+        st, _ = self.call("POST", "/api/errors", {"text": "Error: x"})
+        self.assertEqual(st, 400)                                                   # convert first
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"]}))
+        part = next(f for f in self.app.STATE["mig"]["files"] if f["name"].endswith("security-policy.txt"))
+        lines = part["content"].splitlines()
+        i = next(i for i, s in enumerate(lines) if s.strip().startswith("destination-address address-set "))
+        rule = next(s.split()[-1] for s in reversed(lines[:i]) if s.startswith(" rule name "))
+        text = f"noise line\n[USG-policy-security-rule-{rule}] {lines[i].strip()}\nError: The address set does not exist.\n"
+        j = json.loads(self.ok("POST", "/api/errors", {"text": text}))
+        e = j["errors"][1]
+        self.assertEqual((j["vendor"], e["file"], e["line"], e["kind"], e["name"]), ("huawei", part["name"], i + 1, "rule", rule))
+        self.assertEqual((j["matched"], j["unmatched"]), (1, 1))
+        row = next(x for x in mig["ledger"] if x["kind"] == "rule" and rule in (x["name"], x.get("target")))
+        self.assertEqual(e["ref"], {"kind": "rule", "name": row["name"], "status": row["status"]})
+        for bad in ({"text": ""}, {"text": 5}, {"text": "x", "vendor": "cisco"}, [1]):
+            st, _ = self.call("POST", "/api/errors", bad)
+            self.assertEqual(st, 400, bad)
+        rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
+        self.assertIn("Errors from the device (1 matched, 1 unmatched)", rep)
+        self.assertEqual(json.loads(self.ok("GET", "/api/download/report.json"))["errors"][1]["name"], rule)
+        self.ok("POST", "/api/migrate", {"ifmap": info["default"]})                 # a new run: the old errors are gone
+        self.assertNotIn("Errors from the device", self.ok("GET", "/api/download/report.html?kind=post").decode())
+
+    def test_batch(self):
+        b64 = lambda p: base64.b64encode(raw(p)).decode()
+        files = [{"name": "dc.cfg", "data": b64(DC)}, {"name": "dc.cfg", "data": b64(DC)},
+                 {"name": "x.txt", "data": base64.b64encode(b"hello").decode()}]
+        j = json.loads(self.ok("POST", "/api/batch", {"target": "sophos", "files": files, "ifmap": "# none\n",
+                                                      "opts": {"discard_unref": True, "skip_sections": ["users"]}}))
+        self.assertEqual([r["file"] for r in j["summary"]], ["dc.cfg", "dc.cfg", "x.txt"])
+        self.assertEqual(j["summary"][0]["vendor"], "asa")
+        self.assertTrue(j["summary"][2]["errors"].startswith("failed"))
+        z = zipfile.ZipFile(io.BytesIO(self.ok("GET", "/api/download/batch.zip")))
+        self.assertTrue({"summary.csv", "dc/report.html", "dc_2/report.json"} <= set(z.namelist()))
+        for bad in ({"target": "sophos", "files": []}, {"target": "nope", "files": files[:1]},
+                    {"target": "sophos", "files": [{"name": "a", "data": "!!"}]}, {"target": "sophos", "files": files[:1], "ifmap": 3},
+                    {"target": "sophos", "files": files[:1], "opts": {"bogus": 1}}):
+            st, _ = self.call("POST", "/api/batch", bad)
+            self.assertEqual(st, 400, bad)
+
+    def test_guide_merge_suggestions_rule_diff(self):
+        st, out = self.call("GET", "/guide")
+        self.assertEqual(st, 200)
+        self.assertIn(b"Ark guide", out)
+        self.assertIn(b'id="s4"', out)                                              # per-step ? links land on a section
+        self.load("source", FIX("paloalto", "panos-synthetic-11.1.xml"))
+        ms = json.loads(self.ok("POST", "/api/merge-suggestions", {}))
+        self.assertIsInstance(ms["items"], list)
+        self.assertIn("limited", ms)
+        self.ok("POST", "/api/target-vendor", {"vendor": "fortigate"})
+        st, _ = self.call("POST", "/api/rule-diff", {})
+        self.assertEqual(st, 400)                                                   # convert first
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        self.ok("POST", "/api/migrate", {"ifmap": info["default"]})
+        d = json.loads(self.ok("POST", "/api/rule-diff", {"ids": ["1"]}))["rules"]
+        self.assertEqual([x["id"] for x in d], ["1"])
+        self.assertEqual(d[0]["before"]["name"], "lan-to-internet")
+        self.assertTrue({"after", "changed", "status", "reason", "todo"} <= set(d[0]))
+        self.assertEqual(len(json.loads(self.ok("POST", "/api/rule-diff", {}))["rules"]), len(self.app.STATE["src_model"]["rules"]))
+        st, _ = self.call("POST", "/api/rule-diff", {"ids": "1"})
+        self.assertEqual(st, 400)
 
     def load_slot(self, slot, path):
         return json.loads(self.ok("POST", "/api/compare", open(path, "rb").read(), raw=True,

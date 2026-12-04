@@ -99,8 +99,8 @@ Built-in default access rules (`policyDefaultRule_N=2`) are not read (ledger ski
   families (fields Src, Dst, Svc, Gw/Gateway, Iface/IfaceName, Metric) and says so in a note. Route policies with a
   source or service are not carried (policy-based routing). The WAN interface gateway becomes the default route.
 - Route policies have no enable/disable command: a disabled source route is not written (ledger skipped).
-- `ipsecSaDisabled` meaning (on = disabled) and the auth-method key are unverified; IPsec is never written (Manual, like
-  the Sophos writer); `write()` returns `vpn_keys: []`.
+- `ipsecSaDisabled` meaning (on = disabled) and the auth-method key are unverified. IPsec site-to-site is written since
+  2026-12-05: see docs/research/ipsec-sophos-sonicwall.md.
 - `policyWhom` raw value ("0"/empty = everyone) unverified; a rule with users is written disabled anyway.
 - Auto-added rules: one public parser claims some auto-added rules show `policyEnabled=0` while active; not applied.
 - SonicOS 8 `.exp` is accepted on the same keys with a warning note (no real export tested by anyone public).

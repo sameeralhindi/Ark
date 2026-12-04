@@ -332,7 +332,7 @@ def _ifset(names, zones):
 
 def rules(m, today=None, schedules=None, cap=RULE_CAP, budget=TIME_BUDGET):
     """-> (findings, info). Finding = {type, rule, rule_name, base, why}; types shadowed, redundant, disabled, expired,
-    overlap, mergeable, empty, never_hit (rule hits == 0 from a pasted 'show access-list')."""
+    overlap, mergeable, empty, never_hit (rule hits == 0 from pasted hit counts: ASA, FortiGate, PAN-OS)."""
     today = (today or datetime.date.today()).isoformat()
     sched = schedules if schedules is not None else (m.get("schedules") or {})
     A, S = {a["name"]: a for a in m["addresses"]}, {s["name"]: s for s in m["services"]}
@@ -349,7 +349,7 @@ def rules(m, today=None, schedules=None, cap=RULE_CAP, budget=TIME_BUDGET):
         if not r.get("enabled", True):
             add("disabled", r, "disabled in the source")
         elif r.get("hits") == 0:
-            add("never_hit", r, "0 hits in the pasted 'show access-list' (counters reset on reboot or clear)")
+            add("never_hit", r, "0 hits in the pasted hit counts (counters reset on reboot or clear)")
         end = (sched.get(r.get("schedule") or "") or {}).get("end") or ""
         if end and end[:10] < today:
             add("expired", r, f"one-time schedule {r['schedule']} ended {end[:10]}")
@@ -528,3 +528,191 @@ def deletions_text(dels, vendor, host="", changed=()):
     for t, names in by.items():
         body += [f"config {t}"] + [f'    delete "{n}"' for n in names] + ["end"]
     return "\n".join(head + body) + "\n"
+
+
+# ---- feature 7: merge suggestions and rule before/after -----------------------------------------------
+DIMS = {"src": "sources", "dst": "destinations", "services": "services"}
+SAME = ("src_if", "dst_if", "action", "nat", "pool", "users", "schedule", "profiles", "log", "src_negate", "dst_negate",
+        "applications")                                 # must be equal for two rules to become one
+OUTCOME = ("action", "nat", "pool", "profiles")         # a rule in between with other values decides differently
+
+
+def _norm(v):
+    v = v or None                                       # [], {}, "", False and a missing key are the same
+    if isinstance(v, list):
+        return tuple(sorted(map(str, v)))
+    if isinstance(v, dict):
+        return tuple(sorted((str(k), str(x)) for k, x in v.items()))
+    return v
+
+
+def _a_meet(a, b):
+    """Address sets (aset()) may share an address; a name without a known range (FQDN, geo, VIP, unknown) may."""
+    if a is None or b is None or a[0] & b[0]:
+        return True
+    ra, rb = list(a[1].values()), list(b[1].values())
+    return None in ra or None in rb or any(x[0] <= y[1] and y[0] <= x[1] for x in ra for y in rb)
+
+
+def _ports_meet(p, q):
+    p, q = p or [[0, 65535]], q or [[0, 65535]]
+    return any(x[0] <= y[-1] and y[0] <= x[-1] for x in p for y in q)
+
+
+def _svc_meet(a, b):
+    pa = {"tcp", "udp"} if a["proto"] == "tcp-udp" else {a["proto"]}
+    pb = {"tcp", "udp"} if b["proto"] == "tcp-udp" else {b["proto"]}
+    if "ip" in pa | pb:                                 # an IP protocol number may be tcp/udp/icmp
+        return True
+    if not pa & pb:
+        return False
+    if pa & {"tcp", "udp", "sctp"}:
+        return _ports_meet(a.get("dst"), b.get("dst")) and _ports_meet(a.get("src"), b.get("src"))
+    if pa & {"icmp", "icmp6"}:
+        return a.get("icmp_type") is None or b.get("icmp_type") is None or a["icmp_type"] == b["icmp_type"]
+    return True
+
+
+def _s_meet(a, b):
+    if a is None or b is None or a[0] & b[0]:
+        return True
+    if len(a[1]) < len(a[0]) or len(b[1]) < len(b[0]):  # a name the model does not define
+        return True
+    return any(_svc_meet(x, y) for x in a[1] for y in b[1])
+
+
+def merge_suggestions(m, cap=RULE_CAP, budget=TIME_BUDGET):
+    """Rules that can become one rule: enabled, equal in every SAME field, equal in two of sources / destinations /
+    services and different in the third (not negated). Next to each other, or apart when no enabled rule between them
+    decides differently (OUTCOME) and may match the traffic that moves: the merged rule takes the first member's place
+    when the later members' traffic can move up, else the last member's place when the earlier members' can move down.
+    -> (suggestions, {"limited": bool}); suggestion = {"rules": [ids], "field": "src"|"dst"|"services",
+    "at": id of the rule whose place the merged rule takes, "merged": that rule with the field's values joined, "why"}."""
+    A, S = {a["name"]: a for a in m["addresses"]}, {s["name"]: s for s in m["services"]}
+    ag, sg = _groups(m)
+    zones = {z["name"]: z["interfaces"] for z in m["zones"]}
+    vips = {n["name"] for n in m["nat"]}
+    R = m["rules"][:cap]
+    on = [r.get("enabled", True) for r in R]
+    oc = [tuple(_norm(r.get(k)) for k in OUTCOME) for r in R]
+    memo = {}
+
+    def P(i):
+        if i not in memo:
+            r = R[i]
+            memo[i] = (_ifset(r["src_if"], zones), _ifset(r["dst_if"], zones), aset(r["src"], A, ag, vips),
+                       aset(r["dst"], A, ag, vips), sset(r["services"], S, sg), r.get("src_negate"), r.get("dst_negate"))
+        return memo[i]
+
+    def meet(i, j):
+        p, q = P(i), P(j)
+        im = lambda a, b: a is None or b is None or bool(a & b)
+        return im(p[0], q[0]) and im(p[1], q[1]) and (p[5] or q[5] or _a_meet(p[2], q[2])) \
+            and (p[6] or q[6] or _a_meet(p[3], q[3])) and _s_meet(p[4], q[4])
+
+    t0, out, groups_of = time.monotonic(), [], []        # groups_of: (field, [{"at", "m"}])
+
+    def blocked(i, lo, hi):
+        """Rule i's traffic cannot move from lo to hi (or hi to lo): a rule between decides it differently."""
+        return any(on[c] and oc[c] != oc[i] and meet(i, c) for c in range(min(lo, hi) + 1, max(lo, hi)))
+
+    def scan():
+        """Fill groups_of; True when the time budget ran out."""
+        for d in DIMS:
+            others = [k for k in DIMS if k != d]
+            buckets = {}
+            for i, r in enumerate(R):
+                if on[i] and not r.get(d + "_negate"):
+                    key = tuple(_norm(r.get(k)) for k in SAME) + tuple(frozenset(r[k]) for k in others)
+                    buckets.setdefault(key, []).append(i)
+            for idx in (x for x in buckets.values() if len(x) > 1):
+                groups = []                              # {"at": index of the merged rule's place, "m": member indexes}
+                groups_of.append((d, groups))
+                for j in idx:
+                    if time.monotonic() - t0 > budget:
+                        return True
+                    for g in groups:
+                        if frozenset(R[j][d]) in {frozenset(R[x][d]) for x in g["m"]}:
+                            continue                     # the same rule again: 'redundant' in rules(), not a merge
+                        if not blocked(j, g["at"], j):   # j's traffic moves up to the merged rule
+                            g["m"].append(j)
+                            break
+                        if not any(blocked(x, g["at"], j) for x in g["m"]):    # the merged rule moves down to j
+                            g["m"].append(j)
+                            g["at"] = j
+                            break
+                    else:
+                        groups.append({"at": j, "m": [j]})
+        return False
+
+    limited = scan()
+    for d, groups in groups_of:
+        for g in groups:
+            if len(g["m"]) < 2:
+                continue
+            ids = [str(R[x]["id"]) for x in g["m"]]
+            vals = list(dict.fromkeys(y for x in g["m"] for y in R[x][d]))
+            apart = g["m"][-1] - g["m"][0] + 1 > len(g["m"])
+            out.append((g["m"][0], {"rules": ids, "field": d, "at": str(R[g["at"]]["id"]),
+                                    "merged": dict(copy.deepcopy(R[g["at"]]), **{d: [ANY] if ANY in vals else vals}),
+                                    "why": f"rules {', '.join(ids)} differ only in {DIMS[d]}"
+                                           + ("; no rule between them decides their traffic differently" if apart else "")}))
+    return [x for _, x in sorted(out, key=lambda x: x[0])], {"limited": limited or len(m["rules"]) > cap}
+
+
+RULE_DIFF = ("name", "src_if", "dst_if", "src", "dst", "services", "action", "enabled")
+NOT_WRITTEN = ("skipped", "manual", "unsupported", "ignored")
+
+
+def rule_diff(src_model, out, ifmap=None, tgt_vendor=""):
+    """Per source rule: the source's fields vs what the writer emitted, for a before/after table.
+    out: the migrate.run() result (its ledger and renames); ifmap: the map that run used (None: interfaces as in the
+    source); tgt_vendor: zone-based targets show the zone, ASA the nameif, others the port. 'after' is rebuilt from the
+    ledger, renames and ifmap, not read back from the files; None when the rule was not written.
+    -> [{"id", "before": {RULE_DIFF}, "after": {RULE_DIFF} | None, "changed": [fields], "status", "reason", "todo"}]"""
+    import migrate                                       # lazy: migrate imports this module
+    led = {x["name"]: x for x in out.get("ledger") or [] if x["kind"] == "rule"}
+    rn = out.get("renames") or {}
+    ren = lambda kinds: lambda x: next((rn[k][x] for k in kinds if x in (rn.get(k) or {})), x)
+    addr, svc = ren(("address", "addr_group", "object")), ren(("service", "svc_group", "object"))
+    zones = {z["name"]: z["interfaces"] for z in src_model["zones"]}
+    ifm, zoned = ifmap or {}, tgt_vendor in migrate.ZONES
+
+    def port(x):
+        row = ifm.get(x) or {}
+        if not row.get("port"):
+            return f"{x} (not mapped)"
+        return row.get("zone") or row["port"] if zoned else row.get("nameif") or row["port"] if tgt_vendor == "asa" \
+            else row["port"]
+
+    def ifs(names):
+        if ifmap is None:
+            return list(names)
+        res = []
+        for x in names:
+            if x == ANY:
+                v = [ANY]
+            elif x in zones and x not in ifm:            # a source zone: kept on FortiGate, its members' mapping elsewhere
+                v = [(rn.get("zone") or {}).get(x, x)] if tgt_vendor == "fortigate" else [port(y) for y in zones[x]]
+            else:
+                v = [port(x)]
+            res += [y for y in v if y not in res]
+        return res
+
+    rows = []
+    for r in src_model["rules"]:
+        rid = str(r["id"])
+        lr = led.get(rid) or {}
+        before = {"name": r.get("name") or "", "src_if": list(r["src_if"]), "dst_if": list(r["dst_if"]),
+                  "src": list(r["src"]), "dst": list(r["dst"]), "services": list(r["services"]), "action": r["action"],
+                  "enabled": r.get("enabled", True)}
+        after = None
+        if lr and lr["status"] not in NOT_WRITTEN:
+            after = {"name": lr.get("target") or (rn.get("rule") or {}).get(r.get("name"), r.get("name") or ""),
+                     "src_if": ifs(r["src_if"]), "dst_if": ifs(r["dst_if"]), "src": [addr(x) for x in r["src"]],
+                     "dst": [addr(x) for x in r["dst"]], "services": [svc(x) for x in r["services"]],
+                     "action": r["action"], "enabled": lr["status"] != "disabled" and r.get("enabled", True)}
+        rows.append({"id": rid, "before": before, "after": after,
+                     "changed": [k for k in RULE_DIFF if after and before[k] != after[k]],
+                     "status": lr.get("status", ""), "reason": lr.get("reason", ""), "todo": lr.get("action", "")})
+    return rows

@@ -628,14 +628,15 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(led[("zone", "inside")]["target"], "LAN")
         routes = {k[1]: v["status"] for k, v in led.items() if k[0] == "route"}
         self.assertEqual(sorted(routes.values()), ["converted", "manual"])
-        self.assertEqual(st("vpn", "t1"), "manual")                       # IPsec is never written to Sophos
+        self.assertEqual(st("vpn", "t1"), "manual")                       # no proposals in the source: not written
         self.assertEqual(led[("rule", "1")]["target"], "ok_1")
 
-    def test_ipsec_is_manual_in_support_matrix(self):
+    def test_ipsec_is_partial_in_support_matrix(self):
         import support
-        for pair in (("fortigate", "sophos"), ("sophos", "sophos")):
+        for pair in (("fortigate", "sophos"), ("sophos", "sophos"), ("asa", "sophos"), ("paloalto", "sophos")):
             row = next(x for x in support.SUPPORT[pair] if x[0] == "IPsec site-to-site")
-            self.assertEqual(row[1], support.M, pair)
+            self.assertEqual(row[1], support.P, pair)
+            self.assertIn("imported inactive", row[2], pair)
 
     def test_marks_are_comments_before_the_element(self):
         """F12: <!-- Ark: Error/Warning --> directly before the element; the tar and check() still hold."""
@@ -1067,6 +1068,123 @@ class SweepFindings(unittest.TestCase):
         out, xml = write(m, ifmap)
         self.assertTrue([n for n in out["notes"] if "tunnel interface ssl.root use the Sophos VPN zone" in n["msg"]])
         self.assertFalse([x for x in out["ledger"] if x["kind"] == "rule" and x["name"] == str(rid) and "ssl.root" in x["reason"]])
+
+
+# =====================================================================================================================
+def _src(vendor, name):
+    """A fixture read by its own vendor module (None when that module is not importable: other agents edit them)."""
+    try:
+        mod = __import__({"fortigate": "fortigate_ir"}.get(vendor, vendor))
+    except Exception:
+        return None
+    with open(os.path.join(HERE, "fixtures", vendor, name), encoding="utf-8") as f:
+        return mod.read(f.read(), name) if vendor == "asa" else mod.read(f.read())
+
+
+VPN_FIXTURES = [("fortigate", "fgt72-hq-vdom.conf", "VPN-DC"), ("fortigate", "extra/lab-waf-ipsec-hq.conf", "Site1-to-Site2"),
+                ("asa", "asa922-lab-main.cfg", "outside_map-1"), ("paloalto", "panos-synthetic-11.1.xml", "to-branch"),
+                ("huawei", "usg6650-synthetic-full.cfg", "map1")]
+
+
+def _props(lst, ph):
+    import fortigate_ir
+    return [fortigate_ir._prop(x, ph) for x in lst]
+
+
+def _dh(lst):
+    return [int(re.match(r"\d+", str(x).replace("group", "")).group()) for x in lst]
+
+
+class TestIPsec(unittest.TestCase):
+    def tunnel(self, m, name, **kw):
+        v = next(x for x in m["vpns"] if x["name"] == name)
+        out, xml = write(m, {v["interface"]: {"port": "Port3", "zone": "WAN"}}, **kw)
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        return v, out, xml, led[("vpn", name)]
+
+    def test_fixture_tunnels_written_and_read_back(self):
+        for vendor, f, name in VPN_FIXTURES:
+            m = _src(vendor, f)
+            if m is None:
+                continue
+            with self.subTest(f=f):
+                v, out, xml, row = self.tunnel(m, name, vpn_keys={name: "Key-123!x"})
+                self.assertIn(row["status"], ("changed", "partial"), row)
+                self.assertIn("imported Inactive", row["reason"])
+                self.assertEqual(out["vpn_keys"], [name])
+                self.assertEqual(sophos.check(xml, ["Port3"]), [])
+                conn = (out["renames"].get("vpn") or {}).get(name, name)
+                c = next(e for e in ET.fromstring(xml).iter("Configuration") if e.findtext("Name") == conn)
+                self.assertEqual((c.findtext("Status"), c.findtext("PresharedKey"), c.findtext("ConnectionType")),
+                                 ("Inactive", "Key-123!x", "SiteToSite"))
+                back = sophos.read(xml)
+                b = next(x for x in back["vpns"] if x["name"] == conn)
+                self.assertEqual((b["interface"], b["peer"], b["ike"], b["psk"]), ("Port3", v["peer"], v["ike"], True))
+                for k in (1, 2):
+                    got = _props(b[f"p{k}"], k)
+                    self.assertTrue(got and set(got) <= set(_props(v[f"p{k}"], k)), (k, b[f"p{k}"], v[f"p{k}"]))
+                self.assertEqual(_dh(b["dh"]), _dh(v["dh"]) or [14])
+                for side in ("local", "remote"):
+                    self.assertEqual(set(sophos._vpn_nets(back, b[side])), set(sophos._vpn_nets(m, v[side])), side)
+                if "pfs" in v:
+                    self.assertEqual(b["pfs"], v["pfs"])
+
+    def test_no_key_placeholder_and_tunnels_left_out(self):
+        m = _src("fortigate", "fgt72-hq-vdom.conf")
+        v, out, xml, row = self.tunnel(m, "VPN-DC")
+        self.assertEqual((row["status"], out["vpn_keys"]), ("partial", []))
+        self.assertRegex(xml, r"<PresharedKey>CHANGE_ME_[0-9a-f]{16}</PresharedKey>")
+        self.assertTrue(any(k["level"] == "error" and k["text"].startswith("vpn 'VPN-DC'") for k in out["marks"]))
+        self.assertIn("PLACEHOLDER", msgs(out["notes"], "warn"))
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(led[("vpn", "ADVPN-WAN1")]["status"], "manual")           # dial-up, any/any
+        self.assertIn("dial-up", led[("vpn", "ADVPN-WAN1")]["reason"])
+        self.assertEqual([e.findtext("Configuration/Name") for e in els(xml, "VPNIPSecConnection")], ["VPN_DC"])
+        p = els(xml, "VPNProfile")[0]                                               # IKEv2 GCM: PRF as authentication
+        self.assertEqual([p.findtext(f"Phase{k}/{w}Algorithm1") for k in (1, 2) for w in ("Encryption", "Authentication")],
+                         ["AES256GCM16", "SHA2_384", "AES256GCM16", ""])
+        self.assertEqual((p.findtext("Phase1/SupportedDHGroups/DHGroup"), p.findtext("Phase2/PFSGroup")),
+                         ("20(ecp384)", "20(ecp384)"))
+
+    def test_mapping_limits(self):
+        m = base()
+        t = {"interface": "wan1", "peer": "198.51.100.9", "ike": 1, "p1": ["aes256-sha256", "aes128-sha1"],
+             "p2": ["aes256-sha256", "3des-md5"], "dh": ["14", "24"], "local": ["net1"], "remote": ["10.99.0.0/24"],
+             "psk": True, "comment": "", "mode": "aggressive", "pfs": "", "life1": 100000}
+        m["vpns"] = [dict(t, name="agg"), dict(t, name="gcm1", p1=["aes256gcm-prfsha256"]),
+                     dict(t, name="anyr", remote=["0.0.0.0/0"]), dict(t, name="cert", psk=False),
+                     dict(t, name="nodh", dh=["24"]), dict(t, name="1bad", peer="vpn.example.com", ike=2)]
+        out, xml = write(m, vpn_keys={"agg": "abc", "1bad": "Key-1234"})
+        led = {x["name"]: x for x in out["ledger"] if x["kind"] == "vpn"}
+        self.assertEqual({k: x["status"] for k, x in led.items()},
+                         {"agg": "partial", "gcm1": "unsupported", "anyr": "manual", "cert": "manual", "nodh": "unsupported",
+                          "1bad": "partial"})
+        self.assertIn("1 proposal(s) in aggressive mode", led["agg"]["reason"])
+        self.assertIn("DH group(s) 24 left out", led["agg"]["reason"])
+        self.assertIn("lifetime 100000 s written as 86400 s", led["agg"]["reason"])
+        self.assertIn("not 5 to 64 printable", msgs(out["notes"], "warn"))           # typed key refused, placeholder used
+        p = {e.findtext("Name"): e for e in els(xml, "VPNProfile")}["agg_policy"]
+        self.assertEqual((p.findtext("AuthenticationMode"), p.findtext("Phase1/EncryptionAlgorithm2"),
+                          p.findtext("Phase1/KeyLife"), p.findtext("Phase2/PFSGroup"), p.findtext("keyexchange")),
+                         ("AggressiveMode", "", "86400", "None", "ikev1"))
+        c = {e.findtext("Configuration/Name"): e.find("Configuration") for e in els(xml, "VPNIPSecConnection")}
+        self.assertEqual(sorted(c), ["VPN_1bad", "agg"])
+        self.assertEqual((c["VPN_1bad"].findtext("RemoteHost"), c["VPN_1bad"].find("RemoteID")),
+                         ("vpn.example.com", None))
+        self.assertEqual(out["vpn_keys"], ["1bad"])
+        self.assertEqual(sophos.check(xml, ["Port3"]), [])
+
+    def test_routes_and_rules_follow_the_tunnel(self):
+        m = _src("paloalto", "panos-synthetic-11.1.xml")
+        ifmap = {"ethernet1/1": {"port": "Port3", "zone": "WAN"}, "ae1": {"port": "Port4", "zone": "DMZ"}}
+        out, xml = write(m, ifmap, vpn_keys={"to-branch": "Key-1234"})
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual(led[("route", "10.50.0.0/24 via - on to-branch")]["status"], "converted")
+        self.assertIn("carried by IPsec connection to_branch", led[("route", "10.50.0.0/24 via - on to-branch")]["reason"])
+        r7 = next(e for e in els(xml, "FirewallRule") if "rule 7" in (e.findtext("Description") or "") or
+                  e.findtext("Name", "").endswith("_7"))
+        self.assertEqual([z.text for z in r7.iter("Zone")], ["DMZ", "VPN"])
+        self.assertIn("(IPsec connection to_branch)", msgs(out["notes"], "info"))
 
 
 if __name__ == "__main__":

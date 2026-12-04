@@ -187,7 +187,7 @@ HOWTO = {"fortigate": "Run <span class=mono>diagnose debug config-error-log read
          "huawei": "Paste in <span class=mono>system-view</span>, check <span class=mono>display current-configuration</span>, "
                    "then <span class=mono>save</span>: nothing survives a reboot before that.",
          "sonicwall": "Remove the <span class=mono>#</span> review lines, paste in <span class=mono>configure</span> mode and "
-                      "<span class=mono>commit</span> each part; build VPN policies by hand."}
+                      "<span class=mono>commit</span> each part; check each VPN policy and its key (RANDOM ones arrive disabled)."}
 
 
 def csv_text(head, rows):
@@ -281,7 +281,7 @@ def _hit(hits, rid):
 
 
 def _ledger_tbl(rows, hits=None):
-    """hits: {rule id: count} from a pasted 'show access-list'; adds a Hits column to rule rows when present."""
+    """hits: {rule id: count} from pasted hit counts; adds a Hits column to rule rows when present."""
     h = (lambda r: (_hit(hits, r["name"]) if r["kind"] == "rule" else "",)) if hits else (lambda r: ())
     return _tbl(("Kind", "Name", "Status", "Reason", "What to do", "Line") + (("Hits",) if hits else ()),
                 [(r["kind"], r["name"], r["status"], r["reason"], r["action"], r.get("line") or "") + h(r) for r in rows], (1,))
@@ -335,6 +335,14 @@ def sections(c):
                    + _tbl(("Finding", "Rule", "Name", "Base rule", "Why") + (("Hits",) if hits else ()),
                           [(f["type"], f["rule"], f["rule_name"], f["base"], f["why"]) + ((_hit(hits, f["rule"]),) if hits else ())
                            for f in an["rules"]], (1, 3)))
+    if c.get("errors"):                                  # pasted on the Export page (Device errors)
+        er = c["errors"]
+        out.append(f"<h2>Errors from the device ({sum(x['level'] != 'unmatched' for x in er)} matched, "
+                   f"{sum(x['level'] == 'unmatched' for x in er)} unmatched)</h2>" + _tbl(
+                   ("Level", "File:line", "Command", "Object", "Reason", "Fix"),
+                   [(x["level"], f"{x['file']}:{x['line']}" if x.get("line") else "", x["command"] or x["raw"],
+                     " ".join(y for y in (x["kind"], x["name"]) if y), x["reason"],
+                     " ".join(y for y in (x["fix"], x["mark"] and f"Ark mark: {x['mark']}") if y)) for x in er], (1, 2, 3)))
     if c.get("unparsed"):
         out.append("<h2>Unparsed lines</h2>" + _tbl(("Line", "Text", "Why"),
                    [(r.get("line"), r.get("text"), r.get("why")) for r in c["unparsed"]], (1,)))
@@ -402,4 +410,4 @@ def report_json(c):
                        "decisions": [{"rule": k, "action": v} for k, v in (c.get("decisions") or {}).items()],
                        "hits": c.get("hits") or {},
                        "review": c.get("review") or {"items": [], "forced": False},
-                       "vpns": c.get("vpns") or []}, indent=1)
+                       "vpns": c.get("vpns") or [], "errors": c.get("errors") or []}, indent=1)

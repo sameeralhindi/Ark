@@ -3,11 +3,11 @@ Run: python app.py [port]   then open http://localhost:8920 (only this PC can re
 Built into Ark.exe by build.bat (launcher.py adds the app window and the tray icon).
 Config files hold passwords and keys: they are kept in memory only, never written to disk, never sent anywhere.
 """
-import io, json, os, re, secrets, sys, threading, zipfile
+import base64, csv, io, json, os, re, secrets, sys, threading, zipfile
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import analyze, convert, report, sanitize, migrate, model, support
+import analyze, batch, convert, errors, report, sanitize, migrate, model, support
 
 APP = "Ark"
 VERSION = "2026.12.05.01"     # bump on every release (date + number); a newer exe replaces an older running copy
@@ -21,7 +21,8 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
 STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock(),
          "src_vendor": "", "src_raw": b"", "src_model": None, "tgt_vendor": "", "tgt_model": None, "mig": None, "mig_req": None,
          "merge_hist": [], "cmp": {}, "delta": None, "conv_opts": {}, "vpn_key_names": {}, "review": None,
-         "hits": {}}        # hits: (acl, line) -> count from the last pasted 'show access-list' (ASA source)
+         "hits": {},        # hits: rule key (hit_key) -> count from the last pasted hit counts (ASA, FortiGate, PAN-OS source)
+         "src_vdom": "", "errors": None, "batch": None}   # errors: (run, [Err]) from the Export page; batch: last zip
 
 
 _KEY = secrets.token_hex(16)
@@ -111,6 +112,9 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/logo.svg",):
             with open(os.path.join(ASSETS, "logo.svg"), "rb") as f:
                 return self.send(f.read(), ctype="image/svg+xml")
+        if u.path in ("/guide", "/guide.html"):           # bundled technician guide (print from the browser)
+            with open(os.path.join(ASSETS, "guide.html"), "rb") as f:
+                return self.send(f.read(), ctype="text/html; charset=utf-8")
         if u.path == "/api/version":
             return self.send({"app": APP, "version": VERSION})
         if u.path == "/api/state":
@@ -138,6 +142,10 @@ class H(BaseHTTPRequestHandler):
                 if STATE["mig"] is not None:
                     out["mig"] = mig_payload(STATE["mig"])
                     out["mig_req"] = STATE["mig_req"]
+                if STATE["src_raw"]:
+                    out.update(scopes())
+                if STATE["src_model"] is not None:
+                    out["hits"] = {str(r["id"]): r["hits"] for r in STATE["src_model"]["rules"] if r.get("hits") is not None}
                 return self.send(out)
         if u.path == "/api/routes":                  # ASA source: routes that decide rule destination interfaces
             with STATE["lock"]:
@@ -175,6 +183,10 @@ class H(BaseHTTPRequestHandler):
         if src is not None:
             g = src.table("system global")
             host = (g.get1("hostname") if g else "") or src.head.get("model", "fortigate")
+        if what == "batch.zip":
+            if not STATE["batch"]:
+                return self.send({"error": "Run a batch first."}, 400)
+            return self.file(STATE["batch"], "Ark batch.zip", "application/zip")
         if what in ("report.json", "ledger.csv", "all.zip", "vpn-keys.csv") or (what == "report.html" and q.get("kind")):
             return self.feature_download(what, q)
         if what == "summary.xlsx" and src is not None:
@@ -248,17 +260,28 @@ class H(BaseHTTPRequestHandler):
             if not vendor:
                 raise ValueError(NOT_RECOGNISED)
             STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
-                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={})
+                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="")
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
                 c = convert.load(decode(data), name)
                 STATE.update(src=c)
-                out = {"vendor": vendor, "summary": convert.summary(c)}
+                out = {"vendor": vendor, "summary": convert.summary(c), **scopes()}
                 if STATE["tgt"] is not None:
                     out["ports"] = ports_payload()
                 return self.send(out)
             m = migrate.read(vendor, raw_in(vendor, data), name)
             STATE.update(src=None, src_model=m)
-            return self.send({"vendor": vendor, "msummary": msummary(m)})
+            return self.send({"vendor": vendor, "msummary": msummary(m), **scopes()})
+        if u.path == "/api/vdom":                     # FortiGate multi-VDOM: the model path reads this VDOM (FGT -> FGT engine: all)
+            body = json.loads(data or b"{}")
+            v = str(body.get("vdom") or "") if isinstance(body, dict) else ""
+            if STATE["src_vendor"] != "fortigate":
+                raise ValueError("VDOMs are for a FortiGate source.")
+            if v not in migrate.module("fortigate").vdoms(STATE["src_raw"]):
+                raise ValueError(f"VDOM {v or '(none)'} is not in this file.")
+            STATE.update(src_vdom=v, src_model=None, mig=None, mig_req=None, merge_hist=[], delta=None, review=None,
+                         hits={}, hit_aces={})
+            m = source_model()
+            return self.send({"vendor": "fortigate", **scopes(), **({"msummary": msummary(m)} if STATE["src"] is None else {})})
         if u.path == "/api/target":
             vendor = migrate.detect(data)
             if not vendor:
@@ -340,19 +363,59 @@ class H(BaseHTTPRequestHandler):
                 {k: str(i.get(k) or "")[:200 if k == "note" else 1000] for k in ("key", "level", "kind", "name", "msg", "choice", "note")}
                 for i in items]}
             return self.send({"ok": True})
-        if u.path == "/api/hitcounts":               # raw 'show access-list' text; counts go on the source rules
-            m = asa_model()
-            import asa
-            aces = {}
-            got = asa.parse_hitcounts(decode(data), aces)
+        if u.path == "/api/hitcounts":               # raw pasted counters of the source vendor; counts go on the source rules
+            v = STATE["src_vendor"]
+            if v not in HITS:
+                raise ValueError("Hit counts are for a Cisco ASA, FortiGate or Palo Alto source.")
+            m, aces = source_model(), {}
+            mod = migrate.module(v)
+            got = mod.parse_hitcounts(decode(data), aces) if v == "asa" else mod.parse_hitcounts(decode(data))
             if not got:
-                raise ValueError("No hit counts found: paste the output of 'show access-list' (lines with hitcnt=).")
-            keys = {(r.get("acl"), r.get("line")) for r in m["rules"]}
-            if not keys & set(got):                      # another device or ACL: keep the counts loaded before
-                raise ValueError("None of the pasted ACL lines belongs to a rule of this file (ACL name and line); "
+                raise ValueError(f"No hit counts found: paste {HITS[v][0]}.")
+            if not {hit_key(v, r) for r in m["rules"]} & set(got):   # another device: keep the counts loaded before
+                raise ValueError(f"None of the pasted counts belongs to a rule of this file ({HITS[v][1]}); "
                                  "the earlier hit counts were kept.")
             STATE["hits"], STATE["hit_aces"] = got, aces
             return self.send(apply_hits(m))
+        if u.path == "/api/errors":                   # what the new box printed on load -> output line, object, fix
+            body = json.loads(data or b"{}")
+            if not isinstance(body, dict) or not isinstance(body.get("text"), str) or not body["text"].strip():
+                raise ValueError("text: paste what the new firewall printed when the output was loaded.")
+            v = str(body.get("vendor") or STATE["tgt_vendor"])
+            if v not in errors.VENDORS:
+                raise ValueError("vendor must be one of " + ", ".join(errors.VENDORS) + ".")
+            run, files = run_files()
+            rows = errors.parse(v, body["text"], files, run.get("ledger") or [])
+            link_ledger(rows, run.get("ledger") or [])
+            STATE["errors"] = (run, rows)                # for the post report while this run stands
+            return self.send({"vendor": v, "errors": rows, "matched": sum(1 for x in rows if x["line"]),
+                              "unmatched": sum(1 for x in rows if x["level"] == "unmatched")})
+        if u.path == "/api/batch":                    # many sources -> one target vendor, one zip (batch.py)
+            body = json.loads(data or b"{}")
+            fs = body.get("files") if isinstance(body, dict) else None
+            if not isinstance(fs, list) or not fs or len(fs) > 200 or not all(isinstance(f, dict) and isinstance(f.get("data"), str) for f in fs):
+                raise ValueError("files must be a list of 1 to 200 {name, data (base64)}.")
+            if body.get("ifmap") is not None and not isinstance(body["ifmap"], str):
+                raise ValueError("ifmap must be the text of an ark-ifmap.txt.")
+            files = [(str(f.get("name") or "file")[:200], base64.b64decode(f["data"], validate=True)) for f in fs]
+            z = batch.run(files, str(body.get("target") or ""), body.get("ifmap") or None, body.get("opts") or {})
+            STATE["batch"] = z
+            rows = list(csv.DictReader(io.StringIO(zipfile.ZipFile(io.BytesIO(z)).read("summary.csv").decode("utf-8"))))
+            return self.send({"summary": rows, "size": len(z), "url": "/api/download/batch.zip"})
+        if u.path == "/api/merge-suggestions":        # rules that could be one (info only; nothing is merged)
+            items, info = analyze.merge_suggestions(source_model(), budget=10)
+            return self.send({"items": items, **info})
+        if u.path == "/api/rule-diff":                # before / after per rule of the last cross-vendor run
+            if STATE["mig"] is None:
+                raise ValueError("Before / after needs a conversion through the neutral model: convert first "
+                                 "(FortiGate to FortiGate copies the old rules as they are).")
+            body = json.loads(data or b"{}")
+            ids = body.get("ids") if isinstance(body, dict) else None
+            if ids is not None and not isinstance(ids, list):
+                raise ValueError("ids must be a list of rule ids.")
+            rows = analyze.rule_diff(source_model(), STATE["mig"], (STATE["mig_req"] or {}).get("ifmap"), STATE["tgt_vendor"])
+            want = None if ids is None else {str(i) for i in ids}
+            return self.send({"rules": [x for x in rows if want is None or str(x["id"]) in want]})
         if u.path == "/api/routes":
             m = asa_model()
             body = json.loads(data or b"{}")
@@ -452,7 +515,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/clear":
             STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
                          tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
-                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={})
+                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None)
             return self.send({"ok": True})
         if u.path == "/api/convert":
             if STATE["src"] is None or STATE["tgt"] is None:
@@ -483,10 +546,37 @@ def map_level(name, v):
 
 def source_model():
     if STATE["src_model"] is None:
-        if STATE["src_vendor"] != "fortigate" or STATE["src"] is None:
+        if STATE["src_vendor"] != "fortigate" or not STATE["src_raw"]:
             raise ValueError("Load the old firewall's file first.")
-        STATE["src_model"] = migrate.read("fortigate", STATE["src"].text, STATE["src_name"])
+        text = STATE["src"].text if STATE["src"] is not None else decode(STATE["src_raw"])
+        STATE["src_model"] = migrate.read("fortigate", text, STATE["src_name"], {"vdom": STATE["src_vdom"]})
     return STATE["src_model"]
+
+
+def scopes():
+    """VDOMs of a FortiGate backup ({vdoms, vdom: the one the model path reads}) or the security contexts of an ASA
+    system config ({contexts}); {} for a single-VDOM / single-context file or another vendor."""
+    v, raw = STATE["src_vendor"], STATE["src_raw"]
+    if v == "fortigate":
+        names = migrate.module(v).vdoms(raw)
+        return {"vdoms": names, "vdom": source_model().get("vdom", "")} if names else {}
+    if v == "asa":
+        names = migrate.module(v).contexts(raw)
+        return {"contexts": names} if names else {}
+    return {}
+
+
+# Hit counts per source vendor: (what to paste, what matches a rule). docs/research/hitcounts.md
+HITS = {"asa": ("the output of 'show access-list' (lines with hitcnt=)", "ACL name and line"),
+        "fortigate": ("'diagnose firewall iprope show 100004 <policy ids>', the REST monitor JSON "
+                      "(/api/v2/monitor/firewall/policy) or the policy list CSV export", "policy id"),
+        "paloalto": ("'show rule-hit-count vsys vsys-name vsys1 rule-base security rules all' or its XML API answer",
+                     "rule name")}
+
+
+def hit_key(vendor, r):
+    """A source rule's key in parse_hitcounts' answer: ASA (acl, line), FortiGate policy id, PAN-OS rule name."""
+    return (r.get("acl"), r.get("line")) if vendor == "asa" else str(r["id"]) if vendor == "fortigate" else r.get("name")
 
 
 def asa_model():
@@ -496,18 +586,18 @@ def asa_model():
 
 
 def apply_hits(m):
-    """The last pasted hit counts onto the source rules by (ACL, line) -> /api/hitcounts payload."""
-    import asa
-    got, aces, out, bad = STATE["hits"], STATE.get("hit_aces") or {}, {}, []
+    """The last pasted hit counts onto the source rules (hit_key) -> /api/hitcounts payload."""
+    v, got, aces, out, bad = STATE["src_vendor"], STATE["hits"], STATE.get("hit_aces") or {}, {}, []
+    ace_key = migrate.module("asa").ace_key
     for r in m["rules"]:
-        k = (r.get("acl"), r.get("line"))
+        k = hit_key(v, r)
         r["hits"] = got.get(k)
-        if r["hits"] is not None and k in aces and r.get("ace") and asa.ace_key(aces[k]) != asa.ace_key(r["ace"]):
-            r["hits"] = None                             # same ACL and line, another ACE: a paste from another config
+        if r["hits"] is not None and k in aces and r.get("ace") and ace_key(aces[k]) != ace_key(r["ace"]):
+            r["hits"] = None                             # ASA: same ACL and line, another ACE: a paste from another config
             bad.append(str(r["id"]))
         if r["hits"] is not None:
             out[str(r["id"])] = r["hits"]
-    used = {(r.get("acl"), r.get("line")) for r in m["rules"]}
+    used = {hit_key(v, r) for r in m["rules"]}
     return {"matched": len(out), "unmatched": sum(k not in used for k in got), "rules": out, "mismatched": bad}
 
 
@@ -703,6 +793,7 @@ def report_ctx(kind):
             "hits": {str(r["id"]): r["hits"] for r in m["rules"] if r.get("hits") is not None},
             "vpns": report.vpn_rows(m, STATE["vpn_key_names"] if mig is not None else {}, enc, plain),
             "review": STATE["review"] if kind == "post" else None,
+            "errors": STATE["errors"][1] if kind == "post" and STATE["errors"] and STATE["errors"][0] is run else [],
             "secrets": [x for x in convert.secret_list(STATE["src"]) if x["field"] != "psksecret"][:500]
             if STATE["src"] is not None and tv != "fortigate" else [],
             "diff": STATE["cmp"].get("diff") or []}
@@ -717,19 +808,44 @@ def report_html(c):
     return report.mig_html(c)
 
 
+def fgt_files(res, host):
+    """FortiGate to FortiGate output as [{name, content}]: file A, file B, the CLI script."""
+    tm, tv = res["tgt"]["model"], res["tgt"]["version"]
+    return [{"name": f"{host} for {tm} (A - FortiGate upgrades it).conf", "content": res["conf"] if res["mode"] == "source" else res["conf_alt"]},
+            {"name": f"{host} for {tm} (B - written for {tv}).conf", "content": res["conf"] if res["mode"] == "target" else res["conf_alt"]},
+            {"name": f"{host} CLI for {tm} {tv}.txt", "content": report.cli_text(res, set(), host)}]
+
+
+def run_files():
+    """(the current run, its output files [{name, content}]) for errors.parse."""
+    if STATE["mig"] is not None:
+        return STATE["mig"], STATE["mig"]["files"]
+    res = STATE["result"]
+    if res is None:
+        raise ValueError("Convert first: device errors are matched to Ark's output.")
+    return res, fgt_files(res, source_model().get("hostname") or "firewall")
+
+
+def link_ledger(rows, led):
+    """Each Err gets ref = {kind, name, status} of the ledger row it concerns (by target or source name), else None."""
+    by = {}
+    for x in led:
+        for k in (x.get("target"), x.get("name")):
+            if k:
+                by.setdefault((x["kind"], str(k)), x)
+                by.setdefault(("", str(k)), x)
+    for e in rows:
+        x = (by.get((e["kind"], e["name"])) or by.get(("", e["name"]))) if e["name"] else None
+        e["ref"] = {"kind": x["kind"], "name": x["name"], "status": x["status"]} if x else None
+
+
 def zip_all(c):
     """Every output file plus reports and lists, built in memory."""
     buf, mig, res = io.BytesIO(), STATE["mig"], STATE["result"]
     host = c["meta"]["hostname"] or "firewall"
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        if mig is not None:
-            for f in mig["files"]:
-                z.writestr(f["name"], f["content"])
-        elif res is not None:
-            tm, tv = res["tgt"]["model"], res["tgt"]["version"]
-            z.writestr(f"{host} for {tm} (A - FortiGate upgrades it).conf", res["conf"] if res["mode"] == "source" else res["conf_alt"])
-            z.writestr(f"{host} for {tm} (B - written for {tv}).conf", res["conf"] if res["mode"] == "target" else res["conf_alt"])
-            z.writestr(f"{host} CLI for {tm} {tv}.txt", report.cli_text(res, set(), host))
+        for f in mig["files"] if mig is not None else fgt_files(res, host) if res is not None else []:
+            z.writestr(f["name"], f["content"])
         z.writestr("report.html", report_html(c))
         z.writestr("report.json", report.report_json(c))
         z.writestr("ledger.csv", report.ledger_csv(c["ledger"]))

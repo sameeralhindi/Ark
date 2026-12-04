@@ -619,5 +619,60 @@ class TestCross(unittest.TestCase):
                 self.run_model(m, f)
 
 
+def _hit_row(name, hits, last="-", first="-", made="Mon Jun 18 15:22:31 2026"):
+    # column widths of the pan.dev sample (docs/research/hitcounts.md [13]): name 65, hit count 12, timestamps 26
+    return f"{name:<65}{hits:<12}{last:<26}{'-':<26}{first:<26}{made:<26}{made}"
+
+
+# 'show rule-hit-count vsys vsys-name vsys1 rule-base security rules all' (CLI table, [13][14])
+PAN_HITS_CLI = "\n".join([
+    "admin@PA-VM> show rule-hit-count vsys vsys-name vsys1 rule-base security rules all",
+    "",
+    f"{'Rule Name':<65}{'Hit Count':<12}{'Last Hit Timestamp':<26}{'Last Reset Timestamp':<26}{'First Hit Timestamp':<26}"
+    f"{'Rule Create Timestamp':<26}Rule Modify Timestamp",
+    "-" * 207,
+    _hit_row("lan-to-internet", 510932, "Thu Dec 03 15:42:45 2026", "Mon Jun 18 15:22:31 2026"),
+    _hit_row("dns-out", 4487, "Fri Nov 27 11:21:18 2026", "Wed Jun 20 11:40:01 2026"),
+    _hit_row("web 2 - DMZ 443", 2321, "Wed Nov 18 07:27:20 2026", "Fri Jun 22 22:40:00 2026"),
+    _hit_row("disabled-test", 0),
+    _hit_row("intrazone-default", 0),
+    _hit_row("interzone-default", 40945810, "Fri Dec 04 13:51:02 2026", "Mon Jun 18 15:22:31 2026"),
+    "",
+    "admin@PA-VM> "])
+# the same op command through the XML API (type=op) [13]; a NAT rule base must not be mixed in
+PAN_HITS_XML = """<response status="success"><result><rule-hit-count><vsys><entry name="vsys1"><rule-base>
+<entry name="security"><rules>
+<entry name="lan-to-internet"><latest>yes</latest><hit-count>510932</hit-count><last-hit-timestamp>1764776565</last-hit-timestamp><last-reset-timestamp>0</last-reset-timestamp><first-hit-timestamp>1781796151</first-hit-timestamp><rule-creation-timestamp>1781796151</rule-creation-timestamp><rule-modification-timestamp>1781796151</rule-modification-timestamp></entry>
+<entry name="web 2 - DMZ 443"><latest>yes</latest><hit-count>2321</hit-count><last-hit-timestamp>1763450840</last-hit-timestamp><last-reset-timestamp>0</last-reset-timestamp><first-hit-timestamp>1781989200</first-hit-timestamp><rule-creation-timestamp>1781989200</rule-creation-timestamp><rule-modification-timestamp>1781989200</rule-modification-timestamp></entry>
+<entry name="disabled-test"><latest>yes</latest><hit-count>0</hit-count><last-hit-timestamp>0</last-hit-timestamp><last-reset-timestamp>0</last-reset-timestamp><first-hit-timestamp>0</first-hit-timestamp><rule-creation-timestamp>1781796151</rule-creation-timestamp><rule-modification-timestamp>1781796151</rule-modification-timestamp></entry>
+</rules></entry>
+<entry name="nat"><rules><entry name="snat-out"><latest>yes</latest><hit-count>77</hit-count></entry></rules></entry>
+</rule-base></entry></vsys></rule-hit-count></result></response>"""
+
+
+class HitCounts(unittest.TestCase):
+    def test_cli_table(self):
+        got = paloalto.parse_hitcounts(PAN_HITS_CLI)
+        self.assertEqual(got, {"lan-to-internet": 510932, "dns-out": 4487, "web 2 - DMZ 443": 2321, "disabled-test": 0,
+                               "intrazone-default": 0, "interzone-default": 40945810})
+        self.assertEqual(paloalto.parse_hitcounts(PAN_HITS_CLI.replace("\n", "\r\n").encode()), got)
+        self.assertEqual(paloalto.parse_hitcounts("lan-to-internet 5 -\n"), {})     # no header: nothing guessed
+
+    def test_xml_api(self):
+        self.assertEqual(paloalto.parse_hitcounts(PAN_HITS_XML),
+                         {"lan-to-internet": 510932, "web 2 - DMZ 443": 2321, "disabled-test": 0})
+        frag = '<rules><entry name="a"><hit-count>3</hit-count></entry></rules>'        # pasted fragment
+        self.assertEqual(paloalto.parse_hitcounts(frag), {"a": 3})
+        self.assertEqual(paloalto.parse_hitcounts("<response><result>"), {})            # cut off: not XML
+        self.assertEqual(paloalto.parse_hitcounts('<!DOCTYPE x [<!ENTITY e "1">]><rules><entry name="a">'
+                                                  '<hit-count>&e;</hit-count></entry></rules>'), {})
+
+    def test_keys_are_rule_names(self):
+        m = paloalto.read(fixture("panos-synthetic-11.1.xml"))
+        names = {r["name"] for r in m["rules"]}
+        got = paloalto.parse_hitcounts(PAN_HITS_CLI)
+        self.assertEqual(set(got) & names, {"lan-to-internet", "dns-out", "disabled-test"})
+
+
 if __name__ == "__main__":
     unittest.main()

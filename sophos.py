@@ -8,10 +8,15 @@ Strings and element shapes come from Sophos's own migration tool, github.com/sop
 are the exact strings SFOS is expecting for import"), tmpl/*.tmpl (Interface, VLAN, Alias, Host, IPHostGroup,
 FQDNHostGroup, Services, ServiceGroup, FirewallRule, NAT, UnicastRoute) and migrate.pl (entity order, Top/After rule
 positions, 'Any code' fallback, tar layout). Where the research notes disagree, docs/research/13 wins.
+
+IPsec (docs/research/ipsec-sophos-sonicwall.md): site-to-site tunnels are written as VPNProfile + VPNIPSecConnection
+(SiteToSite, policy-based, Status Inactive), key from opts["vpn_keys"] else a placeholder (Error mark, ledger partial).
+Support row "IPsec site-to-site", Sophos as target: Partial - "policy-based site-to-site, imported inactive; key typed
+on Review, else placeholder (any/any route-based by hand)".
 """
-import io, ipaddress, re, tarfile, time
+import io, ipaddress, re, secrets, tarfile, time
 import xml.etree.ElementTree as ET
-import analyze, model, names
+import analyze, fortigate_ir, model, names
 from model import ANY
 
 API_VERSION = "2105.1"          # what Sophos's tool emits (migrate.pl $CONTRACT_BASELINE); imports into later firmware
@@ -99,7 +104,16 @@ ANY_CODE = "Any code"            # migrate.pl: `|| 'Any code'` when the code is 
 
 # Entity order (migrate.pl @ORDER, plus Zone first since interfaces reference zones; research note 10 s1).
 ORDER = ["Zone", "Interface", "VLAN", "IPHost", "FQDNHost", "Services", "UnicastRoute", "IPHostGroup", "FQDNHostGroup",
-         "ServiceGroup", "FirewallRule", "NATRule"]
+         "ServiceGroup", "VPNProfile", "VPNIPSecConnection", "FirewallRule", "NATRule"]
+# IPsec values from the SFOS API (VPNProfile / VPNIPSecConnection pages, v21) and the Sophos tool's VPNProfile mapping
+VPN_ENC = {"des": "DES", "3des": "3DES", "aes128": "AES128", "aes192": "AES192", "aes256": "AES256",
+           "aes128gcm": "AES128GCM16", "aes256gcm": "AES256GCM16"}
+VPN_HASH = {"md5": "MD5", "sha1": "SHA1", "sha256": "SHA2_256", "sha384": "SHA2_384", "sha512": "SHA2_512"}
+DH = {1: "1(DH768)", 2: "2(DH1024)", 5: "5(DH1536)", 14: "14(DH2048)", 15: "15(DH3072)", 16: "16(DH4096)",
+      17: "17(DH6144)", 18: "18(DH8192)", 19: "19(ecp256)", 20: "20(ecp384)", 21: "21(ecp521)", 25: "25(ecp192)",
+      26: "26(ecp224)", 27: "27(ecp224bp)", 28: "28(ecp256bp)", 29: "29(ecp384bp)", 30: "30(ecp512bp)", 31: "31(curve25519)"}
+VPN_POLICIES = {"Default Policy", "DefaultHeadOffice", "DefaultRemoteAccess", "AES128_MD5", "DefaultBranchOffice",
+                "DefaultL2TP"}                    # built-in IPsec policies (API doc)
 BUILTIN_ZONES = {"lan": "LAN", "wan": "WAN", "dmz": "DMZ", "vpn": "VPN", "wifi": "WiFi"}
 # Built-in service names on SFOS (full list not published, note 10 s4). Reserved so we never overwrite a read-only
 # built-in; on READ the ones in model.WELL_KNOWN + these are assumed to mean the usual ports (with a note).
@@ -146,6 +160,36 @@ def _rng(s):
         return None
     lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
     return (lo, hi) if 0 <= lo <= hi <= 65535 else None
+
+
+def _vpn_prop(x, phase, ike):
+    """A model proposal -> (Sophos encryption, authentication) or None when Sophos cannot take it. GCM: phase 1 only with
+    IKEv2 and its PRF as authentication; phase 2 without authentication (AEAD)."""
+    p = fortigate_ir._prop(x, phase)
+    if not p:
+        return None
+    enc, _, h = p.partition("-")
+    e, a = VPN_ENC.get(enc), VPN_HASH.get(h.replace("prf", ""), "")
+    gcm = "GCM" in (e or "")
+    if not e or gcm and phase == 1 and (ike == 1 or not a) or not gcm and not a:
+        return None
+    return e, "" if gcm and phase == 2 else a
+
+
+def _vpn_nets(m, sel):
+    """Tunnel selectors (CIDRs, IPs or model address/group names) -> [IPv4Network], None if one is no IPv4 host/subnet."""
+    a, _ = model.index(m)
+    groups, out = {g["name"]: g for g in m["addr_groups"]}, []
+    for x in sel:
+        for leaf in model.flatten(x, groups):
+            o = a.get(leaf)
+            val = "0.0.0.0/0" if leaf == ANY or o and o["type"] == "any" else \
+                o["value"] if o and o["type"] in ("host", "subnet") else leaf if o is None else ""
+            try:
+                out.append(ipaddress.IPv4Network(val, strict=False))
+            except ValueError:
+                return None
+    return list(dict.fromkeys(out))
 
 
 # =====================================================================================================================
@@ -736,6 +780,7 @@ class _Reader:
     def vpns(self):
         prof = {_txt(p, "Name"): p for p in self.all("VPNProfile")}
         val = {a["name"]: a["value"] for a in self.m["addresses"]}
+        hsh = {v: k for k, v in VPN_HASH.items()}
         for e in self.all("VPNIPSecConnection"):
             for c in e.findall("Configuration") or [e]:
                 n = _txt(c, "Name")
@@ -744,18 +789,31 @@ class _Reader:
                 p = prof.get(_txt(c, "Policy"))
 
                 def algs(ph):
-                    x = p.find(ph) if p is not None else None
-                    return [f"{_txt(x, f'EncryptionAlgorithm{k}')}-{_txt(x, f'AuthenticationAlgorithm{k}')}"
-                            for k in (1, 2, 3) if _txt(x, f"EncryptionAlgorithm{k}")] if x is not None else []
+                    x, out = p.find(ph) if p is not None else None, []
+                    for k in (1, 2, 3) if x is not None else ():
+                        e, a = _txt(x, f"EncryptionAlgorithm{k}"), _txt(x, f"AuthenticationAlgorithm{k}")
+                        g = re.fullmatch(r"AES(\d+)GCM16", e, re.I)      # GCM: model spelling, phase 1 names its PRF
+                        h = hsh.get(a.upper(), "")
+                        if e:
+                            out.append(f"aes{g[1]}gcm" + (f"-prf{h}" if ph == "Phase1" and h else "") if g else f"{e}-{a}")
+                    return out
                 ike = 1 if p is not None and _txt(p, "keyexchange").lower() == "ikev1" else 2
-                self.m["vpns"].append({
-                    "name": n, "interface": self.ifname.get(_txt(c, "LocalWANPort"), _txt(c, "LocalWANPort")),
-                    "peer": _txt(c, "RemoteHost"), "ike": ike, "p1": algs("Phase1"), "p2": algs("Phase2"),
-                    "dh": [x.text.strip() for x in p.findall("Phase1/SupportedDHGroups/DHGroup") if x.text] if p is not None else [],
-                    "local": [val.get(x, x) for x in [(y.text or "").strip() for y in c.findall("LocalSubnet")] if x],
-                    "remote": [val.get(x, x) for x in _items(c, "RemoteNetwork", "Network")],
-                    "psk": _txt(c, "AuthenticationType").lower() == "presharedkey",
-                    "comment": " ".join(x for x in (_txt(c, "ConnectionType"), _txt(c, "Description")) if x)})
+                dh = [x.text.strip() for x in p.findall("Phase1/SupportedDHGroups/DHGroup") if x.text] if p is not None else []
+                v = {"name": n, "interface": self.ifname.get(_txt(c, "LocalWANPort"), _txt(c, "LocalWANPort")),
+                     "peer": _txt(c, "RemoteHost"), "ike": ike, "p1": algs("Phase1"), "p2": algs("Phase2"), "dh": dh,
+                     "local": [val.get(x, x) for x in [(y.text or "").strip() for y in c.findall("LocalSubnet")] if x],
+                     "remote": [val.get(x, x) for x in _items(c, "RemoteNetwork", "Network")],
+                     "psk": _txt(c, "AuthenticationType").lower() == "presharedkey",
+                     "comment": " ".join(x for x in (_txt(c, "ConnectionType"), _txt(c, "Description")) if x)}
+                if p is not None:                        # the Huawei keys (model.py): PFS group, lifetimes, IKEv1 mode
+                    pg = _txt(p, "Phase2/PFSGroup")
+                    v["pfs"] = "" if pg.lower() in ("", "none") else re.sub(r"\D.*", "", dh[0] if pg.lower().startswith(
+                        "sameas") and dh else pg)
+                    for k, ph in (("life1", "Phase1"), ("life2", "Phase2")):
+                        v[k] = int(_txt(p, f"{ph}/KeyLife")) if _txt(p, f"{ph}/KeyLife").isdigit() else None
+                    if ike == 1:
+                        v["mode"] = "aggressive" if _txt(p, "AuthenticationMode") == "AggressiveMode" else "main"
+                self.m["vpns"].append(v)
                 self.note("info", "vpn", f"IPsec connection '{n}' read as a summary only (pre-shared keys and "
                                          "certificates are never taken from the export).")
 
@@ -810,8 +868,9 @@ class _Writer:
         self.ifmap = {k: v for k, v in (opts.get("ifmap") or {}).items() if v and str(v.get("port") or "").strip()}
         self.notes, self.renames, self.rn, self.ledger = [], [], {}, []   # rn: F3 {kind: {old: new}}; ledger: F1 rows
         self.out = {t: [] for t in ORDER}
-        self.tail = []                # F12 comments after the last entity (IPsec: no entity is written)
-        self.taken = {"net": set(RESERVED_NET), "svc": set(RESERVED_SVC), "rule": set(), "nat": set(), "zone": set()}
+        self.taken = {"net": set(RESERVED_NET), "svc": set(RESERVED_SVC), "rule": set(), "nat": set(), "zone": set(),
+                      "vpn": set(), "vpnprof": {x.lower() for x in VPN_POLICIES}}
+        self.tunnels, self.keyed = {}, []   # IPsec: source tunnel -> (connection, remote networks); tunnels with a typed key
         self.host_type = {}           # Sophos network name -> IP | Network | IPRange | FQDN | group
         self.by_ip = {}               # "10.0.0.1" -> existing IPHost name of HostType IP
         self.net, self.svc = {}, {}   # model name -> [Sophos names] | ANY | None
@@ -854,7 +913,7 @@ class _Writer:
 
     def mark(self, tag, level, text, el=None):
         """F12: an Ark comment just before `el` in its entity list, else where the item would have been."""
-        lst = self.tail if tag == "END" else self.out[tag]
+        lst = self.out[tag]
         k = len(lst) if el is None else len(lst) - 1 if lst and lst[-1] is el else \
             next((j for j, x in enumerate(lst) if x is el), len(lst))
         lst.insert(k, _comment(level, text))
@@ -886,6 +945,7 @@ class _Writer:
         self.interfaces()
         self.addresses()
         self.services()
+        self.vpns()                   # before rules and routes: they refer to the tunnels written
         self.nat()
         self.rules()
         for n in self.dnats:
@@ -902,10 +962,6 @@ class _Writer:
             self.note("info", "nat", "NAT strategy 'safe': only NAT rules were written. Ark adds no firewall rule for a "
                                      "port forward; each one passes traffic only where a rule allows its public address and port.")
         self.routes()
-        for v in self.m.get("vpns", []):                 # IPsec stays Manual: never written to Sophos
-            self.lost("vpn", v["name"], "vpn", "warn", f"IPsec VPN '{v['name']}' (peer {v.get('peer') or '?'}) was not "
-                      "converted: create it on the Sophos box by hand (pre-shared keys and certificates are never in backups).",
-                      action="Build this IPsec connection on the Sophos box by hand.", tag="END")
         self.shadow()
         if self.renames:
             self.note("info", "names", f"Renamed {len(self.renames)} object(s) to fit Sophos name rules (no commas, "
@@ -914,7 +970,6 @@ class _Writer:
         root = E("Configuration", APIVersion=str(self.opts.get("api_version") or API_VERSION), IPS_CAT_VER="0")
         for t in ORDER:
             root.extend(self.out[t])
-        root.extend(self.tail)
         ET.indent(root, "  ")
         xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
         for p in check(xml, self.ext_ports | self.known, self.known):
@@ -927,7 +982,7 @@ class _Writer:
         return {"files": [{"name": "Entities.xml", "content": xml, "kind": "import"},
                           {"name": "sophos-import.tar", "content": tar_bytes(data), "kind": "import"}],
                 "notes": self.notes, "stats": st, "ledger": self.ledger, "renames": self.rn, "marks": marks,
-                "vpn_keys": []}                          # IPsec is never written: no typed key is in the output
+                "vpn_keys": list(self.keyed)}            # tunnels whose typed key is in the output (names only)
 
     # ---- interfaces and zones ----
     def zone_name(self, z):
@@ -1368,8 +1423,9 @@ class _Writer:
                 zs.add("VPN")
                 if i not in self.vpn_if:
                     self.vpn_if.add(i)
-                    self.note("info", "rules", f"Rules on tunnel interface {i} use the Sophos VPN zone; build that "
-                              "tunnel (or SSL VPN) on the Sophos box.")
+                    t = self.tunnels.get(i)
+                    self.note("info", "rules", f"Rules on tunnel interface {i} use the Sophos VPN zone" +
+                              (f" (IPsec connection {t[0]})." if t else "; build that tunnel (or SSL VPN) on the Sophos box."))
             else:
                 miss.append(i)
         return zs, set(mem), miss
@@ -1380,7 +1436,7 @@ class _Writer:
             return None
         return list(dict.fromkeys(self.if_port[i] for i in self.members(x) if i in self.if_port))
 
-    def net_ref(self, v, iface=""):
+    def net_ref(self, v, iface="", why="NAT"):
         """Model address name / literal IP / 'interface' -> Sophos names, ANY or None."""
         v = str(v or "").strip()
         if v in ("", ANY):
@@ -1404,7 +1460,7 @@ class _Writer:
             return [self.by_ip[val]]
         if val not in self.synth:
             self.synth[val] = self.host({"name": re.sub(_BAD, "_", f"ip_{val}"), "type": t, "value": val,
-                                         "comment": "created for NAT"})
+                                         "comment": f"created for {why}"})
         return self.synth[val]
 
     def one(self, v, kinds, iface=""):
@@ -1429,6 +1485,169 @@ class _Writer:
                 return self.svc[s["name"]]
         self.svc[key] = self.service(model.svc(key, proto, dst=[[lo, hi]], comment="created for NAT"))
         return self.svc[key]
+
+    # ---- IPsec ----
+    def vpns(self):
+        """Site-to-site tunnels -> VPNProfile + VPNIPSecConnection (SiteToSite, policy-based), imported Inactive. Written
+        only where Sophos takes every part: one mapped port, a fixed peer (IPv4 or name), a pre-shared key, real local and
+        remote IPv4 networks (Sophos's own tool refuses Any), a proposal and DH group of Sophos's lists. The key typed on
+        Review goes in, else a placeholder (Error mark, ledger partial)."""
+        keys = self.opts.get("vpn_keys") if isinstance(self.opts.get("vpn_keys"), dict) else {}
+        by, n_ok = {i["name"]: i for i in self.m["interfaces"]}, 0
+        for v in self.m.get("vpns") or []:
+            nm, peer = str(v.get("name") or ""), str(v.get("peer") or "").strip()
+            tag = f"IPsec VPN '{nm}' (peer {peer or '?'})"
+            self.hush = EXISTS if v.get("exists") else ""
+            why, refused, chg, part = [], False, [], []
+            ports = self.ports_for(v.get("interface")) or []
+            if len(ports) != 1:
+                why.append(f"its interface {v.get('interface') or '(none)'} is not mapped to one Sophos port")
+            try:
+                peer_ip = str(ipaddress.IPv4Address(peer))
+            except ValueError:
+                peer_ip = ""
+                if not sfos_fqdn(peer):
+                    why.append("the peer is not a fixed IPv4 address or name (dial-up)")
+            if v.get("ike") not in (1, 2) or not v.get("psk"):
+                why.append("only IKEv1/IKEv2 with a pre-shared key is written")
+            ike = v["ike"] if v.get("ike") in (1, 2) else 2
+            ph, top = [], 1 if ike == 1 and v.get("mode") == "aggressive" else 3   # aggressive mode: one pair per phase
+            for k in (1, 2):
+                src = v.get(f"p{k}") or []
+                got = list(dict.fromkeys(x for x in (_vpn_prop(y, k, ike) for y in src) if x))
+                if not src:
+                    why.append(f"its phase {k} proposals are not set")
+                elif not got:
+                    refused = True
+                    why.append(f"none of its phase {k} proposals ({', '.join(src)}) is one Sophos takes (DES, 3DES, AES or "
+                               "AES-GCM with MD5/SHA1/SHA2; GCM in phase 1 only with IKEv2)")
+                elif len(got) < len(src):
+                    chg.append(f"phase {k} proposals Sophos does not take were left out")
+                if len(got) > top:
+                    chg.append(f"phase {k}: Sophos takes {top} proposal(s)" + (" in aggressive mode" if top == 1 else "") +
+                               f", {len(got) - top} left out")
+                if k == 2 and any(not a for _, a in got[:top]):
+                    chg.append("phase 2 AES-GCM written without an authentication algorithm (AEAD); check the profile")
+                ph.append(got[:top])
+            dh = list(dict.fromkeys(int(g.group()) for g in (re.match(r"\d+", str(x).replace("group", ""))
+                                                             for x in v.get("dh") or []) if g))
+            groups = [g for g in dh if g in DH]
+            if dh and not groups:
+                refused = True
+                why.append(f"its DH group(s) {', '.join(map(str, dh))} are not Sophos groups")
+            elif len(groups) < len(dh):
+                chg.append(f"DH group(s) {', '.join(str(g) for g in dh if g not in DH)} left out (not Sophos groups)")
+            if not dh:
+                groups = [14]
+                part.append("the source names no DH group: group 14 written; check it against the peer")
+            L, R = _vpn_nets(self.m, v.get("local") or []), _vpn_nets(self.m, v.get("remote") or [])
+            if L is None or R is None:
+                why.append("its protected networks are not plain IPv4 hosts or subnets")
+            elif not L or not R or any(n.prefixlen == 0 for n in L + R):
+                why.append("its protected networks are any (route-based): a Sophos site-to-site connection needs the real "
+                           "local and remote networks; build it as a route-based (tunnel interface) connection by hand")
+            elif v.get("pairs"):
+                have = {(a, b) for x, y in v["pairs"] for a in _vpn_nets(self.m, [x]) or [] for b in _vpn_nets(self.m, [y]) or []}
+                extra = sum((a, b) not in have for a in L for b in R)
+                if extra:
+                    chg.append(f"Sophos joins every local with every remote network: {extra} pair(s) the source did not "
+                               "encrypt now use the tunnel too")
+            if why:
+                self.lost("vpn", nm, "vpn", "warn", f"{tag} not converted: {'; '.join(dict.fromkeys(why))}. Create it on "
+                          "the Sophos box by hand.", "unsupported" if refused else "manual",
+                          "Build this IPsec connection on the Sophos box by hand.", "VPNIPSecConnection", line=v.get("line"))
+                continue
+            if "pfs" in v:
+                p = re.sub(r"\D", "", str(v["pfs"] or ""))
+                pfs = DH.get(int(p), "") if p else "None"
+                if not pfs:
+                    pfs = "None"
+                    part.append(f"PFS group {p} is not a Sophos group: written without PFS; set one both ends take")
+            else:
+                pfs = "None"
+                chg.append("PFS is not known from the source: written without PFS; check it against the peer")
+            life = []
+            for key, dflt in (("life1", 28800), ("life2", 3600)):
+                x = v.get(key)
+                ok = isinstance(x, int) and not isinstance(x, bool)
+                life.append(str(min(86400, max(120, x)) if ok else dflt))
+                if ok and life[-1] != str(x):
+                    chg.append(f"{'IKE' if key == 'life1' else 'IPsec'} lifetime {x} s written as {life[-1]} s (Sophos: 120-86400)")
+            i = by.get(v.get("interface")) or {}
+            lid = str(v.get("local_ip") or "").strip() or ((i.get("ip") or "").split("/")[0] if i.get("mode", "static") ==
+                                                           "static" else "")
+            try:
+                lid = str(ipaddress.IPv4Address(lid))
+            except ValueError:
+                lid = ""
+                part.append("local ID not written (no static address on its interface): set it if the peer checks it")
+            if not peer_ip:
+                part.append("remote ID not written (the peer is a name): set it if the peer sends one")
+            key = keys.get(nm)
+            if key is not None and not (isinstance(key, str) and re.fullmatch(r"[ -~]{5,64}", key)):
+                self.note("warn", "vpn", f"{tag}: the typed key is not 5 to 64 printable ASCII characters, as Sophos needs, "
+                                         "so it was not written. Enter it on the Sophos box.")
+                key = None
+            if not key:
+                part.insert(0, "pre-shared key not entered: a PLACEHOLDER key was written; enter the real key before "
+                               "activating the connection")
+            conn = self.vpn_name(nm)
+            prof = names.fit("sophos", "vpn", f"{conn[:53]}_policy", self.taken["vpnprof"])[0]
+            lnames = [x for n in L for x in self.net_ref(str(n), why="IPsec") or []]
+            rnames = [x for n in R for x in self.net_ref(str(n), why="IPsec") or []]
+            algs = lambda got: [E(f"{w}Algorithm{k}", p[j] if p else "") for k, p in enumerate(got + [None] * (3 - len(got)), 1)
+                                for j, w in enumerate(("Encryption", "Authentication"))]
+            self.put("VPNProfile", E(
+                "VPNProfile", E("Name", prof), E("Description", f"Ark: IPsec policy of {conn}"), E("KeyingMethod", "Automatic"),
+                E("AllowReKeying", "Enable"), E("KeyNegotiationTries", "5"),
+                E("AuthenticationMode", "AggressiveMode" if ike == 1 and v.get("mode") == "aggressive" else "MainMode"),
+                E("PassDataInCompressedFormat", "Disable"),
+                E("Phase1", algs(ph[0]), E("SupportedDHGroups", [E("DHGroup", DH[g]) for g in groups]), E("KeyLife", life[0]),
+                  E("ReKeyMargin", "90"), E("RandomizeRe-KeyingMarginBy", "100"), E("DeadPeerDetection", "Enable"),
+                  E("CheckPeerAfterEvery", "30"), E("WaitForResponseUpto", "120"), E("ActionWhenPeerUnreachable", "Disconnect")),
+                E("Phase2", algs(ph[1]), E("PFSGroup", pfs), E("KeyLife", life[1])), E("sha2_96_truncate", "no"),
+                E("keyexchange", f"ikev{ike}"), transactionid=""))
+            el = self.put("VPNIPSecConnection", E("VPNIPSecConnection", E(
+                "Configuration", E("Name", conn), E("Description", (f"Ark from {nm}" + (f": {v['comment']}" if v.get("comment")
+                                                                                        else ""))[:255]),
+                E("ConnectionType", "SiteToSite"), E("Policy", prof), E("ActionOnVPNRestart", "RespondOnly"),
+                E("AuthenticationType", "PresharedKey"), E("SubnetFamily", "IPv4"), E("EndpointFamily", "IPv4"),
+                E("LocalWANPort", ports[0]), E("AliasLocalWANPort", ports[0]), E("RemoteHost", peer_ip or peer),
+                E("NATedLAN"), [E("LocalIDType", "IP Address"), E("LocalID", lid)] if lid else None,
+                E("RemoteNetwork", [E("Network", x) for x in rnames]),
+                [E("RemoteIDType", "IP Address"), E("RemoteID", peer_ip)] if peer_ip else None,
+                E("UserAuthenticationMode", "Disable"), E("AllowedUser", E("User")), E("Protocol", "ALL"), E("LocalPort"),
+                E("RemotePort"), E("DisconnectOnIdleInterval"), E("Status", "Inactive"),
+                E("PresharedKey", key or f"CHANGE_ME_{secrets.token_hex(8)}"), E("Username"), E("Password"),
+                [E("LocalSubnet", x) for x in lnames]), transactionid=""))
+            reason = "; ".join(part + chg + ["imported Inactive: activate it at cutover"])
+            self.row("vpn", nm, "partial" if part else "changed", reason, ("Enter the real pre-shared key, c" if not key else
+                     "C") + "heck it, then activate it in VPN > IPsec connections.", conn, v.get("line"), "VPNIPSecConnection",
+                     el, mark=bool(key and (part or chg)))
+            self.tunnels[nm] = (conn, R)
+            if not self.hush:
+                n_ok += 1
+                if key:
+                    self.keyed.append(nm)               # F13: the typed key is in the output, never in notes
+                else:
+                    self.mark("VPNIPSecConnection", "Error", f"vpn '{nm}': {reason}", el)
+                    self.note("warn", "vpn", f"IPsec connection {conn} written with a PLACEHOLDER pre-shared key: enter the "
+                                             "real key on the Sophos box before activating it.")
+        self.hush = ""
+        if n_ok:
+            self.note("info", "vpn", f"{n_ok} IPsec tunnel(s) written as policy-based site-to-site connections, imported "
+                                     "Inactive (activate them at cutover; the old firewall still holds these tunnels). Their "
+                                     "traffic is in the VPN zone: Sophos needs firewall rules between VPN and your zones "
+                                     "(rules on the source's tunnel interfaces were written with the VPN zone).")
+
+    def vpn_name(self, old):
+        """IPsec connection name: a letter first, then letters, digits, '_' (API); renames are recorded."""
+        n = re.sub(r"[^A-Za-z0-9_]", "_", old)
+        n = names.fit("sophos", "vpn", n if re.match(r"[A-Za-z]", n) else "VPN_" + n, self.taken["vpn"])[0]
+        if n != old:
+            self.renames.append(f"{old} -> {n}")
+            self.rn.setdefault("vpn", {})[old] = n
+        return n
 
     # ---- NAT ----
     def natrule(self, name, enabled, comment, src=ANY, dst=ANY, svcs=ANY, ins=None, outs=None, ts="Original",
@@ -1813,6 +2032,11 @@ class _Writer:
                 except ValueError:
                     fail(f"{tag} not converted: gateway '{gw}' is not an IPv4 address.")
                     continue
+            t = self.tunnels.get(r.get("interface"))
+            if t and any(net.subnet_of(x) for x in t[1]):
+                self.row("route", key, "converted", f"carried by IPsec connection {t[0]} (Sophos routes the remote networks "
+                         "of a site-to-site connection itself)", target=t[0], line=r.get("line"))
+                continue
             ports = self.ports_for(r.get("interface"))
             if ports == []:
                 fail(f"{tag} via {r.get('interface')} not converted: that interface is not mapped to a Sophos port.")
@@ -1857,7 +2081,7 @@ def check(xml_text, ports=(), known=()):
     known = set(known)
     nets, svcs, zones, rules, prob = set(known), set(known), {"LAN", "WAN", "DMZ", "VPN", "WiFi"} | known, set(known), []
     ports = set(ports)
-    hosts_ip, hosts_fq, plain_svcs = set(known), set(known), set(known)
+    hosts_ip, hosts_fq, plain_svcs, profs = set(known), set(known), set(known), set(known) | VPN_POLICIES
 
     def need(kind, have, names, who):
         prob.extend(f"{who}: unknown {kind} '{x}'" for x in names if x not in have)
@@ -1874,6 +2098,21 @@ def check(xml_text, ports=(), known=()):
         if e.tag == "UnicastRoute":
             if _txt(e, "Interface"):
                 need("port", ports, [_txt(e, "Interface")], "UnicastRoute")
+            continue
+        if e.tag == "VPNProfile":
+            profs.add(n)
+            continue
+        if e.tag == "VPNIPSecConnection":
+            c = e.find("Configuration")
+            who = f"{e.tag} '{_txt(c, 'Name')}'"
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", _txt(c, "Name")):
+                prob.append(f"{who}: bad name (a letter, then letters, digits, _; max 100)")
+            need("IPsec policy", profs, [_txt(c, "Policy")], who)
+            need("port", ports, [_txt(c, "LocalWANPort")], who)
+            need("IP host", hosts_ip, [(x.text or "").strip() for x in c.findall("LocalSubnet")] +
+                 _items(c, "RemoteNetwork", "Network"), who)
+            if not 5 <= len(_txt(c, "PresharedKey")) <= 64:
+                prob.append(f"{who}: the pre-shared key must be 5 to 64 characters")
             continue
         lim = 50 if e.tag in ("Services", "ServiceGroup") else 60
         if not n or len(n) > lim or "," in n or n[0] in "#(":

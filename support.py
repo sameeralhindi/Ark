@@ -13,6 +13,7 @@ _HAND = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortig
          ("asa", "fortigate"), ("asa", "sophos"), ("fortigate", "asa"), ("sophos", "asa"), ("asa", "asa"))
 PAIRS = _HAND + tuple((s, t) for s in VENDORS for t in VENDORS if (s, t) not in _HAND)
 
+_SO_VPN = "policy-based site-to-site, imported inactive; key typed on Review, else placeholder (any/any route-based by hand)"   # sophos.py _Writer.vpns
 # feature: (FGT->FGT, FGT->Sophos, Sophos->FGT, Sophos->Sophos), each (status, detail)
 _T = {
     "Interfaces and VLANs": ((S, "copied; ports remapped; hardware keys from the new model"),
@@ -46,8 +47,8 @@ _T = {
     "Central NAT": ((S, "copied"), (P, "single-entry central SNAT -> NAT rule; others noted"), (P, "written as policy NAT"),
                     (N, "")),
     "IP pools": ((S, "copied"), (P, "one IP host or range"), (P, "IP pool, overload"), (P, "one IP host or range")),
-    "IPsec site-to-site": ((S, "copied; ENC keys load only with private-data-encryption off"), (M, "summary noted; build it on Sophos"),
-                           (P, "written with a RANDOM key: enter the real key"), (M, "summary noted; build it by hand")),
+    "IPsec site-to-site": ((S, "copied; ENC keys load only with private-data-encryption off"), (P, _SO_VPN),
+                           (P, "written with a RANDOM key: enter the real key"), (P, _SO_VPN)),
     "SSL VPN": ((P, "copied; tunnel mode removed on 7.6.3+ (noted)"), (M, "noted"), (N, ""), (N, "")),
     "Dial-up VPN": ((S, "copied"), (M, "noted"), (M, "not written; noted"), (M, "noted")),
     "Users and groups": ((S, "copied with ENC passwords"), (M, "names only; user rules disabled"),
@@ -115,7 +116,7 @@ _A = {
     "Central NAT": ((P, "twice NAT read in order; translate-both noted"), (P, "twice NAT read in order; translate-both noted"),
                     (P, "central SNAT -> twice NAT after-auto"), (N, ""), (P, "twice NAT; translate-both noted")),
     "IP pools": ((P, "dynamic NAT pools -> IP pool"), (P, "one IP host or range"), (P, "PAT pool"), (P, "PAT pool"), (P, "PAT pool")),
-    "IPsec site-to-site": ((P, "crypto map -> tunnel; RANDOM key unless typed on Review"), (M, "summary noted; build it on Sophos"),
+    "IPsec site-to-site": ((P, "crypto map -> tunnel; RANDOM key unless typed on Review"), (P, _SO_VPN),
                            (P, _ASA_VPN), (P, _ASA_VPN), (P, "crypto map + tunnel-group; key typed on Review, else RANDOM")),
     "SSL VPN": ((M, "AnyConnect/webvpn noted"), (M, "AnyConnect/webvpn noted"), (M, "noted"), (N, ""), (M, "AnyConnect/webvpn noted")),
     "Dial-up VPN": ((M, "dynamic crypto maps noted"), (M, "dynamic crypto maps noted"), (M, "noted"), (M, "noted"),
@@ -254,11 +255,11 @@ _WR = {
                     (P, "NAT rulebase in order"), (P, "nat-policy in order"), (P, "NAT policies, priority in order")),
     "IP pools": ((P, "IP pool"), (P, "one IP host or range"), (P, "PAT pool"), (P, "translated addresses"),
                  (P, "nat address-group"), (P, "translated-source object")),
-    "IPsec site-to-site": ((P, "RANDOM key unless typed on Review"), (M, "summary noted; build it on Sophos"),
+    "IPsec site-to-site": ((P, "RANDOM key unless typed on Review"), (P, _SO_VPN),
                            (P, "crypto map + tunnel-group; key typed on Review, else RANDOM"),
                            (P, "IKE gateway + tunnel; key typed on Review, else RANDOM"),
                            (P, "policy-based IPsec for real selectors (any/any route-based by hand); key typed on Review, else RANDOM"),
-                           (M, "noted; build the VPN policy by hand")),
+                           (P, "site-to-site VPN policy, one proposal per phase; key typed on Review, else RANDOM and disabled (any remote / route-based by hand)")),
     "Users and groups": ((M, "user rules written disabled"), (M, "user rules written disabled"),
                          (M, "user rules written inactive"), (M, "user rules written disabled"),
                          (M, "user rules written disabled"), (M, "user rules written disabled")),

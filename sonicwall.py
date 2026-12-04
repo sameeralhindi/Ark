@@ -17,10 +17,15 @@ How SonicOS objects land in the model:
               the outbound interface -> "interface"), nothing translated -> identity; both translated -> not carried.
   addresses   Addr gets an extra key "zone" (the SonicOS zone assignment of the object).
   routes      .exp route keys are not publicly documented: pbrObj* and routePol* families are read and noted.
-Sources, syntax tables and open questions: docs/research/sonicwall.md.
+  IPsec       site-to-site tunnels with a pre-shared key, a fixed peer, a mapped WAN port and real remote networks are
+              written as 'vpn policy site-to-site' (one IKE and one IPsec proposal, the first SonicOS takes); the key typed
+              on Review, else a RANDOM one and the policy left disabled (Error mark). Support row "IPsec site-to-site",
+              SonicWall as target: Partial - "site-to-site VPN policy, one proposal per phase; key typed on Review, else
+              RANDOM and disabled (any remote / route-based by hand)".
+Sources, syntax tables and open questions: docs/research/sonicwall.md, docs/research/ipsec-sophos-sonicwall.md.
 """
-import base64, binascii, ipaddress, re, shlex, sys, urllib.parse
-import model
+import base64, binascii, ipaddress, re, secrets, shlex, sys, urllib.parse
+import fortigate_ir, model
 import names as _names
 from model import ANY, note
 
@@ -40,6 +45,11 @@ ICMP = {0: "echo-reply", 3: "destination-unreachable", 4: "source-quench", 5: "r
         18: "address-mask-reply", 30: "traceroute", 31: "datagram-error", 32: "mobile-host-redirect",
         35: "mobile-registration-request", 36: "mobile-registration-reply", 37: "domain-name", 38: "domain-name-reply"}
 ICMP_BY_NAME = {v: k for k, v in ICMP.items()}
+# SonicOS 7 E-CLI proposal values (guide: 'proposal ike' / 'proposal ipsec'); keys are fortigate_ir._prop spellings
+VPN_ENC1 = {"des": "des", "3des": "triple-des", "aes128": "aes-128", "aes192": "aes-192", "aes256": "aes-256"}
+VPN_ENC2 = dict(VPN_ENC1, aes128gcm="aes-gcm16-128", aes256gcm="aes-gcm16-256")
+VPN_HASH = {"md5": "md5", "sha1": "sha-1", "sha256": "sha-256", "sha384": "sha-384", "sha512": "sha-512"}
+VPN_DH = (1, 2, 5, 14, 19, 20, 21, 25, 26)
 IP_KW = {47: "gre", 50: "esp", 51: "ah", 88: "eigrp"}       # keyword services without a sub-type; others: custom <n>
 IP_BY_KW = dict({v: k for k, v in IP_KW.items()}, ipcomp=108, l2tp=115, **{"6over4": 41})
 
@@ -880,7 +890,9 @@ def _cli_vpn(m, t, sub):
         elif x[:2] == ["auth-method", "shared-secret"]:
             cur["psk"] = True
         elif x[0] == "proposal" and len(x) > 3:
-            cur["_p"][(x[1], x[2])] = x[3]
+            cur["_p"][(x[1], x[2])] = x[-1]              # 'perfect-forward-secrecy dh-group 14' -> 14
+        elif x[:4] == ["no", "proposal", "ipsec", "perfect-forward-secrecy"]:
+            cur["_p"][("ipsec", "perfect-forward-secrecy")] = ""
         elif x[0] == "network" and len(x) > 2:
             nm_ = x[-1] if x[-2] in ("name", "group") else ""
             cur["local" if x[1] == "local" else "remote"] = _nets(m, nm_)
@@ -893,15 +905,24 @@ def _cli_vpn(m, t, sub):
         if not p:
             continue
         v["ike"] = 2 if p.get(("ike", "exchange")) == "ikev2" else 1
+        if p.get(("ike", "exchange")) in ("main", "aggressive"):
+            v["mode"] = p[("ike", "exchange")]
         h = lambda x: {"sha-1": "sha1", "sha1": "sha1", "md5": "md5", "sha-256": "sha256", "sha256": "sha256",
                        "sha-384": "sha384", "sha-512": "sha512"}.get(str(x).lower())
         for ph, key in (("ike", "p1"), ("ipsec", "p2")):
             e, a = p.get((ph, "encryption"), ""), h(p.get((ph, "authentication")))
             e = "3des" if e == "triple-des" else e
-            if e and a:
+            if e.startswith("aes-gcm16-") and ph == "ipsec":
+                v[key] = [f"aes{e[10:]}gcm"]             # AEAD: no authentication part (model spelling)
+            elif e and a:
                 v[key] = [f"{e}-{a}"]
         d = p.get(("ike", "dh-group"), "")
         v["dh"] = [d] if d.isdigit() else []
+        if ("ipsec", "perfect-forward-secrecy") in p:
+            v["pfs"] = p[("ipsec", "perfect-forward-secrecy")]
+        for k, ph in (("life1", "ike"), ("life2", "ipsec")):
+            if str(p.get((ph, "lifetime"), "")).isdigit():
+                v[k] = int(p[(ph, "lifetime")])
 
 
 def check(text, known=()):
@@ -929,6 +950,8 @@ def check(text, known=()):
             used += [("svc" if "service" in k else "addr", v[1], ln) for k, v in o.items()
                      if isinstance(v, tuple) and v[0] in ("name", "group", "fqdn")]
             used += [("zone", o[k], ln) for k in ("from", "to") if c == "access-rule" and k in o]
+        elif c == "vpn":
+            used += [("addr", x[-1], ln) for _, x in sub if x[0] == "network" and len(x) > 3 and x[-2] in ("name", "group")]
     return [f"line {ln}: {what} {n} is not defined in the script" for what, n, ln in used
             if n not in have[what] and n not in known]
 
@@ -978,6 +1001,30 @@ def _lit(t, v):
     return None
 
 
+def _vpn_prop(x, phase):
+    """A model proposal -> (SonicOS encryption, authentication) or None. GCM: phase 2 only, without authentication."""
+    p = fortigate_ir._prop(x, phase)
+    enc, _, h = (p or "").partition("-")
+    e, a = (VPN_ENC2 if phase == 2 else VPN_ENC1).get(enc), VPN_HASH.get(h, "")
+    return None if not e or "gcm" not in e and not a else (e, "" if "gcm" in e else a)
+
+
+def _vpn_nets(m, sel):
+    """Tunnel selectors (CIDRs, IPs or model address/group names) -> [IPv4Network], None if one is no IPv4 host/subnet."""
+    a, _ = model.index(m)
+    groups, out = {g["name"]: g for g in m["addr_groups"]}, []
+    for x in sel:
+        for leaf in model.flatten(x, groups):
+            o = a.get(leaf)
+            val = "0.0.0.0/0" if leaf == ANY or o and o["type"] == "any" else \
+                o["value"] if o and o["type"] in ("host", "subnet") else leaf if o is None else ""
+            try:
+                out.append(ipaddress.IPv4Network(val, strict=False))
+            except ValueError:
+                return None
+    return list(dict.fromkeys(out))
+
+
 def _version():
     main = sys.modules.get("__main__")
     if getattr(main, "APP", "") == "Ark":
@@ -991,7 +1038,8 @@ def _version():
 
 def write(m, opts=None):
     """-> {"files": [combined script, NN-section files..., README-load-order.txt] (kind "script"), "notes", "stats",
-    "ledger" (one row per source object), "renames" {kind: {old: new}}, "vpn_keys": [] (IPsec is never written)}."""
+    "ledger" (one row per source object), "renames" {kind: {old: new}}, "vpn_keys": [tunnels whose typed key is in the
+    output]}."""
     try:
         return _Writer(m, opts or {}).run()
     except Exception as e:                               # contract: odd input gives a note, not a crash
@@ -1012,11 +1060,12 @@ class _Writer:
         self.sg = {g["name"]: g for g in m["svc_groups"]}
         self.zones = {z["name"]: z for z in m["zones"]}
         self.sec = {k: [] for _, k in PARTS}
-        self.taken = {k: set() for k in ("addr", "svc", "rule", "nat", "route")}
+        self.taken = {k: set() for k in ("addr", "svc", "rule", "nat", "route", "vpn")}
         self.taken["zone"] = {z.lower() for z in BUILTIN_ZONES}
         self.taken["svc"] |= RESERVED_SVC
         self.aname, self.sname, self.port_of, self.zone_of, self.new_zones = {}, {}, {}, {}, {}
         self.used_dst, self.gw_done, self.pnat = set(), set(), []
+        self.tunnels, self.keyed = {}, []                # IPsec: source tunnel -> (policy name, remote networks); typed keys
         self.unmapped = {"rules": 0, "NAT policies": 0, "routes": 0}   # left out for want of a port map row
 
     # -- bookkeeping (as fortigate_ir) --
@@ -1057,6 +1106,7 @@ class _Writer:
 
     def run(self):
         self.interfaces()
+        self.vpns()                                      # before objects and rules: zones of tunnel networks and interfaces
         self.carry()
         self.rules()
         self.nats()
@@ -1069,11 +1119,6 @@ class _Writer:
                                   "because their interfaces are not mapped to SonicWall ports" + ("" if self.ifmap else
                                   " (the port map is empty)") + ": fill in a SonicWall port for every interface in the port "
                                   "map, then write again. Each one has its own note."})
-        for v in self.m["vpns"]:                         # IPsec is never written: Manual, with its Error mark in 10-vpn
-            self.say("warn", "vpn", f"IPsec tunnel {v['name']} (peer {v.get('peer') or '?'}) was not converted: build the "
-                     "VPN policy on the SonicWall by hand (pre-shared keys are never in backups).", ("vpn", v["name"]), "manual",
-                     "Build this VPN policy on the SonicWall by hand.")
-            self.sec["vpn"].append((None, ("vpn", v["name"])))
         self.fill()
         stats = {k: sum(1 for e in self.sec[k] if e[0]) for _, k in PARTS}
         stats = {k: v for k, v in stats.items() if v}
@@ -1087,7 +1132,7 @@ class _Writer:
             led.append(dict(r, target=r["target"] or next((x["target"] for x in rs if x["target"]), ""),
                             line=r["line"] if r["line"] is not None else next((x["line"] for x in rs if x["line"] is not None), None)))
         return {"files": files, "notes": self.notes, "stats": stats, "ledger": led, "renames": self.m.get("renames") or {},
-                "vpn_keys": []}
+                "vpn_keys": list(self.keyed)}
 
     def fill(self):
         """A ledger row for every source object no step reported on (F1)."""
@@ -1268,6 +1313,134 @@ class _Writer:
             self.say("warn", "interface", "The script changes interfaces " + ", ".join(shown) + ". Paste it from the "
                      "console or a port it does not change; take these ports out of PortShield first.")
 
+    # -- IPsec --
+    def vpns(self):
+        """Site-to-site tunnels -> 'vpn policy site-to-site' (SonicOS 7 E-CLI guide). Written only for a pre-shared key, a
+        fixed peer, a mapped port and real remote networks; one IKE and one IPsec proposal and one DH group (the first
+        SonicOS takes). Networks become address objects (remote ones in zone VPN; several: a group). The key typed on
+        Review goes in; else a RANDOM one, the policy is left disabled and marked Error."""
+        keys = self.opts.get("vpn_keys") if isinstance(self.opts.get("vpn_keys"), dict) else {}
+        for v in self.m["vpns"]:
+            nm, peer = str(v.get("name") or ""), str(v.get("peer") or "").strip()
+            lk, tag = ("vpn", nm), f"IPsec tunnel {nm} (peer {peer or '?'})"
+            why, refused, chg, part, props = [], False, [], [], []
+            port = self.port_of.get(v.get("interface"))
+            if not port:
+                why.append(f"its interface {v.get('interface') or '(none)'} is not mapped to a SonicWall port")
+            if peer in ("dynamic", "0.0.0.0") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*", peer):
+                why.append("the peer is not a fixed address or name (dial-up)")
+            if v.get("ike") not in (1, 2) or not v.get("psk"):
+                why.append("only IKEv1/IKEv2 with a pre-shared key is written")
+            for k in (1, 2):
+                src = v.get(f"p{k}") or []
+                got = list(dict.fromkeys(x for x in (_vpn_prop(y, k) for y in src) if x))
+                if not src:
+                    why.append(f"its phase {k} proposals are not set")
+                elif not got:
+                    refused = True
+                    why.append(f"none of its phase {k} proposals ({', '.join(src)}) is one SonicOS takes (DES, 3DES, AES"
+                               + (" or AES-GCM" if k == 2 else "") + " with MD5/SHA-1/SHA-2)")
+                elif len(src) > 1:
+                    chg.append(f"phase {k}: SonicOS takes one proposal; {' '.join(x for x in got[0] if x)} written, "
+                               f"{len(src) - 1} other(s) left out")
+                props.append(got[0] if got else None)
+            dh = list(dict.fromkeys(int(g.group()) for g in (re.match(r"\d+", str(x).replace("group", ""))
+                                                             for x in v.get("dh") or []) if g))
+            groups = [g for g in dh if g in VPN_DH]
+            if dh and not groups:
+                refused = True
+                why.append(f"its DH group(s) {', '.join(map(str, dh))} are not SonicOS groups (1 2 5 14 19 20 21 25 26)")
+            elif len(dh) > 1:
+                chg.append(f"SonicOS takes one DH group: {groups[0]} written, {', '.join(str(g) for g in dh if g != groups[0])} "
+                           "left out")
+            if not dh:
+                groups = [14]
+                part.append("the source names no DH group: group 14 written; check it against the peer")
+            L, R = _vpn_nets(self.m, v.get("local") or []), _vpn_nets(self.m, v.get("remote") or [])
+            if L is None or R is None:
+                why.append("its protected networks are not plain IPv4 hosts or subnets")
+            elif not R or any(n.prefixlen == 0 for n in R):
+                why.append("its remote networks are any (route-based): build it as a tunnel-interface VPN policy with "
+                           "routes by hand")
+            elif v.get("pairs"):
+                have = {(a, b) for x, y in v["pairs"] for a in _vpn_nets(self.m, [x]) or [] for b in _vpn_nets(self.m, [y]) or []}
+                extra = sum((a, b) not in have for a in L or [ipaddress.IPv4Network("0.0.0.0/0")] for b in R)
+                if extra:
+                    chg.append(f"SonicOS joins every local with every remote network: {extra} pair(s) the source did not "
+                               "encrypt now use the tunnel too")
+            if why:
+                self.say("warn", "vpn", f"{tag} not written: {'; '.join(dict.fromkeys(why))}. Build the VPN policy on the "
+                         "SonicWall by hand.", lk, "unsupported" if refused else "manual",
+                         "Build this VPN policy on the SonicWall by hand.")
+                self.sec["vpn"].append((None, lk))
+                continue
+            if lk in self.exists:                        # compare delta: on the box already, nothing (objects too) written
+                self.put("vpn", [], lk, nm)
+                self.tunnels[nm] = (nm, R)
+                continue
+            pfs = re.sub(r"\D", "", str(v.get("pfs") or ""))
+            if "pfs" not in v:
+                chg.append("PFS is not known from the source: written off; check it against the peer")
+            elif pfs and int(pfs) not in VPN_DH:
+                part.append(f"PFS group {pfs} is not a SonicOS group: written off; set one both ends take")
+                pfs = ""
+            key = keys.get(nm)
+            if key is not None and not (isinstance(key, str) and re.fullmatch(r"[!-~]{5,128}", key) and
+                                        not re.search(r"[\"\\?#]", key)):
+                self.say("warn", "vpn", f"{tag}: the typed key holds a space, quote, backslash, '?', '#', a control or "
+                         "non-ASCII character, or is not 5 to 128 characters, which a pasted script cannot carry, so it was "
+                         "not written. Enter it on the SonicWall by hand.")
+                key = None
+            name = self.fit("vpn", "vpn", nm, lk)
+            life = [str(x) if isinstance(x, int) and not isinstance(x, bool) and x >= 120 else "28800"
+                    for x in (v.get("life1"), v.get("life2"))]
+            (e1, a1), (e2, a2) = props
+            ike = "ikev2" if v["ike"] == 2 else "aggressive" if v.get("mode") == "aggressive" else "main"
+            on = bool(key) and "disabled on the source" not in (v.get("comment") or "")
+            if key and not on:
+                chg.append("disabled on the source: written disabled")
+            lines = [f"vpn policy site-to-site {_q(name)}", "    enable" if on else "    no enable",
+                     f"    gateway primary {peer}", "    auth-method shared-secret"] + \
+                ([] if key else ["# Error: vpn " + re.sub(r"[\"\\?]", " ", nm) + ": RANDOM shared secret (no key was typed "
+                                 "for this tunnel) and the policy is written disabled: enter the peer's key, then enable it"]) + \
+                [f"        shared-secret {key or secrets.token_urlsafe(24)}", "        exit",
+                 f"    network local {self.vpn_side(name, 'local', L)}", f"    network remote {self.vpn_side(name, 'remote', R)}",
+                 f"    proposal ike exchange {ike}", f"    proposal ike encryption {e1}", f"    proposal ike authentication {a1}",
+                 f"    proposal ike dh-group {groups[0]}", f"    proposal ike lifetime {life[0]}", "    proposal ipsec protocol esp",
+                 f"    proposal ipsec encryption {e2}"] + ([f"    proposal ipsec authentication {a2}"] if a2 else []) + \
+                [f"    proposal ipsec perfect-forward-secrecy dh-group {pfs}" if pfs else
+                 "    no proposal ipsec perfect-forward-secrecy", f"    proposal ipsec lifetime {life[1]}",
+                 f"    bound-to interface {port}", "    exit"]
+            if not key:
+                part.insert(0, "RANDOM shared secret written and the policy left disabled: enter the peer's key, then enable it")
+            self.put("vpn", lines, lk, name)
+            self.add(lk, "partial" if part else "changed" if chg else "converted", "; ".join(part + chg),
+                     "Enter the real shared secret on the SonicWall, then enable the policy." if not key else "", name)
+            self.tunnels[nm] = (name, R)
+            if key and lk not in self.omitted:
+                self.keyed.append(nm)                    # F13: the typed key is in the output, never in notes
+        if any(lines for lines, _ in self.sec["vpn"]):
+            self.say("info", "vpn", "Site-to-site VPN policies were written (10-vpn): their remote networks are address "
+                     "objects in zone VPN, so access rules between VPN and your zones decide what passes (rules on the "
+                     "source's tunnel interfaces were written with zone VPN).")
+
+    def vpn_side(self, base, side, nets):
+        """Tunnel networks -> 'any' | 'name X' | 'group G' for 'network local|remote'; the objects go to 03/04."""
+        if not nets or any(n.prefixlen == 0 for n in nets):
+            return "any"
+        objs = []
+        for k, n in enumerate(nets, 1):
+            o = _names.fit(VENDOR, "address", f"{base} {side}" + (f" {k}" if len(nets) > 1 else ""), self.taken["addr"])[0]
+            z = "VPN" if side == "remote" else self.azone(model.addr(o, "subnet", str(n)))
+            self.put("addresses", [f"address-object ipv4 {_q(o)}", f"    {_lit('subnet', str(n))}", f"    zone {_q(z)}",
+                                   "    exit"], None)
+            objs.append(o)
+        if len(objs) == 1:
+            return f"name {_q(objs[0])}"
+        g = _names.fit(VENDOR, "addr_group", f"{base} {side}", self.taken["addr"])[0]
+        self.group(g, [("name", x) for x in objs], None)
+        return f"group {_q(g)}"
+
     # -- objects --
     def azone(self, a):
         """Zone for an address object: its own SonicOS zone when that exists on the target, else the zone of the mapped
@@ -1279,6 +1452,8 @@ class _Writer:
         if z in BUILTIN_ZONES or z in self.new_zones:
             return z
         net = model.network_of(a)
+        if net is not None and any(net.subnet_of(r) for t in self.tunnels.values() for r in t[1]):
+            return "VPN"                                 # behind a written site-to-site policy: SonicOS's VPN zone
         for i in self.m["interfaces"]:
             if i["name"] in self.zone_of and i["ip"] and net is not None:
                 try:
@@ -1475,7 +1650,7 @@ class _Writer:
         zs, miss = set(), []
         for x in ifs:
             mem = self.zones[x]["interfaces"] if x in self.zones and x not in self.zone_of else [x]
-            got = [self.zone_of[y] for y in mem if y in self.zone_of]
+            got = [self.zone_of[y] if y in self.zone_of else "VPN" for y in mem if y in self.zone_of or y in self.tunnels]
             if not got and x.upper() in BUILTIN_ZONES and not (self.zones.get(x) or {}).get("interfaces"):
                 got = [x.upper()]                        # an interface-less built-in zone (VPN, SSLVPN...): same on the box
             zs.update(got)
@@ -1728,6 +1903,12 @@ class _Writer:
                 continue
             if not r.get("enabled", True):
                 self.add(lk, "skipped", "disabled in the source: not written (SonicOS route policies have no off switch)")
+                self.sec["routes"].append((None, lk))
+                continue
+            t = self.tunnels.get(r.get("interface"))
+            if t and any(dst.subnet_of(x) for x in t[1]):
+                self.add(lk, "converted", f"carried by VPN policy {t[0]} (SonicOS routes the remote networks of a "
+                         "site-to-site policy itself)", target=t[0])
                 self.sec["routes"].append((None, lk))
                 continue
             port = self.nat_port(r["interface"]) if r.get("interface") else None

@@ -87,12 +87,15 @@ MAX_ROUTES = 1000
 
 
 def read(vendor, data, name="", opts=None):
-    """Source/target file -> Model. ASA: read with the reader options (defaults filled), kept as m["read_opts"]."""
+    """Source/target file -> Model. ASA: read with the reader options (defaults filled), kept as m["read_opts"].
+    FortiGate: opts["vdom"] picks the VDOM of a multi-VDOM backup ("" = the reader's default)."""
     if vendor in LATER:
         raise ValueError(f"{VENDORS[vendor][1]} support comes in a later version of Ark.")
     mod = module(vendor)
     if mod is None:
         raise ValueError(f"{VENDORS[vendor][1]} files are not supported in this version yet.")
+    if vendor == "fortigate":
+        return mod.read(data, name, {"vdom": str((opts or {}).get("vdom") or "")})
     if vendor != "asa":
         return mod.read(data, name)
     ro = read_opts(opts)

@@ -1913,5 +1913,103 @@ class SweepFindings(unittest.TestCase):
         self.assertGreater(asa.write(m, {"ifmap": ifm})["stats"].get("nat", 0), 0)      # mappable, so written
 
 
+# System execution space of a multi-context ASA (docs/research/hitcounts.md [15]-[17]): interfaces are only allocated,
+# rules live in each context's own config.
+ASA_SYSTEM = """: Saved
+:
+ASA Version 9.12(4) <system>
+!
+hostname FW-DC
+mac-address auto
+!
+interface GigabitEthernet0/0
+!
+interface GigabitEthernet0/1
+!
+interface GigabitEthernet0/2
+!
+interface GigabitEthernet0/2.100
+ vlan 100
+!
+interface Management0/0
+!
+class default
+  limit-resource All 0
+  limit-resource ASDM 5
+!
+ftp mode passive
+pager lines 24
+failover
+failover lan unit primary
+failover lan interface FOLINK GigabitEthernet0/3
+admin-context admin
+context admin
+  allocate-interface Management0/0
+  config-url disk0:/admin.cfg
+!
+context CUST-A
+  description Customer A edge
+  allocate-interface GigabitEthernet0/0 outside
+  allocate-interface GigabitEthernet0/1 inside
+  config-url disk0:/cust-a.cfg
+  join-failover-group 1
+!
+context CUST-B
+  allocate-interface GigabitEthernet0/2.100
+  config-url disk0:/cust-b.cfg
+!
+prompt hostname context
+: end
+"""
+# 'changeto context CUST-A' + 'show running-config': a context's own config reads like single mode
+ASA_CONTEXT = """: Saved
+:
+ASA Version 9.12(4) <context>
+!
+hostname CUST-A
+!
+interface outside
+ nameif outside
+ security-level 0
+ ip address 203.0.113.10 255.255.255.0
+!
+interface inside
+ nameif inside
+ security-level 100
+ ip address 10.20.0.1 255.255.255.0
+!
+object network WEB
+ host 10.20.0.10
+access-list OUT-IN extended permit tcp any object WEB eq https
+access-group OUT-IN in interface outside
+route outside 0.0.0.0 0.0.0.0 203.0.113.1 1
+: end
+"""
+
+
+class MultiContext(unittest.TestCase):
+    def test_system_context(self):
+        self.assertEqual(asa.contexts(ASA_SYSTEM), ["admin", "CUST-A", "CUST-B"])
+        self.assertEqual(asa.contexts(ASA_SYSTEM.encode()), ["admin", "CUST-A", "CUST-B"])
+        self.assertTrue(asa.detect(ASA_SYSTEM))
+        m = asa.read(ASA_SYSTEM, "system.cfg")
+        self.assertEqual(m["rules"], [])
+        err = [x for x in msgs(m, "error") if "multi-context" in x]
+        self.assertEqual(len(err), 1)
+        self.assertIn("CUST-A disk0:/cust-a.cfg", err[0])
+        self.assertIn("Ark cannot fetch it", err[0])
+        rows = {r["name"]: r for r in m["ledger"] if r["kind"] == "other"}
+        self.assertEqual([rows[f"context {c}"]["status"] for c in ("admin", "CUST-A", "CUST-B")], ["manual"] * 3)
+        self.assertIn("changeto context CUST-B", rows["context CUST-B"]["action"])
+        self.assertNotIn("context", rows)                    # one row per context, not one for the keyword
+
+    def test_context_config_reads_as_single_mode(self):
+        self.assertEqual(asa.contexts(ASA_CONTEXT), [])
+        m = asa.read(ASA_CONTEXT, "cust-a.cfg")
+        self.assertEqual(m["hostname"], "CUST-A")
+        self.assertFalse([x for x in msgs(m) if "context" in x.lower()])
+        self.assertEqual([(r["src_if"], r["action"]) for r in m["rules"]], [(["outside"], "accept")])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

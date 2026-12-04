@@ -12,6 +12,8 @@ read(data, name="", opts=None) -> Model
 write(m, opts) -> {"files": [combined script, NN-section files, README-load-order.txt], "notes", "stats", "ledger",
                    "renames", "vpn_keys"}
 parse_hitcounts(text) -> {(acl, line): hits} from 'show access-list'; connected_routes(m) -> connected networks.
+contexts(text) -> [context names] of a multi-context ASA's system-context config (each context's own running-config is
+    what read() converts; the system config only allocates interfaces).
 
 Research: docs/research/08 (syntax), 09 (mapping), 13 (corrections: port table, implicit permit, split object NAT).
 """
@@ -57,7 +59,7 @@ crashinfo auto-update smart-licensing service dhcp-client webvpn group-policy dh
 failover router global static mode context firewall sysopt nat-control fixup""".split())
 # commands the reader turns into model items or notes of their own; every other command gets one 'ignored' ledger row
 HANDLED = set("""hostname names name interface object object-group access-list access-group nat route crypto tunnel-group
-username same-security-traffic time-range ASA PIX NGFW global static router end quit ssh http telnet""".split())
+username same-security-traffic time-range ASA PIX NGFW global static router end quit ssh http telnet context""".split())
 
 def _txt(s, limit):
     """Free text for a remark/description: one line of printable ASCII (accents dropped, other scripts left out: a
@@ -1772,7 +1774,6 @@ class _Reader:
         users = []
         special = {"failover": ("warn", "General", "Failover (HA) settings are not converted."),
                    "mode": ("error", "General", "Multiple-context mode: convert each context's own config separately."),
-                   "context": ("error", "General", "Security contexts found: convert each context's config separately."),
                    "firewall": ("error", "General", "Transparent firewall mode: routes/NAT/rules behave differently; "
                                                     "converted as routed, check by hand."),
                    "policy-map": ("info", "General", "Inspection policies (class-map/policy-map/service-policy) are not "
@@ -1799,6 +1800,16 @@ class _Reader:
                 self.n(*special[k])
             if k not in IGNORE and k != "username" and not (k.startswith("crypto") or k.startswith("tunnel")):
                 self.unknown[ck] = self.unknown.get(ck, 0) + 1
+        ctx = [(t[1], next((c.split()[1] for c in ch if c.split()[:1] == ["config-url"] and len(c.split()) > 1), ""),
+                no) for no, t, ch in self.blocks if t[0] == "context" and len(t) > 1]
+        if ctx:
+            self.n("error", "General", "System context of a multi-context ASA: it holds no rules, objects or NAT of its "
+                   f"contexts ({', '.join(c + (f' {u}' if u else '') for c, u, _ in ctx)}). Load each context's own "
+                   "running-config ('changeto context <name>' then 'show running-config'); Ark cannot fetch it.")
+        for c, u, no in ctx:
+            model.ledger(self.m, "other", f"context {c}", "manual", "Security context: its rules live in its own "
+                         "running-config" + (f" ({u})" if u else "") + ", not in the system config.",
+                         f"Load 'changeto context {c}' + 'show running-config' as its own source file.", line=no)
         for i in self.m["interfaces"]:
             if i["name"] in mgmt:
                 i["access"] = sorted(mgmt[i["name"]])
@@ -1826,6 +1837,14 @@ def read(data, name="", opts=None):
         m = empty("asa")
         note(m, "error", "General", f"The ASA file could not be read ({type(e).__name__}: {e}).")
     return m
+
+
+def contexts(text):
+    """Security contexts of a multi-context ASA's system-context config ('context X' blocks), in file order; [] for a
+    single-mode config or a context's own config (which read() converts as usual)."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return list(dict.fromkeys(re.findall(r"^context (\S+)", str(text or ""), re.M)))
 
 
 HIT = re.compile(r"^\s*access-list (\S+) line (\d+) (?:extended|advanced|standard|webtype|ethertype) (.*)$", re.M)

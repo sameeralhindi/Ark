@@ -12,6 +12,7 @@ Writes: PAN-OS set commands to paste in configure mode (single vsys, virtual rou
   Ark's '# Error:' / '# Warning:' marks, the numbered section files with commands only (PAN-OS has no comment syntax: the
   CLI rejects '#' lines), and README-load-order.txt.
 Same contract as fortigate_ir.py / sophos.py (see model.py).
+parse_hitcounts(text) -> {rule name: hits} from 'show rule-hit-count ... rule-base security rules all' (CLI or XML API).
 """
 import ipaddress, re, secrets, sys
 import xml.etree.ElementTree as ET
@@ -198,6 +199,39 @@ def read(data, name=""):
     except Exception as e:                                 # contract: read() never raises
         note(m, "error", "file", f"Unexpected problem while reading the PAN-OS file: {type(e).__name__}: {e}")
     return m
+
+
+def parse_hitcounts(text):
+    """PAN-OS security rule hit counts -> {rule name: hits} (rule ids are positions: match rules by name). Takes the CLI
+    table of 'show rule-hit-count vsys vsys-name vsys1 rule-base security rules all' (columns Rule Name, Hit Count, Last
+    Hit Timestamp, ...; names may hold spaces, so the Hit Count column is placed from the header line) and the XML API
+    answer to the same op command (<rule-base><entry name="security"><rules><entry name="X"><hit-count>N</hit-count>;
+    only the security rule base when the answer names one). docs/research/hitcounts.md."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8-sig", "replace")
+    t, out = str(text or "").lstrip("\ufeff").strip(), {}
+    if t.startswith("<"):
+        if re.search(r"<!\s*(DOCTYPE|ENTITY)", t, re.I):       # never in PAN-OS answers (XXE, see read)
+            return out
+        try:
+            root = ET.fromstring(t)
+        except ET.ParseError:
+            return out
+        for base in [e for rb in root.iter("rule-base") for e in rb.findall("entry") if e.get("name") == "security"] or [root]:
+            for e in base.iter("entry"):
+                h = (e.findtext("hit-count") or "").strip()
+                if e.get("name") and h.isdigit():
+                    out[e.get("name")] = int(h)
+        return out
+    col = None
+    for line in t.splitlines():
+        if "Rule Name" in line and "Hit Count" in line:
+            col = line.index("Hit Count")
+        elif col is not None:
+            name, rest = line[:col].strip(), line[col:].split()
+            if name and rest and rest[0].isdigit():
+                out[name] = int(rest[0])
+    return out
 
 
 def _gone(m, level, area, kind, name, msg, status="unsupported"):

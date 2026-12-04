@@ -1,6 +1,10 @@
 """FortiGate side of cross-vendor migrations: FortiGate backup (.conf) <-> vendor-neutral Model (model.py).
 
-read(text)     -> Model. One VDOM: on a multi-VDOM backup the VDOM with the most policies (the others are noted).
+read(data, name="", opts=None) -> Model. One VDOM: opts["vdom"], else the first VDOM that has policies (the others
+                 are noted, one ledger row each); m["vdom"] = the VDOM read (multi-VDOM backups only).
+vdoms(text)    -> [VDOM names] of a multi-VDOM backup in file order ([] for a single-VDOM file).
+parse_hitcounts(text) -> {policy id: hits} from 'diagnose firewall iprope show 100004 <ids>' (6.x one-line and
+                 7.x multi-line output), the GUI policy list CSV export or the REST monitor JSON (docs/research/hitcounts.md).
 write(m, opts) -> one CLI script to paste on a FortiOS 7.x unit (single VDOM).
 How FortiGate objects land in the model (see also model.py):
   VIP      -> an address named like the VIP holding the external IP (policies keep it as dst) plus a Nat whose orig_dst
@@ -9,7 +13,7 @@ How FortiGate objects land in the model (see also model.py):
   IP pool  -> an address with an extra key "pool" (its FortiGate type); policy NAT stays on the rule (rule nat/pool).
   service  -> one Svc per protocol; a FortiGate service that mixes protocols or source ports becomes a group of Svcs.
 """
-import ipaddress, re, secrets, sys
+import csv, ipaddress, io, json, re, secrets, sys
 import fgt, model
 import names as _names
 from convert import cidr
@@ -110,8 +114,9 @@ class _Fake(_E):
 PRE = {n: _Fake(n, t) for n, _, t in (x.partition(":") for x in PREDEF.split("|"))}
 
 
-def _scope(root):
-    """Top-level blocks to read: the global ones plus one VDOM's. -> (blocks, VDOM read, all VDOM names)."""
+def _scope(root, want=""):
+    """Top-level blocks to read: the global ones plus one VDOM's (want, else the first that has policies).
+    -> (blocks, VDOM read, all VDOM names in file order)."""
     common, vdoms = [], {}
     for c in root.children:
         if c.kind != "config":
@@ -125,8 +130,18 @@ def _scope(root):
             common.append(c)
     if not vdoms:
         return common, "", []
-    pick = max(vdoms, key=lambda k: sum(len(b.edits()) for b in vdoms[k] if b.name == "firewall policy"))
+    pick = want if want in vdoms else next((k for k in vdoms if any(b.name == "firewall policy" and b.edits()
+                                                                     for b in vdoms[k])), next(iter(vdoms)))
     return common + vdoms[pick], pick, list(vdoms)
+
+
+def vdoms(text):
+    """VDOM names of a multi-VDOM backup, in file order; [] for a single-VDOM (or unreadable) file."""
+    try:
+        t = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text).lstrip("\ufeff")
+        return [] if "\x00" in t[:4096] else _scope(fgt.parse(t))[2]
+    except Exception:
+        return []
 
 
 def _range(s):
@@ -219,35 +234,44 @@ def _gone(m, level, area, kind, name, msg, status="unsupported"):
 
 
 def detect(text):
-    t = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text)[:20000].lstrip("﻿ \r\n\t")
+    t = (text.decode("utf-8", "replace") if isinstance(text, bytes) else text)[:20000].lstrip("\ufeff \r\n\t")
     return t.startswith("#config-version=FG") or bool(re.search(r"^config (system|firewall|router|vpn) ", t, re.M)
                                                      and re.search(r"^\s+(edit|set) ", t, re.M))
 
 
-def read(data, name=""):
+def read(data, name="", opts=None):
     m = model.empty("fortigate")
     try:
-        _read(m, data)
+        _read(m, data, str((opts or {}).get("vdom") or ""))
     except Exception as e:                               # contract: never raise on odd input
         note(m, "error", "file", f"The file could not be read completely ({type(e).__name__}); the result is incomplete.")
     return m
 
 
-def _read(m, data):
-    text = (data.decode("utf-8", "replace") if isinstance(data, bytes) else data).lstrip("﻿")
+def _read(m, data, want=""):
+    text = (data.decode("utf-8", "replace") if isinstance(data, bytes) else data).lstrip("\ufeff")
     if "\x00" in text[:4096]:
         note(m, "error", "file", "This is a binary (encrypted) backup. Use the plain-text .conf backup.")
         return
     root = fgt.parse(text)
     h = fgt.header(root)
     m["model"], m["version"] = h.get("model", ""), h.get("version", "")
-    blocks, vdom, vdoms = _scope(root)
+    blocks, vdom, vdoms = _scope(root, want)
     T = lambda n: _merge(b for b in blocks if b.name == n)
     S = lambda n: _E("", [b for b in blocks if b.name == n])
     m["hostname"] = S("system global").get1("hostname")
+    if want and want != vdom and (vdoms or want != "root"):
+        note(m, "error", "vdom", f"VDOM '{want}' is not in this file" + (f" (VDOMs: {', '.join(vdoms)}); VDOM '{vdom}' "
+             "was read instead." if vdoms else "; it is a single-VDOM backup and was read as it is."))
     if vdoms:
-        note(m, "warn", "vdom", f"Multi-VDOM backup: only VDOM '{vdom}' (the one with the most policies) was read. "
-             f"Not converted: {', '.join(v for v in vdoms if v != vdom)}.")
+        m["vdom"] = vdom
+        rest = [v for v in vdoms if v != vdom]
+        why = "chosen" if vdom == want else "the first with policies"
+        note(m, "warn", "vdom", f"Multi-VDOM backup: only VDOM '{vdom}' ({why}) was read." + (
+             f" Not converted: {', '.join(rest)}; choose one of them as the VDOM to convert it." if rest else ""))
+        for v in rest:
+            model.ledger(m, "other", f"VDOM {v}", "skipped", f"Multi-VDOM backup: only VDOM '{vdom}' was read.",
+                         "Convert it separately: choose it as the VDOM to read.")
     ifs = _read_interfaces(m, T, S, vdom)
     sdwan = _read_zones(m, T, S, ifs)
     amap, bad = {"all": ANY}, {}                           # FortiGate name -> model name (or ANY) / -> why not
@@ -276,7 +300,7 @@ def _read_interfaces(m, T, S, vdom):
     vsw = {e.name: [p.name for p in e.sub("port")] for e in T("system virtual-switch")}
     sw = {e.name: e.get("member") or [] for e in T("system switch-interface")}
     for e in T("system interface"):
-        if vdom and e.get1("vdom") not in ("", vdom):
+        if vdom and e.get1("vdom") != vdom:              # multi-VDOM: global interface table, each names its VDOM
             continue
         t = e.get1("type", "physical")
         kind = "vlan" if e.get1("vlanid") else kinds.get(t, "other")
@@ -742,6 +766,67 @@ def _note_left_out(m, T, S):
         if S(t).get1(k) not in ("", "0"):
             note(m, "warn", "route", f"Dynamic routing ({t}) is not converted.")
 
+
+
+# ---- policy hit counts (docs/research/hitcounts.md) -----------------------------------------------------
+HIT_ID, HIT_COL = ("id", "policy id", "policyid", "policy_id"), ("hit count", "hits", "hit_count", "hitcount")
+
+
+def parse_hitcounts(text):
+    """FortiGate policy hit counts -> {policy id (str, as rule ids): hits}. Takes:
+    'diagnose firewall iprope show 100004 <id> [<id> ...]': 6.x 'idx=2 pkts/bytes=... hit count:663' on one line, 7.x
+      'idx:2' / 'pkts:...' / 'hit count:822 (per-day counts)' on separate lines (the hit count line is left out when it
+      is 0, so a policy block with counters but no hit count line is 0); other policy groups (e.g. 100001 local-in, named
+      on the echoed command line) are skipped;
+    REST monitor JSON (/api/v2/monitor/firewall/policy: "results": [{"policyid", "hit_count", ...}]);
+    GUI list export (Policy & Objects > Firewall Policy > Export > CSV) with an ID and a Hit Count column.
+    A policy with no count (an empty CSV cell) is left out, never read as 0."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8-sig", "replace")
+    t, out = str(text or "").lstrip("\ufeff").strip(), {}
+    if t[:1] in ("{", "["):
+        def walk(x):
+            if isinstance(x, dict):
+                if "policyid" in x and type(x.get("hit_count")) is int:
+                    out[str(x["policyid"])] = x["hit_count"]
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+        try:
+            walk(json.loads(t))
+            return out
+        except ValueError:
+            pass
+    if re.search(r"\bidx[=:]\s*\d", t):
+        grp, cur = 100004, None
+        for mm in re.finditer(r"iprope show\s+(\d+)|\bidx[=:]\s*(\d+)|\bpkts[/:]|hit count:\s*(\d+)", t):
+            if mm[1] is not None:
+                grp, cur = int(mm[1]), None
+            elif mm[2] is not None:
+                cur = mm[2] if grp == 100004 else None
+            elif cur is None:
+                continue
+            elif mm[3] is None:
+                out.setdefault(cur, 0)
+            else:
+                out[cur] = int(mm[3])
+        return out
+    rows = list(csv.reader(io.StringIO(t)))
+    for i, row in enumerate(rows):
+        h = [c.strip().lower() for c in row]
+        ic = next((h.index(k) for k in HIT_ID if k in h), None)
+        hc = next((h.index(k) for k in HIT_COL if k in h), None)
+        if ic is None or hc is None:
+            continue
+        for r in rows[i + 1:]:
+            if len(r) > max(ic, hc):
+                pid, hits = r[ic].strip(), re.sub(r"[,\s]", "", r[hc])
+                if pid.isdigit() and hits.isdigit():
+                    out[pid] = int(hits)
+        break
+    return out
 
 # ---- write ----------------------------------------------------------------------------------------------
 FGT_BAD = r"[\"'<>()#?\\\x00-\x1f\x7f]"          # characters FortiOS rejects in names ('?' opens CLI help)

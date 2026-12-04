@@ -1137,5 +1137,130 @@ class RealSamples(unittest.TestCase):
                 self.assertEqual(len(back["rules"]), out["stats"].get("rules", 0), f)
 
 
+# 'diagnose firewall iprope show 100004 ...' as FortiOS 7.x prints it (docs/research/hitcounts.md [1][2][4]); policy 2 has
+# counters but no 'hit count' line (0 hits); the local-in group (00100001) must not be read as firewall policy 1.
+IPROPE_7X = """FGT-HQ (OFFICE) # diagnose firewall iprope show 100004 1 2 11
+idx:1
+pkts:172139 (0 0 0 0 0 0 0 0)
+bytes:100413507 (0 0 0 0 0 0 0 0)
+asic_pkts:702 (0 0 0 0 0 0 0 0)
+asic_bytes:171463 (0 0 0 0 0 0 0 0)
+nturbo_pkts:0 (0 0 0 0 0 0 0 0)
+nturbo_bytes:0 (0 0 0 0 0 0 0 0)
+flag:0x0
+hit count:5170 (0 0 0 0 0 0 0 0)
+first hit:2026-11-21 11:56:39 last hit:2026-12-04 22:07:27
+established session count:10
+first est:2026-11-21 11:56:39 last est:2026-12-04 22:07:27
+idx:2
+pkts:110 (0 0 0 0 0 0 0 0)
+bytes:12207 (0 0 0 0 0 0 0 0)
+asic_pkts:0 (0 0 0 0 0 0 0 0)
+asic_bytes:0 (0 0 0 0 0 0 0 0)
+flag:0x0
+idx:11
+pkts:211865 (7677 20673 19757 18952 19994 19036 19263 18879)
+bytes:21002251 (652549 2243693 2005623 1795485 2048681 1792136 1846935 1779403)
+asic_pkts:0 (0 0 0 0 0 0 0 0)
+asic_bytes:0 (0 0 0 0 0 0 0 0)
+flag:0x0
+hit count:2316 (71 248 210 209 221 219 212 195)
+first hit:2026-11-21 12:55:56 last hit:2026-12-04 09:52:59
+established session count:4
+first est:2026-11-21 12:55:56 last est:2026-12-04 09:52:59
+
+FGT-HQ (OFFICE) # diagnose firewall iprope show 00100001 1
+idx:1
+pkts:16 (16 0 0 0 0 0 0 0)
+bytes:960 (960 0 0 0 0 0 0 0)
+flag:0x0
+hit count:1 (1 0 0 0 0 0 0 0)
+"""
+# FortiOS 6.x one-line form ([3])
+IPROPE_6X = """idx=2 pkts/bytes=144967/135758174 asic_pkts/asic_bytes=0/0 flag=0x0 hit count:663
+idx=5 pkts/bytes=17/1814 asic_pkts/asic_bytes=0/0 flag=0x0 hit count:1
+"""
+# REST GET /api/v2/monitor/firewall/policy/?vdom=OFFICE ([7][8]; policy 0 = implicit deny)
+MONITOR_JSON = """{"http_method":"GET","results":[
+ {"policyid":0,"active_sessions":0,"bytes":0,"packets":0,"hit_count":0},
+ {"policyid":1,"uuid":"5e1e0000-0000-51ef-8000-000000000020","active_sessions":3,"bytes":100413507,"packets":172139,
+  "software_bytes":100242044,"software_packets":171437,"asic_bytes":171463,"asic_packets":702,"nturbo_bytes":0,
+  "nturbo_packets":0,"last_used":1764875247,"first_used":1763715399,"hit_count":5170,"session_count":10,
+  "session_last_used":1764875247,"session_first_used":1763715399},
+ {"policyid":11,"active_sessions":0,"bytes":0,"packets":0,"hit_count":0}],
+ "vdom":"OFFICE","path":"firewall","name":"policy","action":"","status":"success","serial":"FG100FTK00000000",
+ "version":"v7.2.10","build":1706}"""
+# GUI Policy & Objects > Firewall Policy > Export > CSV with Bytes / Hit Count / Last Used added ([9][10]); an
+# interface-pair heading row, a thousands separator, and an empty Hit Count cell (reported on 7.2.7 [11]).
+GUI_CSV = """\ufeffID,Name,From,To,Source,Destination,Schedule,Service,Action,NAT,Security Profiles,Log,Bytes,Hit Count,Last Used
+"VL10-DATA \u2192 wan1 (2)",,,,,,,,,,,,,,
+1,LAN-verso-Internet,VL10-DATA,wan1,LAN-HQ,all,always,ALL,ACCEPT,Enabled,"certificate-inspection, default",All,95.76 MB,"5,170",3 minute(s) ago
+2,Ospiti-verso-Internet,VL50-GUEST,wan1,LAN-GUEST,all,always,"HTTP, HTTPS",ACCEPT,Enabled,,UTM,0 B,0,
+3,Test-temporaneo,VL10-DATA,wan2,LAN-HQ,all,always,ALL,ACCEPT,Enabled,,UTM,1.2 kB,,
+0,Implicit Deny,any,any,all,all,always,ALL,DENY,,,Disabled,0 B,0,
+"""
+
+
+class VdomsAndHitCounts(unittest.TestCase):
+    def test_vdom_list_default_and_choice(self):
+        with open(os.path.join(FIX, "fgt72-hq-vdom.conf"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(F.vdoms(text), ["root", "OFFICE", "DMZ"])
+        self.assertEqual(F.vdoms(text.encode()), ["root", "OFFICE", "DMZ"])
+        self.assertEqual(F.vdoms(ReadFocused.HEAD + ReadFocused.IFS), [])
+        m = F.read(text, "hq")                               # root has no policies: OFFICE is the first with policies
+        self.assertEqual(m["vdom"], "OFFICE")
+        w = msgs(m["notes"], "warn")
+        self.assertTrue(any("only VDOM 'OFFICE' (the first with policies)" in x and "root, DMZ" in x for x in w), w)
+        self.assertEqual({r["name"]: r["status"] for r in m["ledger"] if r["kind"] == "other"},
+                         {"VDOM root": "skipped", "VDOM DMZ": "skipped"})
+        d = F.read(text, "hq", {"vdom": "DMZ"})
+        self.assertEqual(d["vdom"], "DMZ")
+        self.assertEqual(d["hostname"], "FGT-HQ")            # config global is shared by every VDOM
+        self.assertEqual([i["name"] for i in d["interfaces"]], ["port10", "vlod1"])     # only 'set vdom "DMZ"'
+        self.assertEqual([(r["id"], r["name"], r["src_if"], r["dst_if"]) for r in d["rules"]],
+                         [("1", "Sede-verso-Web", ["vlod1"], ["port10"])])
+        self.assertEqual([(r["dst"], r["interface"]) for r in d["routes"]], [("0.0.0.0/0", "vlod1")])
+        self.assertEqual({a["name"] for a in d["addresses"]} >= {"DMZ-WEB01", "LAN-HQ"}, True)
+        self.assertFalse(any(e for e in model.validate(d)))
+        r = F.read(text, "hq", {"vdom": "root"})
+        self.assertEqual(sorted(i["name"] for i in r["interfaces"]), ["ha1", "ha2", "mgmt"])
+        self.assertEqual(r["rules"], [])
+        bad = F.read(text, "hq", {"vdom": "NOPE"})
+        self.assertEqual(bad["vdom"], "OFFICE")
+        self.assertTrue(any("VDOM 'NOPE' is not in this file" in x for x in msgs(bad["notes"], "error")))
+        one = F.read(ReadFocused.HEAD + ReadFocused.IFS, "x", {"vdom": "root"})          # single VDOM: root is fine
+        self.assertNotIn("vdom", one)
+        self.assertFalse(any(n["area"] == "vdom" for n in one["notes"]))
+        self.assertTrue(any("single-VDOM" in x for x in msgs(F.read(ReadFocused.HEAD + ReadFocused.IFS, "x",
+                                                                       {"vdom": "DMZ"})["notes"], "error")))
+
+    def test_multivdom_interface_without_vdom_left_out(self):
+        text = ("#config-version=FG100F-7.2.10-FW-build1706-240808:opmode=0:vdom=1:user=admin\nconfig vdom\nedit root\n"
+                "next\nedit A\nnext\nend\nconfig global\nconfig system interface\n    edit \"port1\"\n        set vdom \"A\"\n"
+                "        set ip 10.0.0.1 255.255.255.0\n    next\n    edit \"port9\"\n        set ip 10.9.0.1 255.255.255.0\n"
+                "    next\nend\nend\nconfig vdom\nedit A\nconfig firewall policy\n    edit 1\n        set srcintf \"port1\"\n"
+                "        set dstintf \"port9\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n"
+                "        set schedule \"always\"\n        set service \"ALL\"\n    next\nend\nnext\nend\n")
+        m = F.read(text)
+        self.assertEqual((m["vdom"], [i["name"] for i in m["interfaces"]]), ("A", ["port1"]))
+        self.assertFalse(m["rules"][0]["enabled"])           # port9 is not in VDOM A: rule disabled, not widened
+        self.assertIn("port9 (interface not in this VDOM)", m["rules"][0]["disabled_why"])
+
+    def test_hitcounts_cli(self):
+        self.assertEqual(F.parse_hitcounts(IPROPE_7X), {"1": 5170, "2": 0, "11": 2316})
+        self.assertEqual(F.parse_hitcounts(IPROPE_6X.encode()), {"2": 663, "5": 1})
+        self.assertEqual(F.parse_hitcounts("idx:7\n"), {})   # cut off before its counters: no count, not 0
+
+    def test_hitcounts_json_and_csv(self):
+        self.assertEqual(F.parse_hitcounts(MONITOR_JSON), {"0": 0, "1": 5170, "11": 0})
+        self.assertEqual(F.parse_hitcounts(GUI_CSV), {"1": 5170, "2": 0, "0": 0})        # empty cell (3) left out
+        self.assertEqual(F.parse_hitcounts("ID,Name,Bytes\n1,a,0 B\n"), {})               # no Hit Count column
+        self.assertEqual(F.parse_hitcounts(""), {})
+        self.assertEqual(F.parse_hitcounts("{not json"), {})
+        m = load("fgt72-hq-vdom.conf")                       # keys are the reader's rule ids
+        self.assertTrue(set(F.parse_hitcounts(IPROPE_7X)) <= {r["id"] for r in m["rules"]})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
