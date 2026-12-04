@@ -200,7 +200,7 @@ const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source
   // page memory only (never localStorage): options, review resolutions, rule decisions, VPN keys, analysis
   opts: null, decisions: {}, resolved: {}, vpnKeys: {}, force: false, dirty: false, autoZones: {}, mgmtUnlock: false,
   an: null, dupKeep: {}, mergeHist: [], sup: null, supKey: "", ruleF: ""};
-const PICK = {g: {}, a: {}, c: {}, d: {}};   // ticked rows: g review gate, a rule analysis, c compare, d duplicates
+const PICK = {g: {}, a: {}, c: {}, d: {}, r: {}};   // ticked rows: g review gate, a rule analysis, c compare, d duplicates, r added routes
 const VL = {fortigate: "FortiGate", sophos: "Sophos Firewall", asa: "Cisco ASA"};
 const cross = () => !(S.sum && S.srcVendor === "fortigate" && S.tgtVendor === "fortigate" && S.tgt && !S.tgt.generic);
 let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
@@ -304,16 +304,16 @@ function home() {
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
   const vbtn = v => `<button class="${S.tgtVendor === v ? "pri" : ""}" onclick="chooseVendor('${v}')">${VL[v]}</button>`;
   const fgfg = S.srcVendor === "fortigate" && S.tgtVendor === "fortigate";
-  return `<div class="row lead"><h1 style="margin:0">Firewall migration</h1><span class="tag n">FortiGate</span><span class="tag n">Sophos</span><span class="tag n">Cisco ASA (later)</span><span class="mute small">any direction</span></div>
+  return `<div class="row lead"><h1 style="margin:0">Firewall migration</h1><span class="tag n">FortiGate</span><span class="tag n">Sophos</span><span class="tag n">Cisco ASA</span><span class="mute small">any direction</span></div>
   <div class="grid2">
    <div class="card"><h3>1 &middot; Source firewall</h3>
     <div class="drop ${src ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old firewall's configuration">
-     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop source config</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml</span>`}
+     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop source config</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml &middot; ASA show running-config .txt / .cfg</span>`}
     </div>
     ${src ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Summary</button>${s ? `<button onclick="download('summary.xlsx')">${ic("dl")} Excel</button>` : ""}<span class="sp"></span><button class="sm" onclick="pickFile('source')">Replace</button></div>` : ""}
    </div>
    <div class="card"><h3>2 &middot; Target firewall</h3>
-    <div class="row" style="margin-bottom:10px">${vbtn("fortigate")}${vbtn("sophos")}<button disabled title="Cisco ASA support comes in a later version">Cisco ASA <span class="tag n">later</span></button></div>
+    <div class="row" style="margin-bottom:10px">${vbtn("fortigate")}${vbtn("sophos")}${vbtn("asa")}</div>
     <div class="drop ${t && !t.generic ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load a backup of the new firewall">
      ${t && !t.generic ? (S.tgtVendor === "fortigate" ? tgtCard(t) : gTgtCard(t)) : `<b>${ic("up")} Target backup <span class="mute small">(optional)</span></b><span class="mute small">real port names &middot; full restorable config for FGT &rarr; FGT</span>`}
     </div>
@@ -376,7 +376,7 @@ function wireDrop(sel, kind, fn) {
 }
 function pickFile(kind, fn) { const p = $("#pick"); p.value = ""; p.accept = ".conf,.txt,.cfg,.xml,.tar"; p.onchange = () => p.files[0] && (fn || (f => loadFile(f, kind)))(p.files[0]); p.click(); }
 async function loadFile(f, kind) {
-  if (f.size > 60 * 1024 * 1024) return toast("That file is bigger than 60 MB. Is it really a FortiGate backup?", true);
+  if (f.size > 60 * 1024 * 1024) return toast("That file is bigger than 60 MB. Is it really a firewall config?", true);
   busy(true, "Reading " + f.name + "...");
   try {
     const j = await api("/api/" + kind, await f.arrayBuffer(), true, f.name);
@@ -387,7 +387,7 @@ async function loadFile(f, kind) {
     } else { S.tgtVendor = j.vendor; S.tgt = j.target; }
     if (j.merges_undone) { S.mergeHist = []; S.an = null; }   // FortiGate to FortiGate copies the old file as it is
     if (j.ports) setPorts(j.ports);
-    S.res = null; S.mig = null; S.minfo = null; resetRun(kind === "target");
+    S.res = null; S.mig = null; S.minfo = null; if (kind === "source") S.routes = null; resetRun(kind === "target");
     toast((kind === "source" ? "Old firewall" : "New box") + " loaded: " + VL[j.vendor] + " " + (kind === "source" ? ((S.sum || S.msum).model || "") : (S.tgt.model || ""))
       + (j.merges_undone ? ` (${j.merges_undone} merges undone: FortiGate to FortiGate copies the old file as it is)` : ""));
     render();
@@ -789,7 +789,7 @@ function moveCarried(kind, name) {
 }
 
 /* ---------- rule analysis (F9): report only, decisions go with /api/migrate ---------- */
-const TG = {shadowed: "bad", redundant: "warn", expired: "warn", disabled: "n", overlap: "n", mergeable: "n", empty: "n"};
+const TG = {shadowed: "bad", redundant: "warn", expired: "warn", never_hit: "warn", disabled: "n", overlap: "n", mergeable: "n", empty: "n"};
 let FIND = [null, {}];
 function findCol() {   // "Finding" column for the Summary rule tables (loads the analysis once)
   const an = needAn();
@@ -807,21 +807,83 @@ async function loadAn() {
 function ruleTab() {
   const an = needAn(), x = cross();
   if (!an) return `<div class="empty">Analysing rules...</div>`;
-  const f = an.rules || [], cnt = {}, dec = r => S.decisions[r.rule] || "as_is";
+  const f = an.rules || [], cnt = {}, dec = r => S.decisions[r.rule] || "as_is", hm = hitMap();
   const DL = {as_is: "as is", disabled: "disabled", skip: "do not migrate"};
   f.forEach(r => cnt[r.type] = (cnt[r.type] || 0) + 1);
   return `<div class="row" style="margin-bottom:6px">${Object.entries(cnt).map(([k, v]) => `<span class="tag ${TG[k] || "n"}">${v} ${esc(k)}</span>`).join("")}
     <span class="mute small" title="Findings come from the configuration alone. A rule can look redundant but match logging or accounting intent. Nothing is deleted unless you choose 'do not migrate'.">config only</span>
-    <button class="sm" title="Summary + Detail sheets" onclick="fetchDl('analysis.xlsx')">${ic("dl")} .xlsx</button><span class="sp"></span>
+    <button class="sm" title="Summary + Detail sheets" onclick="fetchDl('analysis.xlsx')">${ic("dl")} .xlsx</button>${hitsBtn()}<span class="sp"></span>
     ${x ? `<span class="mute small"><span data-n="a">${picked("a").length}</span> selected</span><button class="sm" onclick="selShown('ra','a')">Select shown</button>${Object.entries(DL).map(([k, l]) => `<button class="sm" onclick="setDec(picked('a'),'${k}')">${l}</button>`).join("")}`
       : `<span class="mute small">report only (FGT &rarr; FGT)</span>`}</div>`
   + table("ra", [
       ...(x ? [{k: "_s", l: "", f: r => `<input type="checkbox" data-p="a" data-key="${esc(r.rule)}" ${PICK.a[r.rule] ? "checked" : ""} onchange="pk(this)" aria-label="Select">`}] : []),
       {k: "type", l: "Finding", f: r => `<span class="tag ${TG[r.type] || "n"}">${esc(r.type)}</span>`},
       {k: "rule", l: "Rule", f: r => ruleLink(r.rule, r.rule + (r.rule_name ? " " + r.rule_name : ""))},
-      {k: "base", l: "Base rule", f: r => ruleLink(r.base, r.base)}, {k: "why", l: "Why"},
+      {k: "base", l: "Base rule", f: r => ruleLink(r.base, r.base)}, {k: "why", l: "Why"}, ...hitCol(r => hm[r.rule], r => r.rule),
       ...(x ? [{k: "_d", l: "Migrate", f: r => `<select onchange="setDec([${jsq(r.rule)}],this.value)" aria-label="Migrate">${Object.entries(DL).map(([k, l]) => `<option value="${k}" ${dec(r) === k ? "selected" : ""}>${l}</option>`).join("")}</select>`, sort: dec}] : [])],
     f, {empty: an.error ? "Analysis failed: " + an.error : "No findings."});
+}
+/* ---------- Cisco ASA source: hit counts ('show access-list') and the route table ---------- */
+const RO = ["asa_default_allow", "asa_unref_acls", "asa_inline_groups"];   // reader options: a change re-reads the file
+function hitMap() { const o = {}; ((S.msum && S.msum.rules) || []).forEach(r => { if (r.hits != null) o[r.id] = r.hits; }); return o; }
+function hitCol(get, idOf) {   // Hits column only once counts were loaded; an ACL bound to several interfaces ('@' ids) counts once for all
+  const tot = r => idOf && String(idOf(r)).includes("@") && get(r) ? ` <span class="tag n" title="The ACL is bound to several interfaces: this is its total over all of them">ACL total</span>` : "";
+  return Object.keys(hitMap()).length ? [{k: "_h", l: "Hits", cls: "num", f: r => get(r) == null ? "" : get(r) ? Number(get(r)).toLocaleString() + tot(r) : `<span class="tag warn">0</span>`, sort: r => get(r) ?? -1}] : [];
+}
+const hitsBtn = () => S.srcVendor === "asa" ? `<button class="sm noprint" title="Paste 'show access-list': hits per rule, never-hit rules in the analysis" onclick="hitsBox()">${ic("up")} Hit counts${Object.keys(hitMap()).length ? " &#10003;" : ""}</button>` : "";
+function hitsBox() {
+  ask(`<h2>Hit counts</h2><p class="small mute" style="margin:0 0 6px">Paste <span class="mono">show access-list</span> from the old ASA &middot; counters reset on reboot or clear</p>
+   <textarea id="hct" rows="12" style="width:min(640px,80vw)" class="mono small" spellcheck="false" aria-label="show access-list output"></textarea>
+   <div><button class="sm" onclick="const p=document.createElement('input');p.type='file';p.accept='.txt,.log,.cfg';p.onchange=async()=>{$('#hct').value=await p.files[0].text()};p.click()">${ic("up")} From file</button></div>`,
+    "Load", () => { const t = $("#hct").value; if (!t.trim()) { toast("Paste the output first", true); return false; } loadHits(t); });
+}
+async function loadHits(t) {
+  busy(true, "Reading hit counts...");
+  try {
+    const j = await api("/api/hitcounts", new TextEncoder().encode(t), true);
+    await refreshSrc();
+    toast(`Hit counts on ${j.matched} rule${j.matched === 1 ? "" : "s"}${j.unmatched ? ` · ${j.unmatched} ACL line${j.unmatched === 1 ? "" : "s"} matched no rule` : ""}${(j.mismatched || []).length ? ` · ${j.mismatched.length} not applied: the pasted line differs from the rule (${j.mismatched.slice(0, 5).join(", ")}${j.mismatched.length > 5 ? " ..." : ""})` : ""}`, (j.mismatched || []).length > 0);
+  } catch (e) { toast(e.message, true); }
+  busy(false); render();
+}
+async function refreshSrc() {   // the source model changed on the server (hit counts, routes, reader options)
+  const s = await apiGet("/api/session");
+  if (s.msummary) S.msum = s.msummary;
+  S.mergeHist = s.merged || []; S.an = null; S.routes = null;
+}
+function routesCard() {
+  if (!S.routes) { if (S.routes !== false) { S.routes = false; later(loadRoutes); } return ""; }
+  const R = S.routes, o = opts(), rk = r => [r.dst, r.gateway, r.interface].join("|"), added = R.routes.filter(r => r.source === "added");
+  const T = {connected: "n", file: "ok", added: "warn"}, ifs = ((S.minfo && S.minfo.rows) || []).map(r => r.name);
+  return `<details class="card" style="margin-top:10px" ${store("rtOpen") ? "open" : ""} ontoggle="store('rtOpen',this.open)"><summary><b>Routes</b> <span class="mute small">decide each rule's destination interface &middot; never written</span>
+    <span class="tag ${R.guessed && o.asa_route_ifs ? "warn" : "n"}" title="Rules whose destination interface came from these routes">${R.guessed} rules guessed</span>${added.length ? ` <span class="tag warn">${added.length} added</span>` : ""}</summary>
+   <div class="row" style="margin:6px 0"><label class="small" style="display:flex;gap:5px;align-items:center;cursor:pointer" title="Off: those rules use any destination interface (wider than on the ASA)"><input type="checkbox" ${o.asa_route_ifs ? "checked" : ""} onchange="setOpt('asa_route_ifs',this.checked)"> derive interfaces from routes</label><span class="sp"></span>
+    <input id="rdst" placeholder="network/len" style="width:130px" aria-label="Network"><input id="rgw" placeholder="via (optional)" style="width:120px" aria-label="Gateway">
+    <select id="rif" aria-label="Interface">${ifs.map(n => `<option>${esc(n)}</option>`).join("")}</select><button class="sm" onclick="addRoute()">Add</button>
+    <button class="sm" onclick="setRoutes()">Delete selected</button></div>`
+  + table("rts", [{k: "_s", l: "", f: r => r.source === "added" ? `<input type="checkbox" data-p="r" data-key="${esc(rk(r))}" ${PICK.r[rk(r)] ? "checked" : ""} onchange="pk(this)" aria-label="Select">` : ""},
+      {k: "dst", l: "Network", cls: "mono"}, {k: "gateway", l: "Via", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"},
+      {k: "source", l: "Source", f: r => `<span class="tag ${T[r.source] || "n"}">${esc(r.source)}</span>`}], R.routes, {empty: "No routes."}) + `</details>`;
+}
+async function loadRoutes() {
+  try { S.routes = await apiGet("/api/routes"); } catch (e) { S.routes = {routes: [], guessed: 0}; toast("Routes: " + e.message, true); }
+  render();
+}
+function addRoute() {
+  const dst = $("#rdst").value.trim(), gw = $("#rgw").value.trim(), itf = $("#rif").value;
+  if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(dst)) return toast("Network as a.b.c.d/nn", true);
+  setRoutes({dst, gateway: gw, interface: itf});
+}
+async function setRoutes(add) {   // the added routes minus the ticked ones (+ a new one) -> server re-derives rule interfaces
+  const keep = S.routes.routes.filter(r => r.source === "added" && (add || !PICK.r[[r.dst, r.gateway, r.interface].join("|")]))
+    .map(r => ({dst: r.dst, gateway: r.gateway, interface: r.interface})).concat(add ? [add] : []);
+  busy(true, "Re-reading the rules...");
+  try {
+    const j = await api("/api/routes", {extra_routes: keep});
+    PICK.r = {}; await refreshSrc(); S.routes = j; S.mig = null; S.minfo = null;
+    toast(`${j.changed_rules} rule${j.changed_rules === 1 ? "" : "s"} changed`);
+  } catch (e) { toast(e.message, true); }
+  busy(false); render();
 }
 function setDec(ids, v) {
   if (!ids.length) return toast("Select rows first", true);
@@ -884,12 +946,12 @@ function msummaryView() {
     interfaces: () => table("mi", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "kind", l: "Type"}, {k: "port", l: "Hardware port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"},
         {k: "zone", l: "Zone"}, {k: "level", l: "Security level", cls: "num"}, {k: "vlan", l: "VLAN", cls: "num"}, {k: "description", l: "Description"},
         {k: "refs", l: "Used by", cls: "num"}, {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag warn">down</span>`}], m.rows),
-    rules: () => `<p class="mute small" style="margin:0 0 6px">First match wins &middot; <span class="tag warn">guessed</span> = destination taken from routes</p>` + ruleBar()
+    rules: () => `<div class="row small" style="margin:0 0 6px"><span class="mute">First match wins &middot; <span class="tag warn">guessed</span> = destination taken from routes</span><span class="sp"></span>${hitsBtn()}</div>` + ruleBar()
       + table("mr", [{k: "id", l: "#", cls: "num"}, {k: "name", l: "Name", f: r => `<b>${esc(r.name)}</b>${r.comment ? `<div class="mute small">${esc(r.comment)}</div>` : ""}`},
         {k: "src_if", l: "From", f: r => chips(r.src_if, "i")}, {k: "dst_if", l: "To", f: r => chips(r.dst_if, "i") + (r.guessed ? ` <span class="tag warn">guessed</span>` : "")},
         {k: "src", l: "Source", f: r => list(r.src)}, {k: "dst", l: "Destination", f: r => list(r.dst)}, {k: "services", l: "Service", f: r => list(r.services)},
         {k: "action", l: "Action", f: r => r.action === "accept" ? `<span class="tag ok">ACCEPT</span>` : `<span class="tag bad">${esc(String(r.action).toUpperCase())}</span>`}, findCol(),
-        {k: "log", l: "Log", f: r => r.log ? "yes" : ""}, {k: "enabled", l: "Status", f: r => r.enabled ? `<span class="tag ok">on</span>` : `<span class="tag n">disabled</span>`}], ruleOnly(m.rules), {off: r => !r.enabled}),
+        {k: "log", l: "Log", f: r => r.log ? "yes" : ""}, ...hitCol(r => r.hits, r => r.id), {k: "enabled", l: "Status", f: r => r.enabled ? `<span class="tag ok">on</span>` : `<span class="tag n"${r.disabled_why ? ` title="${esc(r.disabled_why)}"` : ""}>disabled</span>${r.disabled_why ? `<div class="mute small">${esc(r.disabled_why)}</div>` : ""}`}], ruleOnly(m.rules), {off: r => !r.enabled}),
     nat: () => table("mn", [{k: "name", l: "Name"}, {k: "kind", l: "Type"}, {k: "in_if", l: "In", cls: "mono"}, {k: "out_if", l: "Out", cls: "mono"},
         {k: "orig_src", l: "Original source", cls: "mono"}, {k: "orig_dst", l: "Original destination", cls: "mono", f: r => esc(r.orig_dst) + (r.orig_port ? ":" + esc(r.orig_port) : "")},
         {k: "trans_src", l: "New source", cls: "mono"}, {k: "trans_dst", l: "New destination", cls: "mono", f: r => esc(r.trans_dst) + (r.trans_port ? ":" + esc(r.trans_port) : "")},
@@ -961,7 +1023,7 @@ function xmapView() {
     const bad = port && taken[port] && taken[port].length > 1;
     const extra = tv === "sophos" ? `<td><div class="dd" style="min-width:120px"><button data-n="${esc(r.name)}" onclick="zonePick(this)">${esc(mm.zone || "LAN")}</button></div>${S.autoZones[mm.zone] ? ` <span class="tag n" title="Created by Auto-create zones">auto</span>` : ""}</td>`
       : tv === "asa" ? `<td><input style="width:110px" value="${esc(mm.nameif || "")}" aria-label="nameif" onchange="setIf(${jsq(r.name)},'nameif',this.value.trim());render()"></td>
-          <td><input style="width:64px" type="number" min="0" max="100" value="${esc(mm.level ?? 100)}" aria-label="security level" onchange="setIf(${jsq(r.name)},'level',+this.value);render()"></td>` : "";
+          <td><input style="width:64px" type="number" min="0" max="100" value="${esc(mm.level ?? 100)}" aria-label="security level" onchange="setIf(${jsq(r.name)},'level',this.value === '' ? null : Math.max(0, Math.min(100, Math.round(+this.value) || 0)));render()"></td>` : "";
     return `<tr class="${r.enabled ? "" : "off"}"><td class="mono"><b>${esc(r.name)}</b>${r.port && r.port !== r.name ? `<div class="mute small">${esc(r.port)}</div>` : ""}</td><td>${esc(r.kind)}${r.vlan ? ` ${esc(r.vlan)}` : ""}</td>
       <td class="mono">${esc(r.ip)}</td><td>${esc(r.zone || (r.level != null ? "level " + r.level : ""))}</td><td class="num">${r.refs || ""}</td>
       <td><div class="dd"><button class="pp ${port ? "" : "none"} ${bad ? "err" : ""}" data-n="${esc(r.name)}" onclick="portPick(this)">${port ? esc(port) : "leave out"}</button></div></td>${extra}
@@ -977,6 +1039,7 @@ function xmapView() {
   ${checkLine(hard, soft)}
   ${missing.length ? `<div class="help warn">Unmapped but in use: ${missing.slice(0, 12).map(r => `<b class="mono">${esc(r.name)}</b>`).join(", ")}${missing.length > 12 ? " ..." : ""}.</div>` : ""}
   <div class="card" style="padding:0"><div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old interface</th><th>Type</th><th>Address</th><th>Old zone</th><th>Used by</th><th>New port</th>${head}<th></th></tr></thead><tbody>${body}</tbody></table></div></div>
+  ${sv === "asa" ? routesCard() : ""}
   <div style="margin-top:10px">${optsCard()}</div>
   <div class="row" style="margin-top:12px"><span class="mute small">${mapped} of ${rows.length} mapped</span><span class="sp"></span>
    <button class="pri" ${hard.length ? `disabled title="${esc(hard.join("\n"))}"` : ""} onclick="runMigrate()">Convert and review &rarr;</button></div>`;
@@ -1048,7 +1111,9 @@ async function runMigrate() {
   try {
     const ifmap = {};   // auto_zone: made by Auto-create zones (report: Zones created)
     for (const k in S.ifmap) ifmap[k] = S.autoZones[(S.ifmap[k] || {}).zone] ? Object.assign({}, S.ifmap[k], {auto_zone: true}) : S.ifmap[k];
-    S.mig = await api("/api/migrate", {ifmap, hostname: S.host, opts: opts(), vpn_keys: S.vpnKeys, decisions: S.decisions});
+    const o = opts(), reread = S.srcVendor === "asa" && S.msum && RO.some(k => (S.msum.read_opts || {})[k] !== o[k]);
+    S.mig = await api("/api/migrate", {ifmap, hostname: S.host, opts: o, vpn_keys: S.vpnKeys, decisions: S.decisions});
+    if (reread) await refreshSrc();
     S.force = false; S.dirty = false;
     if (location.hash === "#review") render(); else go("review");
   } catch (e) { toast(e.message, true); }
@@ -1058,7 +1123,7 @@ async function runMigrate() {
 /* ---------- cross-vendor: export ---------- */
 const HOWTO = {
   sophos: ["Back up the Sophos first", "Backup & firmware > Import export > Import the .tar", "Interfaces arrive disabled: review, then enable", "Check rule and NAT order, test traffic"],
-  asa: ["Save running-config first", "conf t on console, paste section by section", "Check output, show run, packet-tracer, then write mem"],
+  asa: ["Save running-config first (copy run flash:)", "conf t on console; paste the numbered files in order (README-load-order.txt)", "Check every line's output, show run, packet-tracer, then write mem"],
   fortigate: ["Back up the FortiGate first", "Paste the script in the CLI, section by section", "diagnose debug config-error-log read before any reboot"],
 };
 function xexport() {
@@ -1115,11 +1180,12 @@ const SECS = [["interfaces", "Interfaces & zones"], ["routes", "Static routes"],
 function optDefaults() {   // as migrate.options: users off on the model path (secrets do not carry); the FGT -> FGT engine keeps a full copy
   const x = cross();
   return {skip_sections: x ? ["users"] : [], discard_unref: x, iface_disabled: x, keep_names: false, nat_mode: S.tgtVendor === "sophos" ? "linked" : "safe",
-    policy_index_start: 1, fallback_iface: "", hairpin_discard: false, force_keep: []};
+    policy_index_start: 1, fallback_iface: "", hairpin_discard: false, force_keep: [],
+    asa_default_allow: false, asa_unref_acls: false, asa_inline_groups: true, asa_route_ifs: true};
 }
 const LIVE = () => (cross() ? S.minfo && S.minfo.live : S.ports && S.ports.live) || {options: [], sections: []};   // what changes the output today (backend)
 const optShown = k => LIVE().options.includes(k);
-function optApplies(k) { const x = cross(); return ({iface_disabled: x, nat_mode: x, fallback_iface: x, hairpin_discard: x, policy_index_start: S.tgtVendor === "fortigate"})[k] ?? true; }
+function optApplies(k) { const x = cross(); return k.startsWith("asa_") ? S.srcVendor === "asa" : ({iface_disabled: x, nat_mode: x, fallback_iface: x, hairpin_discard: x, policy_index_start: S.tgtVendor === "fortigate"})[k] ?? true; }
 function opts() { const d = optDefaults(), o = {}; for (const k in d) if (optApplies(k)) o[k] = S.opts && k in S.opts ? S.opts[k] : d[k]; return o; }
 const optChanged = () => { const d = optDefaults(), o = opts(); return Object.keys(o).filter(k => optShown(k) && JSON.stringify(o[k]) !== JSON.stringify(d[k])); };
 function setOpt(k, v) { S.opts = Object.assign({}, S.opts, {[k]: v}); S.mig = null; S.res = null; render(); }
@@ -1140,6 +1206,10 @@ function optsCard() {
    ${sel("nat_mode", "NAT", "safe: NAT entries only · linked: also the rules that allow the NAT'd traffic", [["linked", "linked"], ["safe", "safe"]])}
    ${sel("fallback_iface", "Fallback port", "Where an unmappable interface, route or gateway goes; every use is logged as a warning", [["", "none: leave out and report"]].concat(tports().map(p => [p.name, p.name])))}
    ${optShown("policy_index_start") ? `<label title="${cross() ? "First policy id written" : "Renumbers policies in order in file B and the CLI; 1 keeps the old ids; file A keeps them"}">First policy id <input type="number" min="1" style="width:90px" value="${esc(o.policy_index_start)}" onchange="setOpt('policy_index_start',Math.max(1,parseInt(this.value)||1))"></label>` : ""}
+   ${optShown("asa_inline_groups") ? `<h3 title="The ASA file is read again with these on Convert">Cisco ASA source</h3>` : ""}
+   ${cb("asa_inline_groups", "Expand ASDM/CSM inline groups", "DM_INLINE_* / CSM_INLINE_* groups are replaced by their members")}
+   ${cb("asa_default_allow", "Add the implicit higher-to-lower permit", "Interfaces without an inbound ACL get an allow rule to lower security levels (never with a global ACL). Widens the target")}
+   ${cb("asa_unref_acls", "Convert ACLs not bound to an interface", "ACLs no access-group uses become disabled rules")}
   </details>`;
 }
 
@@ -1369,7 +1439,7 @@ const CMP = {a: "", b: "", res: null, kind: "", st: ""};
 const ckey = x => x.kind + "\u0001" + sv(x.key);
 function compareView() {
   later(() => { wireDrop("#cma", "", f => cmpLoad(f, "a")); wireDrop("#cmb", "", f => cmpLoad(f, "b")); });
-  const slot = (s, l) => `<div class="card"><h3>${l}</h3><div class="drop ${CMP[s] ? "loaded" : ""}" id="cm${s}" tabindex="0" role="button" aria-label="${l}">${CMP[s] ? `<b class="mono">${esc(CMP[s])}</b><span class="mute small">click to replace</span>` : `<b>${ic("up")} Drop backup</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml</span>`}</div></div>`;
+  const slot = (s, l) => `<div class="card"><h3>${l}</h3><div class="drop ${CMP[s] ? "loaded" : ""}" id="cm${s}" tabindex="0" role="button" aria-label="${l}">${CMP[s] ? `<b class="mono">${esc(CMP[s])}</b><span class="mute small">click to replace</span>` : `<b>${ic("up")} Drop backup</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml &middot; ASA .txt / .cfg</span>`}</div></div>`;
   const d = (CMP.res && CMP.res.diff) || [], T = {added: "ok", deleted: "bad", changed: "warn", moved: "n"};
   const cnt = (k, v) => d.filter(x => x[k] === v).length, kinds = [...new Set(d.map(x => x.kind))].sort();
   const rows = d.filter(x => (!CMP.kind || x.kind === CMP.kind) && (!CMP.st || x.status === CMP.st));

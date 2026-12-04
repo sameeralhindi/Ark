@@ -175,15 +175,19 @@ class Support(unittest.TestCase):
         rows = support.rows("fortigate", "sophos")
         self.assertTrue(rows and all(r["count"] is None for r in rows))
         with self.assertRaises(ValueError):
-            support.rows("asa", "sophos")
+            support.rows("asa", "bogus")
+        self.assertEqual(len(support.PAIRS), 9)
+        c = support.asa_counts("router ospf 1\nntp server 192.0.2.1\ncrypto dynamic-map DYN 10 set ikev1 transform-set T\n"
+                               "crypto dynamic-map DYN 10 set pfs\naaa-server R (inside) host 10.0.0.9\n")
+        self.assertEqual((c["Dynamic routing (OSPF/BGP)"], c["NTP"], c["Dial-up VPN"], c["LDAP/RADIUS servers"], c["SNMP"]), (1, 1, 1, 1, 0))
 
     def test_supported_rows_are_backed_by_fixtures(self):
         """Every Supported cross-vendor row with a writer stat must be written from at least one fixture."""
-        files = {v: [(f, open(f, "rb").read()) for f in glob.glob(FIX(v, "*"))] for v in ("fortigate", "sophos")}
+        files = {v: [(f, open(f, "rb").read()) for f in glob.glob(FIX(v, "*"))] for v in ("fortigate", "sophos", "asa")}
         syn = FIX("sophos", "sfos-synthetic-full.xml")                         # same file, rule pointed at its group
         files["sophos"].append((syn, open(syn, "rb").read().replace(b"<DestinationNetworks><Network>web-srv<",
                                                                     b"<DestinationNetworks><Network>dmz-hosts<")))
-        for src, tgt in (("fortigate", "sophos"), ("sophos", "fortigate")):
+        for src, tgt in [p for p in support.PAIRS if p != ("fortigate", "fortigate")]:
             stats = []
             for f, data in files[src]:
                 m = migrate.read(src, data if src == "sophos" else data.decode("utf-8", "replace"), f)
@@ -303,6 +307,104 @@ class Ledger(unittest.TestCase):
                 for lst, kind in model.LISTS.items():
                     for o in m[lst]:
                         self.assertIn((kind, model.key_of(kind, o)), have, f"{os.path.basename(f)} -> {tgt}")
+
+
+# ---- Cisco ASA stage (docs/features-api.md "Cisco ASA stage") ---------------------------------------------
+DC = FIX("asa", "asa98-dc-synthetic.cfg")
+
+
+def show_access_list(path, hits):
+    """A 'show access-list' paste of an ASA file's ACLs: line numbers count remarks, as on the box; object-group lines
+    get expanded child lines whose counts add up to the parent's. hits(acl, line) -> count."""
+    out, n = [], {}
+    for ln in open(path, encoding="utf-8").read().splitlines():
+        t = ln.split()
+        if len(t) < 3 or t[0] != "access-list":
+            continue
+        n[t[1]] = n.get(t[1], 0) + 1
+        if n[t[1]] == 1:
+            out.append(f"access-list {t[1]}; 9 elements; name hash: 0x1a2b3c4d")
+        body = " ".join(t[2:])
+        if t[2] == "remark":
+            out.append(f"access-list {t[1]} line {n[t[1]]} {body}")
+            continue
+        h = hits(t[1], n[t[1]])
+        out.append(f"access-list {t[1]} line {n[t[1]]} {body} (hitcnt={h}) 0x0000{n[t[1]]:04x}")
+        if "object-group" in t:
+            out += [f"  access-list {t[1]} line {n[t[1]]} extended permit tcp any4 host 10.60.0.1{k} eq www "
+                    f"(hitcnt={h // 2 + (h % 2 if k else 0)}) 0x1111{k:04x}" for k in (0, 1)]
+    return "\n".join(out) + "\n"
+
+
+class AsaStage(unittest.TestCase):
+    def read(self, opts=None):
+        return migrate.read("asa", open(DC, encoding="utf-8").read(), "dc.cfg", opts)
+
+    def test_switched_on_and_reader_options(self):
+        self.assertNotIn("asa", migrate.LATER)
+        m = self.read()
+        self.assertEqual(m["read_opts"], migrate.READ_OPTS)
+        d = migrate.default_ifmap(m, "asa", [])                                    # ASA -> ASA keeps nameif and level
+        self.assertEqual((d["partner"]["nameif"], d["partner"]["level"], d["inside"]["level"]), ("partner", 50, 100))
+        self.assertTrue(all(r.get("acl") and isinstance(r.get("line"), int) for r in m["rules"] if ":" in r["id"]))
+        migrate.check({"asa_default_allow": True, "asa_unref_acls": False, "asa_inline_groups": False, "asa_route_ifs": False,
+                       "extra_routes": [{"dst": "10.70.0.0/16", "gateway": "10.50.0.254", "interface": "inside"}]})
+        for bad in ({"asa_default_allow": "yes"}, {"extra_routes": "x"}, {"extra_routes": [{"dst": "10.70.0.0/33", "interface": "x"}]},
+                    {"extra_routes": [{"dst": "10.70.0.0/16", "gateway": "nope", "interface": "inside"}]},
+                    {"extra_routes": [{"dst": "10.70.0.0/16", "interface": ""}]}, {"extra_routes": [{"dst": "1.0.0.0/8", "interface": "a", "x": 1}]}):
+            with self.assertRaises(ValueError, msg=bad):
+                migrate.check(bad)
+        self.assertEqual(migrate.check_routes([{"dst": "10.70.1.5/16", "interface": "inside"}], {"inside"}),
+                         [{"dst": "10.70.0.0/16", "gateway": "", "interface": "inside"}])
+        with self.assertRaises(ValueError):
+            migrate.check_routes([{"dst": "10.70.0.0/16", "interface": "nosuch"}], {"inside"})
+        keys, _ = migrate.live("asa", "fortigate", engine=False)
+        self.assertTrue(set(migrate.READ_OPTS) | {"asa_route_ifs"} <= keys)
+        self.assertFalse({"asa_default_allow", "asa_route_ifs"} & migrate.live("fortigate", "sophos", engine=False)[0])
+        use, warn = migrate.applied("fortigate", "sophos", {"asa_default_allow": True}, engine=False)
+        self.assertNotIn("asa_default_allow", use)
+        self.assertTrue(any("asa_default_allow" in n["msg"] for n in warn))           # set for a pair it cannot apply to
+        self.assertEqual(migrate.applied("asa", "sophos", {}, engine=False)[1], [])
+
+    def test_extra_routes_and_route_ifs(self):
+        extra = [{"dst": "10.60.0.20/32", "gateway": "10.50.0.254", "interface": "inside"}]
+        a, b = self.read(), self.read({"extra_routes": extra})
+        self.assertEqual(b["read_opts"]["extra_routes"], extra)
+        self.assertTrue(any(r.get("extra") for r in b["routes"]))
+        moved = [r["id"] for r in b["rules"] if "APP-REAL" in r["dst"] and "inside" in r["dst_if"]]
+        self.assertTrue(moved)                                                     # APP-REAL now routes to inside
+        self.assertFalse([r for r in a["rules"] if "APP-REAL" in r["dst"] and "inside" in r["dst_if"]])
+        ifmap = migrate.default_ifmap(b, "fortigate", [])
+        for k, v in ifmap.items():
+            v["port"] = v["port"] or k
+        r = migrate.run(b, "fortigate", ifmap, {"asa_route_ifs": False})
+        rows = [x for x in r["ledger"] if x["kind"] == "route" and x["reason"].startswith("added on the Map page")]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(any("10.60.0.20" in f["content"] and "set dst 10.60.0.20" in f["content"]
+                             for f in r["files"] if isinstance(f["content"], str)))  # never written
+        self.assertTrue(any("derived from routes" in n["msg"] for n in r["notes"]))
+        self.assertTrue(r["options"]["asa_route_ifs"] is False)
+        pm = migrate.prepare(b, migrate.options("asa", "fortigate", {"asa_route_ifs": False}, engine=False))
+        self.assertTrue(all(x["dst_if"] == ["any"] and not x.get("guessed") for x in pm["rules"]
+                            if x["id"] in {y["id"] for y in b["rules"] if y.get("guessed")}))
+        self.assertTrue(any(y.get("guessed") for y in b["rules"]))                 # the source model is untouched
+
+    def test_never_hit_and_report_hits(self):
+        m = small()
+        for r in m["rules"]:
+            r["hits"] = 0 if r["id"] in ("4", "6") else 5
+        f = analyze.analyze(m)
+        self.assertEqual([x["rule"] for x in f["rules"] if x["type"] == "never_hit"], ["6"])   # rule 4 is disabled already
+        self.assertIn("counters reset", next(x["why"] for x in f["rules"] if x["type"] == "never_hit"))
+        self.assertEqual(f["counts"]["never_hit"], 1)
+        import report
+        c = {"kind": "post", "ledger": [{"kind": "rule", "name": "6", "status": "disabled", "reason": "x", "action": "", "target": ""}],
+             "analysis": f, "hits": {"6": 0, "1": 5}}
+        html = report.sections(c)
+        self.assertIn("<th>Hits</th>", html)
+        self.assertIn("never_hit: 1", html)
+        self.assertNotIn("<th>Hits</th>", report.sections(dict(c, hits={})))
+        self.assertEqual(json.loads(report.report_json(dict(c, meta={})))["hits"], {"6": 0, "1": 5})
 
 
 # ---- endpoints -------------------------------------------------------------------------------------------
@@ -467,6 +569,108 @@ class Endpoints(unittest.TestCase):
         self.load_slot("b", FIX("fortigate", "fgt74-vigil-demo.conf"))
         st, out = self.call("POST", "/api/compare/export", {"keys": []})
         self.assertEqual(st, 400, out)
+
+    def test_asa_source(self):
+        """ASA stage endpoints: routes table, hit counts, reader options re-read on migrate, refusals for other vendors."""
+        j = self.load("source", DC)
+        self.assertEqual(j["vendor"], "asa")
+        self.ok("POST", "/api/target-vendor", {"vendor": "fortigate"})
+        rt = json.loads(self.ok("GET", "/api/routes"))
+        self.assertTrue({"connected", "file"} <= {r["source"] for r in rt["routes"]})
+        self.assertTrue(rt["guessed"] > 0)
+        self.assertIn({"dst": "10.50.0.0/24", "gateway": "", "interface": "inside", "source": "connected"}, rt["routes"])
+        for bad in ({"extra_routes": [{"dst": "10.1.0.0/16", "interface": "nosuch"}]}, {"extra_routes": "x"}, {}, [1]):
+            st, out = self.call("POST", "/api/routes", bad)
+            self.assertEqual(st, 400, (bad, out))
+        add = [{"dst": "10.60.0.20/32", "gateway": "10.50.0.254", "interface": "inside"}]
+        r = json.loads(self.ok("POST", "/api/routes", {"extra_routes": add}))
+        self.assertTrue(r["changed_rules"] >= 1)
+        self.assertIn(dict(add[0], source="added"), r["routes"])
+        self.assertEqual(json.loads(self.ok("POST", "/api/routes", {"extra_routes": add}))["changed_rules"], 0)   # same again
+        paste = show_access_list(DC, lambda acl, line: 0 if (acl, line) == ("OUTSIDE_IN", 6) else 10 * line + 1)
+        h = json.loads(self.ok("POST", "/api/hitcounts", paste.encode(), raw=True))
+        m = self.app.STATE["src_model"]
+        self.assertEqual((h["matched"], h["unmatched"]), (len(m["rules"]), 1))      # OUTSIDE_IN line 8 is IPv6: no rule
+        self.assertEqual((h["rules"]["OUTSIDE_IN:6"], h["rules"]["OUTSIDE_IN:2"]), (0, 21))   # parent count, not a child's
+        st, _ = self.call("POST", "/api/hitcounts", b"nothing here", raw=True)
+        self.assertEqual(st, 400)
+        self.assertEqual(self.app.STATE["src_model"]["rules"][0]["hits"], 21)      # a bad paste keeps the counts
+        an = json.loads(self.ok("POST", "/api/analyze", {}))
+        self.assertIn("OUTSIDE_IN:6", [f["rule"] for f in an["rules"] if f["type"] == "never_hit"])
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        self.assertTrue({"asa_default_allow", "asa_unref_acls", "asa_inline_groups", "asa_route_ifs"} <= set(info["live"]["options"]))
+        ifmap = info["default"]
+        for k, v in ifmap.items():
+            v["port"] = v["port"] or f"port{list(ifmap).index(k) + 1}"
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": ifmap, "opts": {"asa_default_allow": True},
+                                                          "decisions": {"OUTSIDE_IN:6": "skip"}}))
+        m2 = self.app.STATE["src_model"]
+        self.assertIsNot(m2, m)                                                       # read again with the new option
+        self.assertEqual((m2["read_opts"]["asa_default_allow"], m2["read_opts"]["extra_routes"]), (True, add))
+        self.assertEqual(m2["rules"][0]["hits"], 21)                                  # counts survive the re-read
+        self.assertEqual(mig["options"]["extra_routes"], add)
+        led = {(x["kind"], x["name"]): x for x in mig["ledger"]}
+        self.assertEqual(led[("rule", "OUTSIDE_IN:6")]["status"], "skipped")
+        self.assertTrue(any(x["kind"] == "route" and x["reason"].startswith("added on the Map page") for x in mig["ledger"]))
+        rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
+        self.assertIn("<th>Hits</th>", rep)
+        self.assertEqual(json.loads(self.ok("GET", "/api/download/report.json"))["hits"]["OUTSIDE_IN:6"], 0)
+        rows = {r["feature"]: r for r in json.loads(self.ok("GET", "/api/support?src=asa&tgt=fortigate"))["rows"]}
+        self.assertEqual(rows["Firewall rules"]["count"], len(m2["rules"]))
+        self.assertEqual(rows["Dynamic routing (OSPF/BGP)"]["count"], 0)
+        self.load("source", FIX("fortigate", "fgt72-small.conf"))                    # FortiGate source: refused
+        for method, path, body in (("POST", "/api/hitcounts", paste.encode()), ("GET", "/api/routes", None),
+                                   ("POST", "/api/routes", {"extra_routes": []})):
+            st, _ = self.call(method, path, body, raw=isinstance(body, bytes))
+            self.assertEqual(st, 400, path)
+
+    def test_asa_hits_and_map_checks(self):
+        """Review round 2: a paste for no rule of this file is refused (earlier counts kept); a line whose ACE differs
+        from the rule is not applied; a port or nameif with a line break is refused; an empty level is unset."""
+        self.load("source", DC)
+        self.ok("POST", "/api/target-vendor", {"vendor": "asa"})
+        paste = show_access_list(DC, lambda acl, line: 10 * line + 1)
+        h = json.loads(self.ok("POST", "/api/hitcounts", paste.encode(), raw=True))
+        self.assertEqual(h["mismatched"], [])
+        st, out = self.call("POST", "/api/hitcounts", b"access-list NOSUCH line 1 extended permit ip any any "
+                                                      b"(hitcnt=18446744073709551615) 0x1\n", raw=True)
+        self.assertEqual(st, 400, out)
+        rules = {r["id"]: r for r in self.app.STATE["src_model"]["rules"]}
+        self.assertEqual(rules["OUTSIDE_IN:2"]["hits"], 21)                         # kept
+        wrong = paste.replace("access-list OUTSIDE_IN line 7 extended permit tcp any4 host 10.60.0.10 eq https",
+                              "access-list OUTSIDE_IN line 7 extended permit tcp any6 any6 eq https")
+        self.assertNotEqual(wrong, paste)
+        h = json.loads(self.ok("POST", "/api/hitcounts", wrong.encode(), raw=True))
+        self.assertEqual(h["mismatched"], ["OUTSIDE_IN:7"])
+        self.assertNotIn("OUTSIDE_IN:7", h["rules"])
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        ifmap = info["default"]
+        for i, v in enumerate(ifmap.values()):
+            v["port"] = v["port"] or f"GigabitEthernet0/{i}"
+        first = next(iter(ifmap))
+        for f, bad in (("port", "Gi0/1\nreload"), ("nameif", "in side"), ("level", "abc")):
+            st, out = self.call("POST", "/api/migrate", {"ifmap": {**ifmap, first: dict(ifmap[first], **{f: bad})}})
+            self.assertEqual(st, 400, (f, out))
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": {**ifmap, first: dict(ifmap[first], level="")}}))
+        self.assertTrue(mig["files"])
+
+    def test_asa_target(self):
+        """FortiGate -> ASA: the Map page's nameif / security level reach the script."""
+        self.load("source", FIX("fortigate", "fgt72-small.conf"))
+        self.ok("POST", "/api/target-vendor", {"vendor": "asa"})
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        ifmap = info["default"]
+        self.assertTrue(all(v["nameif"] for v in ifmap.values()))
+        ports = [p["name"] for p in info["target"]["ports"]]
+        for i, (k, v) in enumerate(ifmap.items()):
+            v["port"] = v["port"] or ports[i]
+        first = next(iter(ifmap))
+        ifmap[first].update(nameif="planted_nif", level=42)
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": ifmap}))
+        text = "".join(f["preview"] for f in mig["files"])
+        self.assertIn(" nameif planted_nif", text)
+        self.assertIn(" security-level 42", text)
+        self.assertTrue(mig["ledger"])
 
     def load_slot(self, slot, path):
         return json.loads(self.ok("POST", "/api/compare", open(path, "rb").read(), raw=True,

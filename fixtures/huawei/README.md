@@ -1,0 +1,10 @@
+# Huawei USG fixtures
+
+No real customer data. Keys are placeholders (`%^%#PLACEHOLDER-NOT-A-REAL-KEY%^%#`); the reader never reads them.
+
+| File | Source | What was changed |
+|---|---|---|
+| `usg6000v-natserver-lab-flat.cfg` | USG6000V lab, `display current-configuration` posted at https://cnblogs.com/huoxin7480/p/16089687.html | Kept flat (the blog lost the indentation), console prompt line kept. Removed the author's `//` annotations. The blog wrapped the `nat server` line (`... ftp no-reverse` on its own line); it is joined again. NAT-policy screenshots in the post were images and are not in the file. |
+| `usg6000v1-zones-policy-lab.cfg` | USG6000V1 HCNP lab, https://www.cnblogs.com/me80/p/8576552.html | The lab shows typed commands and `dis this` output. Rebuilt in `display current-configuration` form (indentation, `#` separators) from those commands, keeping its address forms (`10.0.20.0 24`, `10.0.3.3 32`) and prefix-length static routes. |
+| `usg6600-ipsec-huaweicloud.cfg` | Huawei Cloud VPN guide, "Huawei USG6600 Series" (V100R001C30SPC300): https://support.huaweicloud.com/intl/en-us/admin-vpn/vpn_admin_0015.html and https://support.huaweicloud.com/intl/en-us/vpn_faq/vpn_faq_00120.html | Commands put in display form. The key is a placeholder. Added only what the guide leaves out so the file is a firewall config: `sysname`, an address and `vlan-type` on the sub-interface, and `firewall zone untrust` holding it. |
+| `usg6650-synthetic-full.cfg` | Synthetic (written for Ark's tests) in V500R005 display form | Covers every mapped feature: global one-liners indented after `#`, quoted names, nested and multi-entry address sets, wildcards (one non-contiguous), IPv6 entry, service sets (ports, ranges, ICMP name, IP protocol, groups), sub-interfaces, Eth-Trunk, Vlanif, Dialer, custom zones, `nat server` (port forward, 1:1, interface), nat address-groups, nat-policy (no-nat, address-group, easy-ip, destination-nat), IPsec (IKEv1), NULL0 and VRF routes, rules with application, exclude, time-range, user, profiles, disabled, unknown objects, and sections Ark does not convert. |

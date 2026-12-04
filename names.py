@@ -52,3 +52,18 @@ def fit(vendor, kind, name, taken=None, m=None):
         model.rename(m, kind, old, n)
         model.ledger(m, kind, old, "changed", reason, target=n)
     return n, reason
+
+# Huawei USG (huawei.py): the command reference limits could not be confirmed (docs/research/huawei.md), so every name
+# Ark writes is kept to 31 characters and plain ASCII letters, digits, '_', '.', '-' (no quoting needed in VRP).
+LIMITS["huawei"] = {"default": 31}
+BAD["huawei"] = r"[^A-Za-z0-9_.\-]"
+
+# SonicWall SonicOS 7 (sonicwall.py). Name lengths are not documented by SonicWall: conservative values (UNCONFIRMED,
+# docs/research/sonicwall.md). '#' and '?' are refused because SonicOS has no documented comment/escape rules.
+LIMITS["sonicwall"] = {"zone": 31, "default": 63}
+BAD["sonicwall"] = r"[\"\\?#\x00-\x1f\x7f]"
+
+# PAN-OS (paloalto.py): objects and rules 63, zones 31 (docs: letters, digits, space, - _ .); IKE gateway / IPsec tunnel,
+# profile and route names kept to 31 (older releases allow no more). Rule names also lose '.' in paloalto.py.
+LIMITS["paloalto"] = {"zone": 31, "vpn": 31, "profile": 31, "route": 31, "default": 63}
+BAD["paloalto"] = r"[^A-Za-z0-9 ._\-]"

@@ -527,10 +527,12 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(r["OUTSIDE_IN:20"]["line"], 20)
 
     def test_left_out_with_notes(self):
-        for rid, word in (("OUTSIDE_IN:17", "IPv6"), ("OUTSIDE_IN:18", "own interface"), ("OUTSIDE_IN:22", "IPv6"),
-                          ("OUTSIDE_IN:23", "netmask")):
+        for rid, word in (("OUTSIDE_IN:17", "IPv6"), ("OUTSIDE_IN:18", "own interface"), ("OUTSIDE_IN:22", "IPv6")):
             self.assertNotIn(rid, self.r)
             self.assertTrue(any(rid in x and word in x for x in msgs(self.m)), rid)
+        r = self.r["OUTSIDE_IN:23"]                                                      # F5: kept disabled, dst any
+        self.assertEqual((r["enabled"], r["dst"]), (False, [ANY]))
+        self.assertIn("netmask", r["disabled_why"])
         self.assertFalse(self.r["INSIDE_IN:5"]["enabled"])                               # security-group
         self.assertEqual(self.r["INSIDE_IN:3"]["users"], ["CORP\\bob"])
         self.assertTrue(any("UNUSED" in x for x in msgs(self.m, "info")))
@@ -751,7 +753,7 @@ class Writer(unittest.TestCase):
         m2 = asa.read(self.t)
         self.assertEqual(model.validate(m2), [])
         self.assertFalse(msgs(m2, "error"), msgs(m2, "error"))
-        self.assertEqual(self.out["files"][0]["name"], "FGT-1-asa.txt")
+        self.assertEqual(self.out["files"][0]["name"], "FGT-1-to-asa.txt")
 
     def test_names_limits_and_numbers(self):
         for x in re.findall(r"^object(?:-group)? \S+ (\S+)", self.t, re.M):
@@ -768,7 +770,7 @@ class Writer(unittest.TestCase):
         self.assertIn("interface GigabitEthernet0/1.30\n vlan 30\n nameif voice\n security-level 90\n"
                       " ip address 10.30.0.1 255.255.255.0\n no shutdown", t)
         self.has(" nameif outside")
-        self.assertNotIn("ssl.root", t)
+        self.assertNotRegex(t, r"(?m)^(?!!).*ssl\.root")                  # only in the rule 6 '! Error:' line
         self.assertNotIn("Management", t)
 
     def test_objects(self):
@@ -793,8 +795,12 @@ class Writer(unittest.TestCase):
         self.note("ZERO", "no ASA equivalent")
 
     def test_zone_expansion_and_policy_nat(self):
-        self.has("access-list inside_access_in extended permit ip object-group LANS any4 log")
-        self.has("access-list inside2_access_in extended permit ip object-group LANS any4 log")
+        g = re.search(r"access-list inside_access_in extended permit ip object-group LANS object-group (ark_net_\d+) "
+                      r"log\n", self.t)[1]                                     # wan1: what routes out of it
+        self.has(f"access-list inside2_access_in extended permit ip object-group LANS object-group {g} log")
+        body = re.search(rf"object-group network {g}\n((?: .*\n)+)", self.t)[1]
+        self.assertIn(" network-object object n_0.0.0.0_5\n", body)
+        self.assertNotRegex(body, r"n_10\.0\.0\.0_24|n_172\.16\.0\.0_24")       # LAN0 and dmz route elsewhere
         self.has("nat (inside,outside) after-auto source dynamic LANS interface")
         self.has("nat (inside2,outside) after-auto source dynamic LANS interface")
         self.note("twice NAT scoped by source and destination")
@@ -826,25 +832,28 @@ class Writer(unittest.TestCase):
         self.note("GEO-CN")
         for nif in ("outside", "inside", "inside2", "dmz", "voice"):
             self.assertNotRegex(self.t, rf"access-list {nif}_access_in extended deny ip any4 any4\n")
-        self.note("Rule 3", "left out")
+        self.note("Rule 3", "written INACTIVE", "deny/reject")                  # F5: kept, never silently dropped
+        self.has("access-list outside_access_in extended deny ip any4 any4 inactive")
 
     def test_groups_schedule_reject_profiles(self):
         self.assertRegex(self.t, r"access-list inside_access_in extended permit object-group ark_svc_\d+ "
                                  r"object-group ark_net_\d+ object LAN1 inactive")
         self.note("schedule", "4 (workhours)")
-        self.has("access-list dmz_access_in extended deny object-group ark_svc_" +
-                 re.search(r"deny object-group ark_svc_(\d+) any4 any4", self.t)[1] + " any4 any4")
+        # rule 5 (dmz -> wan1): the destination interface limit is written as the networks routed out of wan1
+        self.assertRegex(self.t, r"access-list dmz_access_in extended deny object-group ark_svc_\d+ any4 "
+                                 r"object-group ark_net_\d+\n")
         self.note("reject rule(s) became 'deny'")
         self.note("security profiles")
 
     def test_left_out_rules(self):
-        self.note("Rule 6", "not in the interface map")                        # ssl.root unmapped
-        self.note("Rule 8", "users")
-        self.note("Rule 10", "negated")
-        self.note("Rule 11", "LOCAL")
-        self.note("Rule 12", "cannot be written")
-        self.note("Rule 13", "cannot be written")
-        self.assertEqual(self.out["stats"]["rules_left_out"], 7)
+        self.note("Rule 6", "not in the interface map", "left out")            # ssl.root unmapped: no ACL for it
+        self.note("Rule 8", "users", "INACTIVE")                               # F5: the others are written inactive
+        self.note("Rule 10", "negated", "INACTIVE")
+        self.note("Rule 11", "LOCAL", "INACTIVE")
+        self.note("Rule 12", "cannot be written", "INACTIVE")
+        self.note("Rule 13", "cannot be written", "INACTIVE")
+        self.assertEqual(self.out["stats"]["rules_left_out"], 1)
+        self.assertEqual(self.out["stats"]["rules_disabled"], 7)                 # 3 4 8 10 11 12 13
 
     def test_cycle_flattened(self):
         self.assertIn("object-group network CYC1", self.t)
@@ -889,7 +898,7 @@ class Writer(unittest.TestCase):
         self.note("10.80.0.0/16", "port9")
 
     def test_vpn_users_notes(self):
-        self.note("to-branch peer 198.51.100.9")
+        self.note("IPsec tunnel to-branch (peer 198.51.100.9) not written", "protected networks are any")
         self.note("1 user(s) not written")
 
     def test_empty_interface_gets_deny_all(self):
@@ -914,10 +923,13 @@ class Writer(unittest.TestCase):
                  "Port2": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0}}
         out = asa.write(m, {"ifmap": ifmap})
         t = out["files"][0]["content"]
-        self.assertEqual(t.count("extended permit ip any4 any4"), 4)
+        self.assertEqual(t.count("extended permit ip any4 any4\n"), 2)          # r1: WAN has no default route here
+        self.assertEqual(len(re.findall(r"extended permit ip any4 object-group ark_net_\d+\n", t)), 2)   # r2: LAN nets
+        self.assertIn("extended permit ip any4 any4 inactive\n", t)          # r3 (to LOCAL): F5, inactive
         self.assertIn("same-security-traffic permit inter-interface", t)
         self.assertIn("same-security-traffic permit intra-interface", t)
-        self.assertIn("access-list outside_access_in extended deny ip any any", t)
+        self.assertIn("access-group outside_access_in in interface outside", t)   # only an inactive ACE: denies all
+        self.assertNotRegex(t, r"access-list outside_access_in extended permit .*[^e]\n")
         self.assertTrue(any("r3" in n["msg"] and "LOCAL" in n["msg"] for n in out["notes"]))
 
     def test_question_marks_and_fqdn_nat(self):
@@ -1153,6 +1165,734 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("nat (inside,outside) source static LAN LAN destination static VPN-REMOTE VPN-REMOTE "
                       "no-proxy-arp route-lookup", t)
         self.assertIn("\nnat (users,outside) after-auto source dynamic USERS pat-pool POOL\n", t)
+
+
+INLINE = """ASA Version 9.12(4)
+hostname inl
+interface GigabitEthernet0/0
+ nameif outside
+ security-level 0
+ ip address 203.0.113.2 255.255.255.0
+interface GigabitEthernet0/1
+ nameif inside
+ security-level 100
+ ip address 10.0.0.1 255.255.255.0
+object network S1
+ host 10.0.0.10
+object network S2
+ host 10.0.0.11
+object-group network DM_INLINE_NETWORK_1
+ network-object object S1
+ group-object DM_INLINE_NETWORK_2
+object-group network DM_INLINE_NETWORK_2
+ network-object object S2
+object-group service DM_INLINE_TCP_1 tcp
+ port-object eq www
+ port-object eq https
+object-group network KEEP
+ group-object DM_INLINE_NETWORK_3
+object-group network DM_INLINE_NETWORK_3
+ network-object host 10.0.0.12
+access-list outside_in remark web
+access-list outside_in extended permit tcp any object-group DM_INLINE_NETWORK_1 object-group DM_INLINE_TCP_1
+access-list outside_in extended permit ip any object-group DM_INLINE_NETWORK_3
+access-group outside_in in interface outside
+"""
+
+HITS = """access-list A; 4 elements; name hash: 0x1
+access-list A line 1 remark hello (hitcnt=5)
+access-list A line 2 extended permit tcp any object-group G eq www (hitcnt=0) 0xaa
+  access-list A line 2 extended permit tcp any host 10.0.0.1 eq www (hitcnt=3) 0xbb
+  access-list A line 2 extended permit tcp any host 10.0.0.2 eq www (hitcnt=4) 0xcc
+access-list A line 3 extended permit ip any any (hitcnt=9) (inactive) 0xdd
+access-list A line 4 extended deny ip any any log informational interval 300 (hitcnt=0) 0xee
+access-list B line 1 advanced permit ip any any rule-id 5 (hitcnt=12) 0xff
+access-list C line 7 extended permit ip object-group X any
+  access-list C line 7 extended permit ip host 1.1.1.1 any (hitcnt=2) 0x1
+"""
+
+
+def rows(out_or_model):
+    return {(r["kind"], r["name"]): r for r in out_or_model.get("ledger") or []}
+
+
+def vpn_model(**kw):
+    m = small()
+    m["interfaces"].append(model.iface("to-hq", kind="tunnel"))
+    m["vpns"] = [dict({"name": "to-hq", "interface": "outside", "peer": "198.51.100.9", "ike": 2, "p1": ["aes256-sha256"],
+                       "p2": ["aes256-sha256"], "dh": ["14"], "local": ["10.0.0.0/24"], "remote": ["10.99.0.0/24"],
+                       "psk": True, "comment": ""}, **kw)]
+    m["routes"] = [model.route("10.99.0.0/24", "", "to-hq")]
+    return m
+
+
+class AsaStage(unittest.TestCase):
+    """Cisco ASA stage (docs/features-api.md, 2026-12-04): one regression per contract item."""
+
+    # ---- reader -----------------------------------------------------------------------------------------------------
+    def test_rule_keys_acl_line_hits(self):
+        m = asa.read(SYN)
+        self.assertTrue(all({"acl", "line", "hits"} <= set(r) for r in m["rules"]))
+        r = by_id(m)["OUTSIDE_IN:3"]                          # two remarks are lines 1 and 2, as 'show access-list'
+        self.assertEqual((r["acl"], r["line"], r["hits"]), ("OUTSIDE_IN", 3, None))
+        p = asa.read(SHOW_ACL)                                # expanded paste lines keep the parent's ACL line
+        self.assertEqual({(r["acl"], r["line"]) for r in p["rules"]}, set(asa.parse_hitcounts(SHOW_ACL)))
+        self.assertNotIn(("rule", "outside_in:2"), rows(p))  # the parent is carried by its expanded lines
+
+    def test_parse_hitcounts(self):
+        self.assertEqual(asa.parse_hitcounts(SHOW_ACL), {("outside_in", 2): 4, ("outside_in", 3): 0})
+        h = asa.parse_hitcounts(HITS.encode())
+        self.assertEqual(h, {("A", 2): 7, ("A", 3): 9, ("A", 4): 0, ("B", 1): 12, ("C", 7): 2})  # parent 0: children
+        self.assertEqual(asa.parse_hitcounts("garbage\naccess-list X extended permit ip any any\n"), {})
+
+    def test_connected_routes(self):
+        c = asa.connected_routes(asa.read(SYN))
+        self.assertIn({"dst": "10.1.1.0/24", "gateway": "", "interface": "inside", "source": "connected"}, c)
+        self.assertFalse([x for x in c if x["interface"] in ("spare", "isp2")])   # shut down / DHCP: no network
+
+    def test_default_allow_option(self):
+        self.assertFalse([r for r in asa.read(SYN)["rules"] if r["id"].startswith("implicit")])
+        imp = [r for r in asa.read(SYN, opts={"asa_default_allow": True})["rules"] if r["id"].startswith("implicit")]
+        self.assertEqual([r["src_if"] for r in imp], [["users"], ["dmz"]])
+        self.assertTrue(all(r["hits"] is None and r["acl"] == "" for r in imp))
+
+    def test_unref_acls_option(self):
+        m = asa.read(SYN)
+        led = rows(m)
+        self.assertNotIn("UNUSED:1", by_id(m))
+        self.assertEqual(led[("acl", "UNUSED")]["status"], "skipped")
+        self.assertEqual(led[("acl", "SPLIT")]["status"], "ignored")          # standard ACL: not a rule list
+        self.assertEqual(led[("acl", "VPN-ACL")]["status"], "changed")        # crypto ACL: carried by the VPN
+        m = asa.read(SYN, opts={"asa_unref_acls": True})
+        r = by_id(m)["UNUSED:1"]
+        self.assertEqual((r["enabled"], r["src_if"]), (False, [ANY]))
+        self.assertIn("not bound by access-group", r["disabled_why"])
+        self.assertFalse([x for x in m["rules"] if x["acl"] in ("VPN-ACL", "SPLIT")])
+        self.assertEqual(model.validate(m), [])
+
+    def test_inline_groups_option(self):
+        m = asa.read(INLINE)
+        r = by_id(m)
+        self.assertEqual(r["outside_in:2"]["dst"], ["S1", "S2"])
+        self.assertEqual([svcdef(m, x)["dst"] for x in r["outside_in:2"]["services"]], [[[80, 80]], [[443, 443]]])
+        self.assertEqual(r["outside_in:3"]["dst"], ["h_10.0.0.12"])
+        g = {x["name"] for x in m["addr_groups"] + m["svc_groups"]}
+        self.assertEqual(g, {"KEEP", "DM_INLINE_NETWORK_3"})                 # still used by KEEP
+        led = rows(m)
+        for x, k in (("DM_INLINE_NETWORK_1", "addr_group"), ("DM_INLINE_NETWORK_2", "addr_group"),
+                     ("DM_INLINE_TCP_1", "svc_group")):
+            self.assertEqual(led[(k, x)]["status"], "changed", x)
+        self.assertEqual(model.validate(m), [])
+        off = by_id(asa.read(INLINE, opts={"asa_inline_groups": False}))
+        self.assertEqual((off["outside_in:2"]["dst"], off["outside_in:2"]["services"]),
+                         (["DM_INLINE_NETWORK_1"], ["DM_INLINE_TCP_1"]))
+
+    def test_extra_routes_option(self):
+        self.assertEqual(by_id(asa.read(SYN))["INSIDE_IN:4"]["dst_if"], ["outside"])        # default route
+        m = asa.read(SYN, opts={"extra_routes": [{"dst": "10.200.0.0/16", "gateway": "10.2.0.254", "interface": "users"},
+                                                 {"dst": "10.201.0.0/16", "interface": "nope"}]})
+        self.assertEqual(by_id(m)["INSIDE_IN:4"]["dst_if"], ["users"])
+        ex = [x for x in m["routes"] if x.get("extra")]
+        self.assertEqual([(x["dst"], x["gateway"], x["interface"]) for x in ex], [("10.200.0.0/16", "10.2.0.254", "users")])
+        self.assertTrue(any("Added route 2" in x and "nope" in x for x in msgs(m, "warn")))
+        out = asa.write(m, {"ifmap": ident_map(m)})
+        self.assertNotIn("route users 10.200.0.0", out["files"][0]["content"])           # never written
+        self.assertEqual(rows(out)[("route", "10.200.0.0/16 via 10.2.0.254 on users")]["status"], "skipped")
+
+    def test_reader_ledger_and_unparsed(self):
+        m = asa.read(SYN)
+        led = rows(m)
+        for key, st in ((("address", "V6"), "unsupported"), (("addr_group", "ONLY6"), "unsupported"),
+                        (("route", "::/0 via 2001:db8::1 on outside"), "unsupported"),
+                        (("route", "0.0.0.0/0 via 203.0.113.9 on outside"), "manual"),        # tunneled
+                        (("route", "router ospf 1"), "manual"), (("nat", "nat-7"), "manual"),
+                        (("nat", "V6-nat"), "unsupported"), (("rule", "OUTSIDE_IN:17"), "unsupported"),
+                        (("rule", "OUTSIDE_IN:18"), "manual"), (("rule", "OUTSIDE_IN:14"), "manual"),
+                        (("other", "some-weird-command"), "ignored"), (("other", "failover"), "ignored")):
+            self.assertEqual(led[key]["status"], st, key)
+            self.assertIsInstance(led[key]["line"], int, key)
+        self.assertTrue(any("rdp" in u["why"] and u["line"] for u in m["unparsed"]))
+        self.assertEqual(rows(asa.read(rd(os.path.join(HERE, "fixtures/asa/asa-batfish-objects-groups-acl.cfg"))))[
+            ("svc_group", "OGS_UNDEF_OS")]["status"], "manual")
+        self.assertEqual(by_id(m)["EGRESS:2"]["disabled_why"][:12], "outbound ACL")       # reader-disabled rules
+        self.assertIn("TrustSec", by_id(m)["INSIDE_IN:5"]["disabled_why"])
+
+    # ---- writer -----------------------------------------------------------------------------------------------------
+    def test_writer_ledger_one_row_per_object(self):
+        m = fgt_like()
+        out = asa.write(m, {"ifmap": FGT_MAP})
+        led = rows(out)
+        self.assertEqual(len(led), len(out["ledger"]))                        # the most serious row per object
+        want = {(k, str(model.key_of(k, o))) for lst, k in model.LISTS.items() for o in m[lst]}
+        self.assertEqual(want - set(led), set())
+        for key, st in ((("rule", "6"), "manual"), (("rule", "3"), "disabled"), (("rule", "1"), "changed"),
+                        (("rule", "5"), "partial"), (("rule", "2"), "changed"), (("address", "GEO-CN"), "unsupported"),
+                        (("interface", "ssl.root"), "skipped"), (("nat", "off"), "skipped"),
+                        (("nat", "vip-range"), "unsupported"), (("nat", "snat-if"), "converted"),
+                        (("route", "10.60.0.0/16 via 10.0.0.253 on port1"), "skipped"), (("vpn", "to-branch"), "manual"),
+                        (("zone", "LANZ"), "changed"), (("service", "HTTP"), "converted")):
+            self.assertEqual(led[key]["status"], st, key)
+        self.assertEqual(led[("rule", "7")]["reason"], "disabled in the source")
+        long = "a very long address name that is far longer than the sixty four ASA limit ok"
+        self.assertEqual(led[("address", long)]["status"], "changed")
+        self.assertEqual(out["renames"]["address"][long], led[("address", long)]["target"])
+        self.assertLessEqual(len(led[("address", long)]["target"]), 64)
+
+    def test_unsupported_rule_inactive_with_ark_remark(self):
+        out = asa.write(fgt_like(), {"ifmap": FGT_MAP})
+        lines = out["files"][0]["content"].splitlines()
+        i = lines.index("access-list inside_access_in remark rule 8")
+        self.assertTrue(lines[i - 1].startswith("! Error: rule 8: it matches users"), lines[i - 1])   # mark above
+        self.assertRegex(lines[i + 1], r"^access-list inside_access_in remark Ark: it matches users.*\[rule 8\]$")
+        self.assertTrue(lines[i + 2].endswith(" inactive"))
+        for x in lines:
+            if " remark " in x:
+                self.assertLessEqual(len(x.split(" remark ", 1)[1]), 100, x)
+        self.assertEqual(out["stats"]["rules_disabled"], 7)
+
+    def test_marks_and_header_counts(self):
+        import migrate
+        out = asa.write(fgt_like(), {"ifmap": FGT_MAP})
+        t = out["files"][0]["content"]
+        err, warn = len(re.findall(r"(?m)^! Error:", t)), len(re.findall(r"(?m)^! Warning:", t))
+        self.assertIn(f"! {err} errors and {warn} warnings are marked in the files.", t)
+        mk = migrate.marks(out["files"])
+        self.assertEqual(len([x for x in mk if x["level"] == "error"]), err)
+        self.assertTrue(all(x["file"] == out["files"][0]["name"] for x in mk))           # copies listed once
+        self.assertIn("! Error: Address GEO-CN", t)
+
+    def test_numbered_files_and_readme(self):
+        m = vpn_model()
+        m["rules"] = [model.rule("1", src_if=["inside"], dst_if=["outside"], dst=["partner"], action="accept")]
+        m["nat"] = [model.nat("s", "snat", in_if="inside", out_if="outside", orig_src="net", trans_src="interface")]
+        m["routes"].append(model.route("0.0.0.0/0", "203.0.113.1", "outside"))
+        out = asa.write(m, {"ifmap": SMALL_MAP, "vpn_keys": {"to-hq": "Typed-Key-123"}})
+        names = [f["name"] for f in out["files"]]
+        self.assertEqual((names[0], names[-1]), ("R-to-asa.txt", "README-load-order.txt"))
+        parts = names[1:-1]
+        self.assertEqual(parts, ["01-interfaces.txt", "02-objects.txt", "04-access-lists.txt", "05-access-groups.txt",
+                                 "06-nat.txt", "07-routes.txt", "08-vpn.txt"])     # no group in this model: no 03
+        body = lambda c: c.split("Paste in configuration mode (configure terminal).\n", 1)[1]
+        combined = body(out["files"][0]["content"])
+        for f in out["files"][1:-1]:
+            sec = body(f["content"]).split("\n", 1)[1]            # minus the '! Part ...' line
+            self.assertIn(f"! ---- {f['name'][:-4]}\n" + sec, combined)
+        readme = out["files"][-1]["content"]
+        self.assertEqual(re.findall(r"\d+\. (\S+\.txt)", readme), parts)
+        self.assertIn("pre-shared keys", readme)
+        self.assertTrue(all(f["kind"] == "script" for f in out["files"]))
+        self.assertFalse([n for n in out["notes"] if n["area"] == "Check"])
+
+    def test_options_declared_and_iface_disabled(self):
+        self.assertEqual(asa.OPTIONS, {"keep_names", "iface_disabled", "skip:interfaces", "skip:objects"})
+        m = small()
+        m["interfaces"].append(model.iface("mgmt", ip="192.168.1.1/24"))
+        ifmap = dict(SMALL_MAP, mgmt={"port": "Management0/0", "nameif": "mgmt", "level": 100})
+        t = asa.write(m, {"ifmap": ifmap, "iface_disabled": True})["files"][0]["content"]
+        self.assertIn("nameif outside\n security-level 0\n ip address 203.0.113.2 255.255.255.0\n shutdown", t)
+        self.assertIn("nameif mgmt\n security-level 100\n ip address 192.168.1.1 255.255.255.0\n no shutdown", t)
+        self.assertNotIn(" shutdown", asa.write(m, {"ifmap": ifmap})["files"][0]["content"].replace(" no shutdown", ""))
+
+    def test_skip_sections(self):
+        m = fgt_like()
+        out = asa.write(m, {"ifmap": FGT_MAP, "skip_sections": ["interfaces", "objects"]})
+        t, led = out["files"][0]["content"], rows(out)
+        self.assertNotRegex(t, r"(?m)^interface ")
+        self.assertIn("access-group outside_access_in in interface outside", t)       # nameifs still used
+        self.assertEqual(led[("interface", "wan1")]["status"], "skipped")
+        self.assertNotIn("object network LAN0\n", t)                                  # same name: on the ASA already
+        self.assertNotIn("object-group network LANS\n", t)
+        self.assertRegex(t, r"(?m)^object network a_very_long_address_name")         # new name: written anyway
+        self.assertIn("nat (inside,outside) after-auto source dynamic LAN0 interface", t)
+        self.assertEqual(led[("address", "LAN0")]["status"], "skipped")
+        self.assertFalse([n for n in out["notes"] if n["area"] == "Check"], out["notes"])
+        self.assertTrue(any("written anyway" in n["msg"] for n in out["notes"]))
+
+    def test_keep_names_remark(self):
+        on = asa.write(fgt_like(), {"ifmap": FGT_MAP, "keep_names": True})["files"][0]["content"]
+        off = asa.write(fgt_like(), {"ifmap": FGT_MAP})["files"][0]["content"]
+        self.assertIn("access-list inside_access_in remark lan-out\n", on)
+        self.assertIn("access-list inside_access_in remark lan-out_#1\n", off)
+        m = asa.read(SYN)                                     # ASA -> ASA keeps the source remark, no made-up name
+        t = asa.write(m, {"ifmap": ident_map(m), "keep_names": True})["files"][0]["content"]
+        self.assertIn("access-list outside_access_in remark Web to the server / second remark line\n", t)
+
+    def test_vpn_typed_key_ikev2(self):
+        key = "Typed-Key-123"
+        out = asa.write(vpn_model(), {"ifmap": SMALL_MAP, "vpn_keys": {"to-hq": key}})
+        t = out["files"][0]["content"]
+        for line in ("crypto ikev2 policy 1000", " integrity sha256", " group 14", " prf sha256",
+                     "crypto ipsec ikev2 ipsec-proposal to-hq-prop1", " protocol esp integrity sha-256",
+                     "crypto map outside_map 10 set peer 198.51.100.9", "crypto map outside_map interface outside",
+                     "crypto ikev2 enable outside", "tunnel-group 198.51.100.9 type ipsec-l2l",
+                     f" ikev2 remote-authentication pre-shared-key {key}",
+                     f" ikev2 local-authentication pre-shared-key {key}"):
+            self.assertIn(line, t.splitlines(), line)
+        self.assertRegex(t, r"access-list to-hq_cryptomap extended permit ip object n_10\.0\.0\.0_24 "
+                            r"object n_10\.99\.0\.0_24")
+        self.assertEqual(out["vpn_keys"], ["to-hq"])
+        led = rows(out)
+        self.assertEqual(led[("vpn", "to-hq")]["status"], "converted")
+        self.assertEqual(led[("interface", "to-hq")]["status"], "changed")
+        self.assertEqual(led[("route", "10.99.0.0/24 via - on to-hq")]["status"], "skipped")
+        self.assertNotIn(key, json.dumps([out["notes"], out["ledger"], out["stats"]]))
+        self.assertFalse([n for n in out["notes"] if n["area"] == "Check"])
+        v = asa.read(t)["vpns"][0]                                                  # reads back
+        self.assertEqual((v["peer"], v["ike"], v["remote"], v["psk"]), ("198.51.100.9", 2, ["10.99.0.0/24"], True))
+        import migrate
+        r = migrate.keys_written(out, {"to-hq": key})
+        self.assertEqual(r, {"to-hq": True})
+
+    def test_vpn_ikev1_random_and_bad_key(self):
+        m = vpn_model(ike=1, p1=["aes-256-sha"], p2=["esp-aes-256-esp-sha-hmac", "esp-3des-esp-md5-hmac"])
+        out = asa.write(m, {"ifmap": SMALL_MAP, "vpn_keys": {"to-hq": "has space"}})
+        t = out["files"][0]["content"]
+        self.assertIn("crypto ipsec ikev1 transform-set to-hq-ts1 esp-aes-256 esp-sha-hmac", t)
+        self.assertNotIn("3des", t)                                                 # refused proposal left out
+        self.assertRegex(t, r"\n ikev1 pre-shared-key [A-Za-z0-9_-]{32}\n")
+        self.assertNotIn("has space", t + json.dumps(out["notes"]))
+        self.assertEqual(out["vpn_keys"], [])
+        self.assertEqual(rows(out)[("vpn", "to-hq")]["status"], "partial")
+        self.assertTrue(any("RANDOM" in n["msg"] for n in out["notes"]))
+        self.assertTrue(any("typed key" in n["msg"] for n in out["notes"]))
+
+    def test_vpn_left_out_when_asa_would_refuse(self):
+        for kw, st, word in (({"dh": ["2"]}, "unsupported", "DH group"),
+                             ({"ike": 1, "p1": ["aes256-sha256"]}, "unsupported", "proposals"),
+                             ({"remote": ["0.0.0.0/0"]}, "manual", "protected networks are any"),
+                             ({"peer": "dynamic"}, "manual", "fixed IPv4"),
+                             ({"interface": "wan9"}, "manual", "not mapped")):
+            out = asa.write(vpn_model(**kw), {"ifmap": SMALL_MAP, "vpn_keys": {"to-hq": "Typed-Key-123"}})
+            t = out["files"][0]["content"]
+            self.assertNotRegex(t, r"(?m)^(crypto|tunnel-group) ", kw)
+            self.assertNotIn("Typed-Key-123", t, kw)
+            r = rows(out)[("vpn", "to-hq")]
+            self.assertEqual(r["status"], st, kw)
+            self.assertIn(word, r["reason"], kw)
+            self.assertIn("! Error: IPsec tunnel to-hq", t, kw)
+
+
+# ---- second review round (2026-12-04): each finding reproduced, then fixed ------------------------------------------
+FGT_E1 = """#config-version=FGT60F-7.2.5-FW-build1517-230606:opmode=0:vdom=0
+config system global
+    set hostname "E1"
+end
+config system interface
+    edit "wan1"
+        set ip 203.0.113.2 255.255.255.0
+    next
+    edit "lan"
+        set ip 10.1.0.1 255.255.0.0
+        set description "مكتب الرياض"
+    next
+    edit "dmz"
+        set ip 172.16.0.1 255.255.255.0
+    next
+    edit "vpn-a"
+        set type tunnel
+        set interface "wan1"
+    next
+end
+config firewall address
+    edit "LAN"
+        set subnet 10.1.0.0 255.255.0.0
+        set comment "Büro مكتب"
+    next
+    edit "R50"
+        set subnet 192.168.50.0 255.255.255.0
+    next
+end
+config firewall service custom
+    edit "SMB"
+        set tcp-portrange 445
+    next
+    edit "U5000"
+        set udp-portrange 5000-5010
+    next
+end
+config firewall vip
+    edit "vip-pf-diff"
+        set extip 203.0.113.10
+        set mappedip "172.16.0.10"
+        set extintf "wan1"
+        set portforward enable
+        set protocol udp
+        set extport 5000-5010
+        set mappedport 6000-6010
+    next
+end
+config vpn ipsec phase1-interface
+    edit "vpn-a"
+        set interface "wan1"
+        set ike-version 2
+        set proposal aes256-sha256
+        set dhgrp 14
+        set remote-gw 198.51.100.7
+        set psksecret ENC PLACEHOLDER
+    next
+end
+config vpn ipsec phase2-interface
+    edit "vpn-a"
+        set phase1name "vpn-a"
+        set proposal aes256-sha256
+        set dhgrp 14
+        set keylifeseconds 3600
+        set src-subnet 10.1.0.0 255.255.0.0
+        set dst-subnet 192.168.50.0 255.255.255.0
+    next
+    edit "vpn-a-2"
+        set phase1name "vpn-a"
+        set proposal aes256-sha256
+        set dhgrp 14
+        set src-subnet 10.2.0.0 255.255.255.0
+        set dst-subnet 192.168.51.0 255.255.255.0
+    next
+end
+config router static
+    edit 1
+        set gateway 203.0.113.1
+        set device "wan1"
+    next
+    edit 2
+        set dst 10.2.0.0 255.255.255.0
+        set gateway 10.1.0.254
+        set device "lan"
+    next
+    edit 3
+        set dst 192.168.50.0 255.255.255.0
+        set device "vpn-a"
+    next
+    edit 4
+        set dst 192.168.51.0 255.255.255.0
+        set device "vpn-a"
+    next
+end
+config firewall policy
+    edit 1
+        set name "lan-dmz"
+        set srcintf "lan"
+        set dstintf "dmz"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+        set comments "ticket #123? \"bob\" ثم"
+    next
+    edit 2
+        set name "no-smb-out"
+        set srcintf "lan"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action deny
+        set schedule "always"
+        set service "SMB"
+    next
+    edit 3
+        set srcintf "wan1"
+        set dstintf "dmz"
+        set srcaddr "all"
+        set dstaddr "vip-pf-diff"
+        set action accept
+        set schedule "always"
+        set service "U5000"
+    next
+    edit 4
+        set name "lan-out"
+        set srcintf "lan"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+        set nat enable
+    next
+    edit 5
+        set srcintf "lan"
+        set dstintf "vpn-a"
+        set srcaddr "LAN"
+        set dstaddr "R50"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+    next
+    edit 8
+        set srcintf "vpn-a"
+        set dstintf "lan"
+        set srcaddr "R50"
+        set dstaddr "LAN"
+        set action accept
+        set schedule "always"
+        set service "HTTPS"
+    next
+end
+"""
+E1_MAP = {"wan1": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0},
+          "lan": {"port": "GigabitEthernet0/1", "nameif": "inside", "level": 100},
+          "dmz": {"port": "GigabitEthernet0/2", "nameif": "dmz", "level": 50}}
+ASA_T3 = """ASA Version 9.12(4)
+hostname t3
+interface GigabitEthernet0/0
+ nameif outside
+ security-level 0
+ ip address 203.0.113.2 255.255.255.0
+interface GigabitEthernet0/1
+ nameif dmz
+ security-level 50
+ ip address 10.60.0.1 255.255.255.0
+object network SRV2
+ host 10.60.0.22
+ nat (dmz,outside) static interface service tcp 22 2222
+access-list OUT extended permit tcp any object SRV2 eq 22
+access-group OUT in interface outside
+route outside 0.0.0.0 0.0.0.0 203.0.113.1 1
+"""
+
+
+def fix(name):
+    return rd(os.path.join(HERE, "fixtures", "asa", name))
+
+
+def conv(text, tgt, ifmap=None, opts=None, keys=None):
+    """Source text -> migrate.run on target tgt; unmapped ports get port1.. / Port1.. / GigabitEthernet0/N."""
+    import migrate
+    m = migrate.read(migrate.detect(text), text, "x", opts)
+    if ifmap is None:
+        ifmap = migrate.default_ifmap(m, tgt, [])
+        pre = {"fortigate": "port", "sophos": "Port", "asa": "GigabitEthernet0/"}[tgt]
+        for k, (n, v) in enumerate(ifmap.items(), 1):
+            v["port"] = v["port"] or f"{pre}{k}"
+    out = migrate.run(m, tgt, ifmap, opts or {}, keys)
+    return out, out["files"][0]["content"], {(r["kind"], r["name"]): r for r in out["ledger"]}
+
+
+class ReviewRound2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.out, cls.t, cls.led = conv(FGT_E1, "asa", E1_MAP)
+        cls.notes = [n["msg"] for n in cls.out["notes"]]
+
+    def note(self, *words, notes=None):
+        self.assertTrue(any(all(w in x for w in words) for x in (notes or self.notes)), words)
+
+    # -- ASA as the target --------------------------------------------------------------------------------------
+    def test_destination_interface_limit_written_as_routed_networks(self):
+        """lan->dmz 'all' no longer becomes 'permit ip any any' on inside (it shadowed the lan->wan1 SMB deny)."""
+        self.assertIn("access-list inside_access_in extended permit ip any4 object n_172.16.0.0_24\n", self.t)
+        g = re.search(r"access-list inside_access_in extended deny object SMB any4 object-group (ark_net_\d+)\n", self.t)[1]
+        body = re.search(rf"object-group network {g}\n((?: .*\n)+)", self.t)[1]
+        self.assertNotRegex(body, r"n_172\.16\.0\.0_24|n_10\.1\.0\.0_16|n_192\.168\.50\.0_24")  # routed elsewhere
+        self.assertNotRegex(self.t, r"access-list inside_access_in extended permit ip any4 any4\n")
+        self.assertEqual(self.led[("rule", "1")]["status"], "changed")
+
+    def test_widened_permit_before_a_deny_is_written_inactive(self):
+        m = model.empty("fortigate", hostname="E8")                       # no default route: wan1 cannot be narrowed
+        m["interfaces"] = [model.iface("lan", ip="10.1.0.1/16", role="lan"), model.iface("wan1", mode="dhcp", role="wan"),
+                           model.iface("dmz", ip="172.16.0.1/24", role="dmz")]
+        m["services"] = [model.svc("SMB", "tcp", [[445, 445]])]
+        m["rules"] = [model.rule("1", src_if=["lan"], dst_if=["wan1"], action="accept"),
+                      model.rule("2", src_if=["lan"], dst_if=["dmz"], services=["SMB"], action="deny")]
+        ifmap = {k: v for k, v in E1_MAP.items()}
+        out = asa.write(m, {"ifmap": ifmap})
+        lines = out["files"][0]["content"].splitlines()
+        i = lines.index("access-list inside_access_in extended permit ip any4 any4 inactive")
+        self.assertRegex(lines[i - 1], r"remark Ark: it would shadow later deny rule\(s\) 2: .*\[rule 1\]$")
+        self.assertIn("access-list inside_access_in extended deny object SMB any4 object n_172.16.0.0_24", lines)
+        self.assertEqual(rows(out)[("rule", "1")]["status"], "disabled")
+        self.assertTrue(any(n["level"] == "error" and "Rule 1" in n["msg"] and "shadow" in n["msg"] for n in out["notes"]))
+        m["services"].append(model.svc("HTTPS", "tcp", [[443, 443]]))          # disjoint from the deny: stays active
+        m["rules"][0]["services"] = ["HTTPS"]
+        out = asa.write(m, {"ifmap": ifmap})
+        self.assertIn("access-list inside_access_in extended permit object HTTPS any4 any4\n", out["files"][0]["content"])
+        self.assertEqual(rows(out)[("rule", "1")]["status"], "partial")
+
+    def test_crypto_acl_keeps_the_phase2_pairs_pfs_and_lifetime(self):
+        acl = re.findall(r"(?m)^access-list vpn-a_cryptomap .*$", self.t)
+        self.assertEqual(acl, ["access-list vpn-a_cryptomap extended permit ip object n_10.1.0.0_16 object n_192.168.50.0_24",
+                               "access-list vpn-a_cryptomap extended permit ip object n_10.2.0.0_24 object n_192.168.51.0_24"])
+        self.assertIn("crypto map outside_map 10 set pfs group14\n", self.t)
+        self.assertIn("crypto map outside_map 10 set security-association lifetime seconds 3600\n", self.t)
+
+    def test_identity_nat_for_tunnel_traffic_before_the_pat(self):
+        nat = self.t.split("! ---- 06-nat\n", 1)[1].split("! ----", 1)[0]
+        idn = ("nat (inside,outside) source static n_10.1.0.0_16 n_10.1.0.0_16 destination static n_192.168.50.0_24 "
+               "n_192.168.50.0_24 no-proxy-arp route-lookup")
+        self.assertIn(idn, nat)
+        self.assertLess(nat.index(idn), nat.index("nat (inside,outside) after-auto source dynamic any interface"))
+        self.assertIn("n_192.168.51.0_24 n_192.168.51.0_24 no-proxy-arp", nat)
+        self.note("Identity NAT written for 2 crypto selector(s)")
+
+    def test_rules_to_and_from_a_written_tunnel(self):
+        self.assertIn("access-list inside_access_in extended permit ip object LAN object R50\n", self.t)   # active
+        self.assertNotIn("to-the-box", self.led[("rule", "5")]["reason"])
+        self.assertEqual(self.led[("rule", "8")]["status"], "manual")
+        self.assertIn("vpn-filter", self.led[("rule", "8")]["reason"])
+        self.note("Rule 8", "sysopt connection permit-vpn")
+
+    def test_ace_to_an_unwritten_nat_public_address_is_inactive(self):
+        lines = self.t.splitlines()
+        i = lines.index("access-list outside_access_in extended permit object U5000 any4 object vip-pf-diff inactive")
+        self.assertIn("remark Ark: its destination vip-pf-diff is the public address of a NAT that was not written",
+                      lines[i - 1])
+        self.assertEqual(self.led[("rule", "3")]["status"], "disabled")
+
+    def test_text_outside_ascii_is_left_out(self):
+        self.assertTrue(all(ord(c) < 128 for c in self.t), [c for c in self.t if ord(c) > 127][:5])
+        self.assertIn(" description Buro", self.t)                              # accent dropped, Arabic left out
+        self.assertIn("remark lan-dmz_#1 ticket #123\n", self.t)                 # '?' and Arabic left out
+        self.note("outside ASCII")
+
+    def test_skip_rules_writes_no_acl_or_binding(self):
+        out, t, _ = conv(rd(os.path.join(HERE, "fixtures", "fortigate", "fgt72-hq-vdom.conf")), "asa",
+                         opts={"skip_sections": ["rules"]})
+        self.assertNotIn("access-group", t)
+        self.assertNotIn("deny ip any any", t)
+        self.assertTrue(any("Firewall rules are unticked" in n["msg"] for n in out["notes"]))
+
+    def test_security_level_port_and_merge_checks(self):
+        m = fgt_like()
+        bad = {k: dict(v) for k, v in FGT_MAP.items()}
+        bad["port1"]["level"], bad["port2"]["level"] = 150, "abc"
+        bad["dmz"]["port"] = "Gi0/3\nreload"
+        out = asa.write(m, {"ifmap": bad})
+        t, msgs_ = out["files"][0]["content"], [n["msg"] for n in out["notes"]]
+        self.assertIn(" nameif inside\n security-level 100\n", t)
+        self.assertTrue(any("security level 150 is outside 0-100" in x for x in msgs_))
+        self.assertTrue(any("'abc' is not a number" in x for x in msgs_))
+        self.assertNotIn("reload", t.replace("'Gi0/3\\nreload'", ""))           # never a line of its own
+        self.assertNotRegex(t, r"(?m)^reload")
+        merged = {k: dict(v) for k, v in FGT_MAP.items()}
+        merged["port1"]["port"] = merged["wan1"]["port"]                        # lan and wan on one ASA port
+        out = asa.write(fgt_like(), {"ifmap": merged})
+        r = rows(out)[("interface", "port1")]
+        self.assertEqual(r["status"], "partial")
+        self.assertIn("10.0.0.1/24 is not written", r["reason"])
+        self.assertTrue(any(n["level"] == "error" and "both map to GigabitEthernet0/0" in n["msg"] for n in out["notes"]))
+
+    def test_unnamed_source_and_empty_peer(self):
+        out, _, _ = conv(rd(os.path.join(HERE, "fixtures", "sophos", "sample2-interfaces-vpn.xml")), "asa")
+        self.assertEqual(out["files"][0]["name"], "sophos-to-asa.txt")
+        self.assertIn("unnamed Sophos", out["files"][-1]["content"])
+        out = asa.write(vpn_model(peer=""), {"ifmap": SMALL_MAP})
+        self.assertIn("(peer none)", out["files"][0]["content"])
+
+    def test_asa_to_asa_keeps_the_implicit_permit(self):
+        out, t, _ = conv(fix("asa922-lab-main.cfg"), "asa")
+        self.assertNotIn("access-group inside_access_in", t)                    # inside had no ACL on the source
+        self.assertNotIn("access-list inside_access_in extended deny ip any any", t)
+        self.assertIn("access-group outside_access_in in interface outside", t)
+        self.assertTrue(any("implicit higher-to-lower permit stays" in n["msg"] for n in out["notes"]))
+        out, t, led = conv(fix("asa922-lab-main.cfg"), "asa", opts={"asa_default_allow": True})
+        self.assertNotIn("inside_access_in", t)                                 # the synthesised permit is the ASA's own
+        self.assertIn("implicit higher-to-lower permit", led[("rule", "implicit:inside")]["reason"])
+
+    def test_compare_delta_appends_without_rebinding(self):
+        import analyze, migrate
+        a = fix("asa98-dc-synthetic.cfg")
+        b = a.replace("object INSIDE-NET eq 1433", "object INSIDE-NET eq 1434")
+        ma, mb = migrate.read("asa", a), migrate.read("asa", b)
+        d, _ = analyze.diff(ma, mb)
+        keys = [[x["kind"], x["key"]] for x in d if x["kind"] == "rule"]
+        self.assertTrue(keys)
+        sub, dels = analyze.delta(ma, mb, keys)
+        ifmap = migrate.default_ifmap(mb, "asa", [])
+        for k, (n, v) in enumerate(ifmap.items()):
+            v["port"] = f"GigabitEthernet0/{k}"
+        out = migrate.run(sub, "asa", ifmap, {"discard_unref": False})
+        t = out["files"][0]["content"]
+        self.assertNotIn("access-group", t)
+        self.assertNotIn("deny ip any any", t)
+        self.assertTrue(any("Compare delta" in n["msg"] for n in out["notes"]))
+        chg = [x for x in d if x["kind"] == "rule" and x["status"] == "changed"]
+        text = analyze.deletions_text(dels, "asa", "vault-asa", chg)
+        self.assertIn(f"rule {chg[0]['key']} changed", text)
+        self.assertIn("no access-list", text)
+
+    # -- ASA as the source ---------------------------------------------------------------------------------------
+    def test_reader_round2(self):
+        m = asa.read(fix("asa98-dc-synthetic.cfg"))
+        r = by_id(m)
+        self.assertTrue(r["OUTSIDE_IN:2"]["guessed"])                           # a route lookup chose dmz
+        self.assertFalse(r["OUTSIDE_IN:9"]["guessed"])                          # 'any' fanned out: not from routes
+        self.assertFalse(r["GLOBAL_POLICY:2"]["guessed"])
+        self.assertEqual(m["schedules"]["BUSINESS_HOURS"], {"kind": "recurring", "days": list(asa.DAYS[:5]),
+                                                            "start": "08:00", "stop": "18:00"})
+        led = {(x["kind"], x["name"]): x for x in m["ledger"]}
+        self.assertEqual(led[("vpn", "tunnel-group 198.51.100.9")]["status"], "manual")   # no crypto map: no tunnel
+        m = asa.read(fix("asa922-lab-main.cfg"))
+        names_ = {x["name"] for x in m["ledger"] if x["kind"] == "other"}
+        self.assertIn("no snmp-server", names_)
+        self.assertNotIn("no", names_)
+        self.assertFalse(any("summarised only" in n["msg"] for n in m["notes"]))
+        self.assertEqual((m["vpns"][0]["pfs"], m["vpns"][0]["life2"]), ("", None))
+        self.assertTrue(any("an ASA target keeps the implicit permit" in n["msg"] for n in m["notes"]))
+        acl = {i["name"]: i.get("acl") for i in m["interfaces"]}
+        self.assertEqual((acl["outside"], acl["inside"]), (True, False))      # inside: no access-group in the file
+
+    def test_groups_that_lost_ipv6_members_are_partial(self):
+        for tgt in ("fortigate", "sophos", "asa"):
+            out, _, led = conv(fix("asa95-stig-fw.cfg"), tgt)
+            self.assertEqual(led[("addr_group", "OBJG_GREY_NET")]["status"], "partial", tgt)
+            self.assertIn("IPv6 member", led[("addr_group", "OBJG_GREY_NET")]["reason"], tgt)
+            st = led[("rule", "ACL_GRAY_MGMT_IN:4")]["status"]
+            self.assertIn(st, ("partial", "disabled", "manual", "unsupported"), tgt)
+            self.assertNotEqual(st, "converted", tgt)
+
+    def test_f5_note_does_not_count_option_disabled_rules(self):
+        out, _, led = conv(fix("asa95-stig-fw.cfg"), "fortigate", opts={"asa_unref_acls": True})
+        f5 = next((n["msg"] for n in out["notes"] if "were written disabled because" in n["msg"]), "0 rules")
+        dis = [x for x in out["ledger"] if x["kind"] == "rule" and x["status"] == "disabled"
+               and "not bound by access-group" not in x["reason"] and x["reason"] != "disabled in the source"]
+        self.assertEqual(int(f5.split()[0]), len(dis))
+
+    def test_asa_to_fortigate_nat_schedule_pfs_and_interface_forward(self):
+        out, t, led = conv(fix("asa98-dc-synthetic.cfg"), "fortigate")
+        self.assertIn("set nat enable", t)                                      # INSIDE-NET PAT on the global rules
+        self.assertRegex(t, r'set name "GLOBAL_POLICY-2_\S*_nat"\n\s+set srcintf "port\d+"\n\s+set dstintf "port\d+"')
+        self.assertEqual(led[("nat", "INSIDE-NET-nat")]["status"], "changed")
+        self.assertIn('config firewall schedule recurring\n    edit "BUSINESS_HOURS"\n        set day monday tuesday '
+                      'wednesday thursday friday\n        set start 08:00\n        set end 18:00', t)
+        self.assertIn('set schedule "BUSINESS_HOURS"', t)
+        self.assertNotEqual(led[("rule", "OUTSIDE_IN:4")]["status"], "disabled")
+        _, t, _ = conv(fix("asa922-lab-main.cfg"), "fortigate")
+        p2 = t.split("config vpn ipsec phase2-interface", 1)[1].split("\nend", 1)[0]
+        self.assertIn("set pfs disable", p2)                                    # the ASA map has no 'set pfs'
+        self.assertNotIn("set dhgrp", p2)
+        _, t, _ = conv(SYN, "fortigate")
+        p2 = t.split("config vpn ipsec phase2-interface", 1)[1].split("\nend", 1)[0]
+        self.assertIn("set dhgrp 5", p2)                                        # 'set pfs group5' on the ASA
+        _, t, led = conv(ASA_T3, "fortigate")
+        vip = t.split("config firewall vip", 1)[1].split("\nend", 1)[0]
+        for x in ("set extip 203.0.113.2", "set extport 2222", "set mappedport 22", "set portforward enable"):
+            self.assertIn(x, vip)
+        self.assertIn('set dstaddr "SRV2" "SRV2-nat"', t)                       # never the box's own address
+        self.assertEqual(led[("nat", "SRV2-nat")]["status"], "converted")
+        t1 = ASA_T3.replace("hostname t3", "hostname t1") + ("interface GigabitEthernet0/2\n nameif inside\n security-level "
+                                                             "100\n ip address 10.1.0.1 255.255.0.0\n"
+                                                             "object network LAN\n subnet 10.60.0.0 255.255.255.0\n"
+                                                             " nat (dmz,outside) dynamic interface\n"
+                                                             "access-list IN extended permit ip object LAN any\n"
+                                                             "access-group IN in interface dmz\n")
+        _, t, led = conv(t1, "fortigate")                                       # dmz -> any: fanned out to outside
+        self.assertRegex(t, r'set name "IN-1_idIN:1_nat"\n\s+set srcintf "(port\d+)"\n\s+set dstintf "port\d+"\n')
+        self.assertEqual(led[("nat", "LAN-nat")]["status"], "changed")
+        self.assertEqual(led[("rule", "IN:1")]["status"], "changed")
+
+    def test_hit_count_lines_must_match_the_rule(self):
+        aces = {}
+        got = asa.parse_hitcounts("access-list OUTSIDE_IN line 7 extended permit tcp any6 any6 eq https (hitcnt=0) 0x1\n"
+                                  "access-list OUTSIDE_IN line 2 extended permit object-group WEB-SVCS any4 object-group "
+                                  "DMZ-SERVERS log informational interval 300 (hitcnt=5) 0x2\n", aces)
+        self.assertEqual(got, {("OUTSIDE_IN", 7): 0, ("OUTSIDE_IN", 2): 5})
+        r = by_id(asa.read(fix("asa98-dc-synthetic.cfg")))
+        self.assertNotEqual(asa.ace_key(aces[("OUTSIDE_IN", 7)]), asa.ace_key(r["OUTSIDE_IN:7"]["ace"]))
+        self.assertEqual(asa.ace_key(aces[("OUTSIDE_IN", 2)]), asa.ace_key(r["OUTSIDE_IN:2"]["ace"]))
+        import report, support                                                  # an ACL on 2 interfaces: one total
+        self.assertEqual(report._hit({"S@inside:1": 500, "S:1": 7}, "S@inside:1"), "500 (ACL total)")
+        self.assertEqual(report._hit({"S@inside:1": 500, "S:1": 7}, "S:1"), 7)
+        self.assertEqual(support.model_counts(asa.read(fix("asa98-dc-synthetic.cfg")))["IPsec site-to-site"], 1)
 
 
 if __name__ == "__main__":

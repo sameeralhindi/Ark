@@ -84,7 +84,7 @@ def _sheet(ws, head, rows):
         ws.auto_filter.ref = ws.dimensions
 
 
-FINDINGS = ("shadowed", "redundant", "disabled", "expired", "overlap", "mergeable", "empty")
+FINDINGS = ("shadowed", "redundant", "disabled", "expired", "overlap", "mergeable", "empty", "never_hit")
 
 
 def analysis_workbook(an, m):
@@ -102,14 +102,15 @@ def analysis_workbook(an, m):
     rules = {str(r["id"]): r for r in m.get("rules") or []}
     ag, sg = {g["name"]: g for g in m.get("addr_groups") or []}, {g["name"]: g for g in m.get("svc_groups") or []}
     flat = lambda names, groups: " ".join(dict.fromkeys(y for x in names or [] for y in model.flatten(x, groups)))
+    hits = any(r.get("hits") is not None for r in rules.values())       # pasted hit counts (ASA)
     rows = []
     for f in an.get("rules") or []:
         r = rules.get(f["rule"]) or {}
         rows.append((f["rule"], f["rule_name"], f["type"], f["base"], f["why"], r.get("action", ""),
                      "yes" if r.get("enabled", True) else "no", " ".join(r.get("src_if") or []), " ".join(r.get("dst_if") or []),
-                     flat(r.get("src"), ag), flat(r.get("dst"), ag), flat(r.get("services"), sg)))
+                     flat(r.get("src"), ag), flat(r.get("dst"), ag), flat(r.get("services"), sg)) + ((r.get("hits"),) if hits else ()))
     _sheet(wb.create_sheet("Detail"), ("Rule", "Name", "Finding", "Base rule", "Why", "Action", "Enabled", "From", "To",
-                                       "Source", "Destination", "Services"), rows)
+                                       "Source", "Destination", "Services") + (("Hits",) if hits else ()), rows)
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -267,14 +268,22 @@ def _tbl(head, rows, mono=()):
     return f"<table><tr>{h}</tr>{b}</table>"
 
 
-def _ledger_tbl(rows):
-    return _tbl(("Kind", "Name", "Status", "Reason", "What to do", "Line"),
-                [(r["kind"], r["name"], r["status"], r["reason"], r["action"], r.get("line") or "") for r in rows], (1,))
+def _hit(hits, rid):
+    """A rule's pasted hit count; an ACL bound to several interfaces ('@' in the id) counts once for all of them."""
+    v = hits.get(rid, "")
+    return f"{v} (ACL total)" if v and "@" in str(rid) else v
+
+
+def _ledger_tbl(rows, hits=None):
+    """hits: {rule id: count} from a pasted 'show access-list'; adds a Hits column to rule rows when present."""
+    h = (lambda r: (_hit(hits, r["name"]) if r["kind"] == "rule" else "",)) if hits else (lambda r: ())
+    return _tbl(("Kind", "Name", "Status", "Reason", "What to do", "Line") + (("Hits",) if hits else ()),
+                [(r["kind"], r["name"], r["status"], r["reason"], r["action"], r.get("line") or "") + h(r) for r in rows], (1,))
 
 
 def sections(c):
     """Report sections shared by the pre/post reports and appended to the FortiGate to FortiGate report."""
-    e, out, led = H.escape, [], c.get("ledger") or []
+    e, out, led, hits = H.escape, [], c.get("ledger") or [], c.get("hits") or {}
     if c.get("support"):
         out.append("<h2>What Ark can carry</h2>" + _tbl(("Feature", "Status", "What exactly", "In this file"),
                    [(r["feature"], r["status"], r["detail"], "" if r["count"] is None else r["count"]) for r in c["support"]]))
@@ -296,8 +305,8 @@ def sections(c):
         out.append("<h2>Merged duplicates</h2>" + _tbl(("Kind", "Kept", "Removed", "References rewritten"),
                    [(x["kind"], x["keep"], ", ".join(x["removed"]), x["refs"]) for x in c["merged"]], (1, 2)))
     if c["kind"] == "post":
-        out.append("<h2>Not carried over</h2>" + _ledger_tbl([r for r in led if r["status"] == "skipped"]))
-        out.append("<h2>Rules written disabled</h2>" + _ledger_tbl([r for r in led if r["kind"] == "rule" and r["status"] == "disabled"]))
+        out.append("<h2>Not carried over</h2>" + _ledger_tbl([r for r in led if r["status"] == "skipped"], hits))
+        out.append("<h2>Rules written disabled</h2>" + _ledger_tbl([r for r in led if r["kind"] == "rule" and r["status"] == "disabled"], hits))
         if c.get("decisions"):
             out.append("<h2>Rule actions chosen</h2>" + _tbl(("Rule", "Action"), sorted(c["decisions"].items()), (0,)))
         rv = c.get("review") or {"items": [], "forced": False}
@@ -309,16 +318,17 @@ def sections(c):
         if todo:
             out.append(f"<h2>Unresolved at export ({len(todo)})</h2>" + ("<p><b>Exported with these open.</b></p>" if rv["forced"] else "")
                        + _tbl(("Level", "Kind", "Name", "Issue"), [(i["level"], i["kind"], i["name"], i["msg"]) for i in todo], (2,)))
-        out.append("<h2>Not converted</h2>" + _ledger_tbl([r for r in led if r["status"] in NOT_CONVERTED]))
-        out.append("<h2>Converted with changes</h2>" + _ledger_tbl([r for r in led if r["status"] in ("changed", "partial")]))
+        out.append("<h2>Not converted</h2>" + _ledger_tbl([r for r in led if r["status"] in NOT_CONVERTED], hits))
+        out.append("<h2>Converted with changes</h2>" + _ledger_tbl([r for r in led if r["status"] in ("changed", "partial")], hits))
     an = c.get("analysis")
     if an:
         cnt = an["counts"]
         out.append("<h2>Rule analysis</h2><p>" + e(", ".join(f"{k}: {cnt.get(k, 0)}" for k in
-                   ("shadowed", "redundant", "disabled", "expired", "overlap", "mergeable", "empty", "duplicates", "unreferenced")))
+                   FINDINGS + ("duplicates", "unreferenced")))
                    + (" (limited to the first rules)" if cnt.get("limited") else "") + f"</p><p><i>{e(CAVEAT)}</i></p>"
-                   + _tbl(("Finding", "Rule", "Name", "Base rule", "Why"),
-                          [(f["type"], f["rule"], f["rule_name"], f["base"], f["why"]) for f in an["rules"]], (1, 3)))
+                   + _tbl(("Finding", "Rule", "Name", "Base rule", "Why") + (("Hits",) if hits else ()),
+                          [(f["type"], f["rule"], f["rule_name"], f["base"], f["why"]) + ((_hit(hits, f["rule"]),) if hits else ())
+                           for f in an["rules"]], (1, 3)))
     if c.get("unparsed"):
         out.append("<h2>Unparsed lines</h2>" + _tbl(("Line", "Text", "Why"),
                    [(r.get("line"), r.get("text"), r.get("why")) for r in c["unparsed"]], (1,)))
@@ -384,5 +394,6 @@ def report_json(c):
                        "warnings": [{"feature": n.get("area", ""), "message": n.get("msg", ""), "context": n.get("level", "")}
                                     for n in notes if n.get("level") in ("error", "warn")],
                        "decisions": [{"rule": k, "action": v} for k, v in (c.get("decisions") or {}).items()],
+                       "hits": c.get("hits") or {},
                        "review": c.get("review") or {"items": [], "forced": False},
                        "vpns": c.get("vpns") or []}, indent=1)

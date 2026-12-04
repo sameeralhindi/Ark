@@ -3,7 +3,7 @@
 FortiGate -> FortiGate keeps the dedicated engine in convert.py (full config, hardware-aware). Every other pair goes
 through model.py: source module read() -> Model -> target module write().
 """
-import copy, html, importlib, io, re, tarfile
+import copy, html, importlib, io, ipaddress, re, tarfile
 import model
 from model import ANY
 
@@ -49,16 +49,52 @@ def detect(data):
     return ""
 
 
-LATER = {"asa"}          # vendors switched off until their converter is verified (Cisco ASA: later version)
+LATER = set()            # vendors switched off until their converter is verified
+
+# ASA reader options (docs/features-api.md "Cisco ASA stage"): a change re-reads the source (app.reread)
+READ_OPTS = {"asa_default_allow": False, "asa_unref_acls": False, "asa_inline_groups": True, "extra_routes": []}
+MAX_ROUTES = 1000
 
 
-def read(vendor, data, name=""):
+def read(vendor, data, name="", opts=None):
+    """Source/target file -> Model. ASA: read with the reader options (defaults filled), kept as m["read_opts"]."""
     if vendor in LATER:
         raise ValueError(f"{VENDORS[vendor][1]} support comes in a later version of Ark.")
     mod = module(vendor)
     if mod is None:
         raise ValueError(f"{VENDORS[vendor][1]} files are not supported in this version yet.")
-    return mod.read(data, name)
+    if vendor != "asa":
+        return mod.read(data, name)
+    ro = read_opts(opts)
+    m = mod.read(data, name, copy.deepcopy(ro))
+    m["read_opts"] = ro
+    return m
+
+
+def read_opts(opts=None):
+    o = options("asa", "", opts)
+    return {k: o[k] for k in READ_OPTS}
+
+
+def check_routes(v, ifaces=None):
+    """extra_routes -> [{dst, gateway, interface}] normalised; ValueError naming the bad row. ifaces: allowed names."""
+    if not isinstance(v, list) or len(v) > MAX_ROUTES:
+        raise ValueError(f"extra_routes must be a list of at most {MAX_ROUTES} routes.")
+    out = []
+    for n, r in enumerate(v, 1):
+        try:
+            if not isinstance(r, dict) or set(r) - {"dst", "gateway", "interface"} or "/" not in str(r.get("dst")):
+                raise ValueError
+            dst = str(ipaddress.IPv4Network(str(r["dst"]), strict=False))
+            gw = str(r.get("gateway") or "").strip()
+            gw = gw and str(ipaddress.IPv4Address(gw))
+            ifn = r.get("interface")
+            if not isinstance(ifn, str) or not 0 < len(ifn) <= 60 or (ifaces is not None and ifn not in ifaces):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"Route {n}: needs dst a.b.c.d/nn, an optional IPv4 gateway and a source interface.") from None
+        out.append({"dst": dst, "gateway": gw, "interface": ifn})
+    return out
 
 
 def guess_zone(i):
@@ -78,9 +114,10 @@ def guess_level(i):
     return {"WAN": 0, "DMZ": 50, "VPN": 0}.get(z, 100)
 
 
-def guess_nameif(i, taken):
+def guess_nameif(i, taken, keep=False):
+    """keep: the source is an ASA, its interface name is already a nameif."""
     z = guess_zone(i)
-    base = {"WAN": "outside", "DMZ": "dmz", "LAN": "inside"}.get(z, i["name"])
+    base = i["name"] if keep else {"WAN": "outside", "DMZ": "dmz", "LAN": "inside"}.get(z, i["name"])
     n = re.sub(r"[^A-Za-z0-9_-]", "_", base)[:48] or "if"
     k, j = n, 2
     while k.lower() in taken:
@@ -123,7 +160,8 @@ def default_ifmap(src, tgt_vendor, tgt_ports):
                 port = cand
         elif i["kind"] == "vlan" and i.get("parent"):
             port = ""                                    # filled from the parent below
-        row = {"port": port, "zone": guess_zone(i), "level": guess_level(i), "nameif": guess_nameif(i, taken_if) if tgt_vendor == "asa" else ""}
+        row = {"port": port, "zone": guess_zone(i), "level": guess_level(i) if i.get("level") is None else i["level"],
+               "nameif": guess_nameif(i, taken_if, src.get("vendor") == "asa") if tgt_vendor == "asa" else ""}
         if port:
             taken_ports.add(port)
         out[i["name"]] = row
@@ -179,6 +217,9 @@ def options(src_vendor, tgt_vendor, opts=None, engine=None):
             "nat_mode": o.get("nat_mode") if o.get("nat_mode") in ("safe", "linked") else ("linked" if tgt_vendor == "sophos" else "safe"),
             "policy_index_start": start, "fallback_iface": str(o.get("fallback_iface") or "")[:60].strip(),
             "hairpin_discard": flag("hairpin_discard", False),
+            "asa_default_allow": flag("asa_default_allow", False), "asa_unref_acls": flag("asa_unref_acls", False),
+            "asa_inline_groups": flag("asa_inline_groups", True), "asa_route_ifs": flag("asa_route_ifs", True),
+            "extra_routes": [r for r in o.get("extra_routes") or [] if isinstance(r, dict)] if isinstance(o.get("extra_routes"), list) else [],
             "force_keep": [list(x) for x in dict.fromkeys(tuple(map(str, x)) for x in fk if isinstance(x, list) and len(x) == 2)]}
 
 
@@ -187,6 +228,9 @@ FORCE_KINDS = ("address", "addr_group", "service", "svc_group", "schedule")     
 LIVE = {"skip_sections", "discard_unref", "fallback_iface", "hairpin_discard", "force_keep"}   # prepare() / run() apply these
 LIVE_SECTIONS = ("routes", "rules", "nat", "vpn", "users")                     # sections prepare() can leave out
 FGT_LIVE = {"skip_sections", "discard_unref", "policy_index_start", "force_keep"}   # convert.apply_options
+ASA_LIVE = set(READ_OPTS) | {"asa_route_ifs"}                                  # ASA source: reader options, prepare()
+BOOLS = ("discard_unref", "iface_disabled", "keep_names", "hairpin_discard", "asa_default_allow", "asa_unref_acls",
+         "asa_inline_groups", "asa_route_ifs")
 
 
 def live(src_vendor, tgt_vendor, engine=None):
@@ -196,7 +240,7 @@ def live(src_vendor, tgt_vendor, engine=None):
     if _engine(src_vendor, tgt_vendor, engine):
         return set(FGT_LIVE), [x for x in SECTIONS if x != "interfaces"]
     w = set(getattr(module(tgt_vendor), "OPTIONS", ()) or ())
-    return LIVE | (w & OPTION_KEYS), [x for x in SECTIONS if x in LIVE_SECTIONS or "skip:" + x in w]
+    return LIVE | (w & OPTION_KEYS) | (ASA_LIVE if src_vendor == "asa" else set()),         [x for x in SECTIONS if x in LIVE_SECTIONS or "skip:" + x in w]
 
 
 def applied(src_vendor, tgt_vendor, opts, engine=None):
@@ -221,7 +265,7 @@ def check(opts):
     for k, v in opts.items():
         bad = k not in OPTION_KEYS or v is not None and (
             (k == "skip_sections" and (not isinstance(v, list) or any(x not in SECTIONS for x in v))) or
-            (k in ("discard_unref", "iface_disabled", "keep_names", "hairpin_discard") and not isinstance(v, bool)) or
+            (k in BOOLS and not isinstance(v, bool)) or (k == "extra_routes" and not _routes_ok(v)) or
             (k == "nat_mode" and v not in ("safe", "linked")) or
             (k == "policy_index_start" and (type(v) is not int or not 1 <= v <= 4294967294)) or (k == "fallback_iface" and not isinstance(v, str)) or
             (k == "force_keep" and (not isinstance(v, list) or len(v) > 5000 or any(
@@ -229,6 +273,14 @@ def check(opts):
                 for x in v))))
         if bad:
             raise ValueError(f"Option {k}: " + ("unknown option." if k not in OPTION_KEYS else "wrong value."))
+
+
+def _routes_ok(v):
+    try:
+        check_routes(v)
+        return True
+    except ValueError:
+        return False
 
 
 def prepare(src_model, o, decisions=None):
@@ -251,7 +303,20 @@ def prepare(src_model, o, decisions=None):
                 r["enabled"] = False
                 model.ledger(m, "rule", rid, "disabled", "engineer chose: migrate disabled", "Enable it on the target when checked.")
             keep.append(r)
-    left, m["rules"] = [r for r in m["rules"] if r not in keep], keep
+    kept = {id(r) for r in keep}                         # by identity: 'r not in keep' compared dicts, O(n^2)
+    left, m["rules"] = [r for r in m["rules"] if id(r) not in kept], keep
+    if not o.get("asa_route_ifs", True):              # ASA: interfaces the reader derived from routes -> any
+        moved = [r for r in keep if r.get("guessed")]
+        for r in moved:
+            r["dst_if"], r["guessed"] = [ANY], False
+        if moved:
+            model.note(m, "warn", "rules", f"{len(moved)} rule(s) had their destination interface derived from routes; "
+                       "with that option off they use any destination interface (wider than on the ASA): "
+                       + ", ".join(str(r["id"]) for r in moved[:15]) + (" ..." if len(moved) > 15 else ""))
+    for x in [r for r in m["routes"] if r.get("extra")]:     # ASA: typed on the Map page only to find rule interfaces
+        model.ledger(m, "route", model.key_of("route", x), "skipped", "added on the Map page to find rule interfaces; "
+                     "never written")
+    m["routes"] = [r for r in m["routes"] if not r.get("extra")]
     for sec, lst, kind, why in (("routes", "routes", "route", "static routes"), ("nat", "nat", "nat", "NAT"),
                                 ("vpn", "vpns", "vpn", "VPN")):
         if sec in skip:
@@ -307,10 +372,18 @@ AREA_KIND = {"policy": "rule", "rules": "rule", "rule": "rule", "address": "addr
 
 
 def _emitted(files, tgt_vendor):
+    """name -> is it written in the output? One scan of the text into a set (a substring search per object was
+    quadratic on large rule bases)."""
     text = "".join(f["content"] for f in files if isinstance(f.get("content"), str))
     if tgt_vendor == "sophos":
-        return lambda n: f"<Name>{html.escape(n, quote=False)}</Name>" in text
-    return lambda n: f'edit "{n}"' in text or f"edit {n}\n" in text
+        got = set(re.findall(r"<Name>(.*?)</Name>", text))
+        return lambda n: html.escape(n, quote=False) in got
+    if tgt_vendor == "asa":
+        got = set(re.findall(r"^object(?:-group)? \S+ (\S+)", text, re.M))
+        return lambda n: n in got
+    got = set(re.findall(r'^[ \t]*edit (?:"((?:[^"\\]|\\.)*)"|(\S+))[ \t]*$', text, re.M))
+    got = {a or b for a, b in got}
+    return lambda n: n in got
 
 
 def infer_ledger(m, out, tgt_vendor, ifmap, src=None):
@@ -484,7 +557,16 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
     uniq.sort(key=lambda n: order.get(n.get("level"), 3))
     led = merge_ledger(infer_ledger(m, out, tgt_vendor, o["ifmap"], src_model), src_model.get("ledger"), out.get("ledger"),
                        m["ledger"])
-    dis = [x for x in led if x["kind"] == "rule" and x["status"] == "disabled"
+    lost = {(k, str(x[f])): x["lost"] for k, lst, f in (("rule", "rules", "id"), ("addr_group", "addr_groups", "name"),
+                                                         ("svc_group", "svc_groups", "name"))
+            for x in m[lst] if x.get("lost")}
+    for x in led:                                        # the reader left part of it out: never 'converted'
+        why = lost.get((x["kind"], x["name"]))
+        if why and x["status"] in ("converted", "changed"):
+            x.update(status="partial", reason="; ".join(y for y in (x["reason"], why) if y),
+                     action=x.get("action") or "Check that what was left out is not needed.")
+    opt_off = {str(r["id"]) for r in m["rules"] if r.get("unbound")}     # switched off by a reader option, not the target
+    dis = [x for x in led if x["kind"] == "rule" and x["status"] == "disabled" and x["name"] not in opt_off
            and x["reason"] not in ("disabled in the source", "engineer chose: migrate disabled")]
     if dis:                                              # F5: once per run
         uniq.insert(0, {"level": "warn", "area": "rules", "msg": f"{len(dis)} rules were written disabled because they use "

@@ -1752,8 +1752,12 @@ class _Writer:
                       analyze.aset(r.get("dst"), self.addr, self.agroups, vips))
             x["s"] = analyze.sset(r.get("services"), self.svcs, self.sgroups)
         cov = lambda a, b: a is None or (b is not None and b <= a)
-        hits = 0
+        hits, stop = 0, time.monotonic() + analyze.TIME_BUDGET / 3     # pairwise: never block the page on huge rule sets
         for j, b in enumerate(R):
+            if time.monotonic() > stop:
+                self.note("info", "rules", f"The check for rules hidden by zone merges stopped after {j} of {len(R)} rules "
+                                           "(time limit); run the rule analysis on the Sophos side for the rest.")
+                break
             for a in R[:j]:
                 if a["block"] == b["block"] or not (cov(a["zs"], b["zs"]) and cov(a["zd"], b["zd"])):
                     continue

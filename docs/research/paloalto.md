@@ -1,0 +1,98 @@
+# Palo Alto Networks PAN-OS (10.x-11.x) - research notes for paloalto.py (Dec 2026)
+
+## Export formats an engineer gets
+| Format | How | Ark reads |
+|---|---|---|
+| XML | Device > Setup > Operations > Export named configuration snapshot / running-config.xml; XML API `type=export&category=configuration` (`<response><result><config>` wrapper) | yes (root `<config version= detail-version=>`, DOCTYPE/ENTITY refused) |
+| set commands | `set cli config-output-format set`, then `show` in configure mode (or `show config running`) | yes; prefixes `set vsys vsys1 ...`, `set shared ...`, `set config devices localhost.localdomain ...` (filesystem form) and none (single vsys) |
+| brace | `show config running` / `show config merged` default output | yes (`config { devices { localhost.localdomain { ... } } }` or rooted at `deviceconfig {`) |
+
+XML layout: `config/devices/entry[@name='localhost.localdomain']/{network,deviceconfig,vsys/entry[@name='vsys1']}`,
+`config/shared` (shared objects, visible in every vsys). Lists are `<entry name=...>`, member lists `<member>`.
+All three formats are turned into one tree (`{token: subtree}`), so there is one reader.
+
+## Syntax used (reader and writer)
+| Item | set syntax (single vsys) |
+|---|---|
+| L3 port | `set network interface ethernet ethernet1/1 layer3 ip 10.0.0.1/24`; DHCP `layer3 dhcp-client enable yes`; `comment "x"`; `link-state down` |
+| subinterface | `set network interface ethernet ethernet1/1 layer3 units ethernet1/1.10 tag 10` + `ip` |
+| aggregate | `set network interface aggregate-ethernet ae1 layer3 ip ...`; members `set network interface ethernet ethernet1/4 aggregate-group ae1` |
+| loopback / tunnel | `set network interface loopback units loopback.1 ip 10.255.0.1/32`; `set network interface tunnel units tunnel.1 ...` |
+| mgmt profile | `set network profiles interface-management-profile P ping yes https yes ssh yes`; port `layer3 interface-management-profile P` |
+| zone | `set zone Z network layer3 [ ethernet1/1 ethernet1/2 ]` |
+| virtual router | `set network virtual-router default interface [ ... ]`; `... routing-table ip static-route R destination D nexthop ip-address G interface I admin-dist N metric N` |
+| logical router (Advanced Routing, 10.2+/11.x) | XML `network/logical-router/entry/vrf/entry/routing-table/ip/static-route/entry` (same leaves; next hop `next-lr`) - read only |
+| address | `set address A ip-netmask 10.0.0.0/24` / `ip-range a-b` / `fqdn x` / `ip-wildcard` ; `description` ; `tag` |
+| address group | `set address-group G static [ a b ]`; dynamic `dynamic filter "'tag'"` |
+| service | `set service S protocol tcp port 80,443,8000-8080 source-port ...` (tcp, udp, sctp only); predefined `service-http` (tcp 80,8080), `service-https` (tcp 443) |
+| service group | `set service-group G members [ a b ]` |
+| security rule | `set rulebase security rules R from/to/source/destination/source-user/application/service/category/action/negate-source/negate-destination/log-start/log-end/disabled/description/schedule/profile-setting/rule-type` ; actions allow, deny, drop, reset-client, reset-server, reset-both |
+| NAT rule | `set rulebase nat rules N from/to/to-interface/source/destination/service` ; `source-translation dynamic-ip-and-port interface-address interface I` / `... translated-address [ a ]` ; `dynamic-ip translated-address` ; `static-ip translated-address X bi-directional yes` ; `destination-translation translated-address X translated-port P` ; `dynamic-destination-translation` ; `nat-type ipv4|nat64|nptv6` ; `disabled yes` |
+| IPsec | `network ike crypto-profiles ike-crypto-profiles P encryption/hash/dh-group`, `ipsec-crypto-profiles P esp encryption/authentication, dh-group`, `network ike gateway G protocol version ikev2, protocol ikev2 ike-crypto-profile P, local-address interface/ip, peer-address ip|dynamic|fqdn, authentication pre-shared-key key K`, `network tunnel ipsec T auto-key ike-gateway G, auto-key ipsec-crypto-profile P, auto-key proxy-id X local/remote/protocol any, tunnel-interface tunnel.N` |
+| crypto values | IKE encryption des, 3des, aes-128/192/256-cbc, aes-128/256-gcm; hash md5, sha1, sha256, sha384, sha512; ESP encryption + aes-128/256-gcm, null; ESP authentication none (GCM), md5, sha1, sha256, sha384, sha512; DH group1/2/5/14/15/16/19/20/21, IPsec dh-group also no-pfs |
+
+## Limits (docs)
+| Object | Limit |
+|---|---|
+| address, address group, service, rule names | 63 characters, case-sensitive; letters, digits, space, hyphen, underscore (zones also allow periods; real exports use periods in address names, so Ark allows `.` in object names but not in rule names) |
+| zone | 31 characters, letters/digits/space/-/./_ |
+| rule description | 1024 characters (Ark writes 1023) |
+| static route admin distance | 10-240 (default 10); metric default 10 |
+| translated port | one port 1-65535 |
+
+## Semantics that matter for migration
+- Security rules match the **pre-NAT addresses** and the **post-NAT destination zone** (same as the model's DNAT rule).
+- Default rules: `intrazone-default` allow, `interzone-default` deny. The reader marks every zone `intrazone: allow`.
+- `service application-default` = each application's own ports; App-ID (`application`) has no equivalent elsewhere:
+  read as services any (or the listed services) + `profiles["app"]` + rule keys `applications`/`app_default`.
+- ICMP and IP protocols are not service objects on PAN-OS: the writer maps them to App-ID (`ping`, `icmp`,
+  `ipv6-icmp`, `gre`, `ipsec-esp`, `ipsec-ah`, `ospf`, `vrrp`, `igmp`, `pim`, `ip-in-ip`); a rule with ports and ICMP
+  is split into `<rule>` + `<rule>-app`.
+- App-ID `ping` is ICMP echo request/reply (types 8/0), `icmp` the other ICMP types: ICMP with no type is written as
+  both `[ ping icmp ]`, echo as `ping` (LIVEcommunity threads "About APP-ID icmp and ping", "App ICMP vs. Ping";
+  Applipedia itself not checked).
+- URL `category`, `source-hip` / `destination-hip` (`hip-profiles` before 10.0), `rule-type intrazone|interzone` and the
+  predefined `panw-*-list` EDLs are match criteria only PAN-OS has. Reader: rule keys `panos_match` + `disabled_why`
+  (other vendors write the rule disabled, never wider); PAN-OS to PAN-OS writes them back and keeps the rule on.
+  Intrazone with one zone and interzone with disjoint zones are exact as a plain rule and are not flagged.
+- Intrazone rules take no destination zone (docs: "Components of a Security Policy Rule"); the writer writes `to` = `from`.
+- DH group15/16/21: PAN-OS 10.2.0 and later, IKEv2 only (IKE/IPsec crypto profile docs). Writer: warning + partial on
+  IKEv2, left out (manual) on IKEv1.
+- Countries: two-letter region codes can stand directly in rule source/destination (not inside address groups).
+  A group of countries is therefore written as its region codes in each rule that uses it (mixed groups: the
+  address group of the rest + the codes).
+- PAN-OS has no per-rule NAT: FortiGate policy NAT becomes a NAT rule `<rule>-nat` per egress port.
+- Pasting: `set cli scripting-mode on` (without it the CLI takes about 20 pasted lines), `configure`, paste, `validate full`, `commit`.
+- **No comment syntax** in the CLI (`#` lines are rejected with an error), so section files hold commands only and the
+  `# Error:` / `# Warning:` marks live in the combined review file.
+
+## Not confirmed (treated conservatively)
+- Whether a security rule must name the original or the translated port for a port-changing destination NAT: docs
+  pages fetched (Destination NAT, NAT Translated Packet tab) show only pre-NAT address + post-NAT zone. The writer
+  warns "may need the original or the translated port; confirm in the traffic log" on every port-changing forward
+  from another vendor (PAN-OS to PAN-OS copies rule and NAT unchanged).
+- Default IKE version when `protocol version` is absent (reader: ikev2 if only an ikev2 profile is set, else ikev1).
+- Whether a NAT rule `to` may be `any`: the writer always writes one zone (several zones -> one NAT rule each) and
+  leaves a NAT out (manual) when no zone can be found.
+- Exact `set network logical-router ...` CLI syntax for writing (writer uses virtual router `default`; README says so).
+- A port with no address (zone member only) is written as `... layer3 mtu 1500` (loopback/tunnel units: `... mtu
+  1500`), not as a bare container line: `mtu` is a leaf there in pan-os-python (`EthernetInterface`/`AggregateInterface`
+  path `layer3/mtu`, `LoopbackInterface`/`TunnelInterface` path `mtu`) and 1500 is the default. Not tried on a device.
+- Name character rules beyond the docs (periods in object names are accepted on real devices, per Batfish samples).
+
+## Sources
+- Customize the CLI / output format: https://docs.paloaltonetworks.com/pan-os/10-2/pan-os-cli-quick-start/get-started-with-the-cli/customize-the-cli
+- Load configuration from a text file (scripting mode, 20-line buffer): https://docs.paloaltonetworks.com/pan-os/10-1/pan-os-cli-quick-start/use-the-cli/load-configurations
+- Security rule building blocks (63 chars, 1024 description, actions, log defaults): https://docs.paloaltonetworks.com/content/techdocs/en_US/ngfw/help/11-2/policies/policies-security/building-blocks-in-a-security-policy-rule.html
+- Zones (31 chars, characters): https://docs.paloaltonetworks.com/ngfw/help/11-1/network/network-zones/building-blocks-of-security-zones
+- Address objects (63 chars): https://docs.paloaltonetworks.com/pan-os/11-2/pan-os-web-interface-help/objects/objects-addresses
+- NAT translated packet tab: https://docs.paloaltonetworks.com/ngfw/help/12-2/policies/policies-nat/nat-translated-packet-tab
+- Destination NAT (pre-NAT address, post-NAT zone): https://docs.paloaltonetworks.com/content/techdocs/en_US/ngfw/networking/nat/destination-nat.html
+- Logical router static routes (admin distance 10-240): https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-networking-admin/advanced-routing/create-a-static-route
+- No CLI comments (community): https://live.paloaltonetworks.com/t5/general-topics/comments-in-cli/m-p/176425
+- XML paths and allowed values: pan-os-python `panos/network.py`, `objects.py`, `policies.py` (https://github.com/PaloAltoNetworks/pan-os-python)
+- Sample configs: see `fixtures/paloalto/README.md` (Batfish, IronSkillet, VM-Series sample).
+- IKE crypto profiles (group15/16/21: 10.2.0+, IKEv2 only): https://docs.paloaltonetworks.com/network-security/ipsec-vpn/administration/set-up-site-to-site-vpn/define-cryptographic-profiles/define-ike-crypto-profiles
+- Intrazone rules have no destination zone: https://docs.paloaltonetworks.com/pan-os/10-1/pan-os-admin/policy/security-policy/components-of-a-security-policy-rule
+- App-ID ping vs icmp (community): https://live.paloaltonetworks.com/t5/general-topics/about-app-id-icmp-and-ping/td-p/34207 , https://live.paloaltonetworks.com/t5/general-topics/app-icmp-vs-ping/td-p/42191
+- Interface `mtu` leaves: https://github.com/PaloAltoNetworks/pan-os-python/blob/develop/panos/network.py

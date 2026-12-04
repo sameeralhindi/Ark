@@ -1,0 +1,589 @@
+"""Tests for huawei.py (Huawei USG VRP <-> vendor-neutral model): python test_huawei.py
+Every fixture in fixtures/huawei is read; FortiGate and Sophos fixtures are written as Huawei scripts and read back."""
+import glob, io, os, re, sys, unittest, zipfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import model, huawei as H
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIX = os.path.join(HERE, "fixtures", "huawei")
+SYN = os.path.join(FIX, "usg6650-synthetic-full.cfg")
+NAME = re.compile(r"[A-Za-z0-9_.\-]{1,31}")
+
+
+def text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def ident(m):
+    return {i["name"]: {"port": i["name"]} for i in m["interfaces"] if i["kind"] != "tunnel"}
+
+
+def ports_for(m):
+    """Map every interface to GigabitEthernet1/0/k (VLANs to <parent port>.<vlan>), as an engineer would."""
+    out, k = {}, 0
+    for i in m["interfaces"]:
+        if i["kind"] in ("physical", "aggregate", "switch", "loopback", "other"):
+            out[i["name"]] = {"port": f"GigabitEthernet1/0/{k}"}
+            k += 1
+    for i in m["interfaces"]:
+        if i["kind"] == "vlan" and i["parent"] in out and i["vlan"] is not None:
+            out[i["name"]] = {"port": f"{out[i['parent']]['port']}.{i['vlan']}"}
+    return out
+
+
+def closed_world(tc, script, ports):
+    """Every name the script uses is defined before it in the script, is a Huawei built-in, or is a mapped port."""
+    tc.assertTrue(script.isascii())
+    tc.assertNotIn('"', script)
+    tc.assertNotIn("?", script)
+    tc.assertNotIn("PLACEHOLDER", script)
+    d = {k: set() for k in ("aset", "sset", "zone", "pool", "acl", "ikep", "peer", "isp", "iface")}
+    d["zone"] |= set(H.BUILTIN)
+    d["iface"] |= set(ports)
+    view = None
+    for ln in script.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        t = s.split()
+        if not ln.startswith(" "):
+            view = t[0]
+        defs = {r"ip address-set (\S+) type": "aset", r"ip service-set (\S+) type": "sset", r"firewall zone name (\S+)": "zone",
+                r"nat address-group (\S+)": "pool", r"acl number (\d+)": "acl", r"ike proposal (\d+)": "ikep",
+                r"ike peer (\S+)": "peer", r"ipsec proposal (\S+)": "isp", r"interface (\S+)": "iface"}
+        for pat, k in defs.items():
+            g = re.match(pat + r"$" if k in ("iface", "pool", "peer", "isp", "acl", "ikep") else pat, s)
+            if g and not ln.startswith(" "):
+                d[k].add(g.group(1))
+                if k in ("aset", "sset", "pool", "peer", "isp"):
+                    tc.assertTrue(NAME.fullmatch(g.group(1)), g.group(1))
+        uses = [(r"address-set (\S+)$", "aset"), (r"service-set (\S+)$", "sset"), (r"^(?:source|destination)-zone (\S+)$", "zone"),
+                (r"^nat server \S+ zone (\S+) ", "zone"), (r"address-group (\S+)$", "pool"), (r"^add interface (\S+)$", "iface"),
+                (r"^egress-interface (\S+)$", "iface"), (r"global interface (\S+)", "iface"), (r"^security acl (\d+)$", "acl"),
+                (r"^ike-proposal (\d+)$", "ikep"), (r"^ike-peer (\S+)$", "peer"), (r"^proposal (\S+)$", "isp")]
+        for pat, k in uses if t[0] != "description" else ():
+            for g in re.finditer(pat, s):
+                tc.assertIn(g.group(1), d[k], f"{s!r}: {g.group(1)} is not defined before it")
+        if view in ("security-policy", "nat-policy") and t[0] == "service":
+            tc.assertTrue(t[1] in d["sset"] or t[1] in H.WRITE_PRE, s)
+        if t[:2] == ["rule", "name"]:
+            tc.assertTrue(NAME.fullmatch(t[2]), t[2])
+        if t[0] == "description":
+            tc.assertLessEqual(len(s) - len("description "), H.DESC, s)
+    return d
+
+
+def combined(out):
+    return out["files"][0]["content"]
+
+
+def source_rules(m):
+    """Rules read back, without the IKE/ESP rules the writer adds for a non-Huawei source's tunnels."""
+    return [r for r in m["rules"] if not r["name"].startswith("ark_ike_")]
+
+
+# ---- reading ----------------------------------------------------------------------------------------------------
+class ReadFixtures(unittest.TestCase):
+    def test_every_fixture_reads_clean(self):
+        files = sorted(glob.glob(os.path.join(FIX, "*.cfg")))
+        self.assertGreaterEqual(len(files), 4)
+        for f in files:
+            with self.subTest(f=os.path.basename(f)):
+                t = text(f)
+                self.assertTrue(H.detect(t))
+                m = H.read(t, f)
+                self.assertEqual(model.validate(m), [])
+                self.assertFalse([n for n in m["notes"] if n["area"] == "file"])
+                self.assertTrue(m["interfaces"])
+                for row in m.get("ledger", []):
+                    self.assertIn(row["status"], model.LEDGER_STATUS)
+
+    def test_detect_other_vendors(self):
+        for f in glob.glob(os.path.join(HERE, "fixtures", "*", "*")):
+            if os.sep + "huawei" + os.sep in f or f.endswith(".md"):
+                continue
+            with open(f, "rb") as fh:
+                self.assertFalse(H.detect(fh.read()), f)
+        self.assertFalse(H.detect("interface GigabitEthernet0/0\n nameif inside\n"))
+
+    def test_flat_copy_and_console_prompt(self):
+        m = H.read(text(os.path.join(FIX, "usg6000v-natserver-lab-flat.cfg")))
+        self.assertEqual([r["name"] for r in m["rules"]], ["Internet", "Ftp"])
+        self.assertEqual(m["rules"][1]["services"], ["ftp"])
+        self.assertEqual({z["name"]: z["interfaces"] for z in m["zones"]}["dmz"], ["GigabitEthernet1/0/0"])
+        n = m["nat"][0]
+        self.assertEqual((n["kind"], n["in_if"], n["proto"], n["orig_port"], n["trans_port"]), ("dnat", "untrust", "tcp", "21", "21"))
+        pools = {a["name"]: a for a in m["addresses"] if a.get("pool")}
+        self.assertEqual(pools["nat pool"]["value"], "1.1.1.105-1.1.1.106")
+        self.assertEqual([r["status"] for r in m["ledger"] if r["kind"] == "route"], ["manual"] * 3)   # NULL0 routes
+
+    def test_lab_display_forms(self):
+        m = H.read(text(os.path.join(FIX, "usg6000v1-zones-policy-lab.cfg")))
+        r = {x["name"]: x for x in m["rules"]}
+        self.assertEqual((r["lo_to_tr"]["src_if"], r["lo_to_tr"]["src"]), (["local"], ["n_10.0.20.0_24"]))
+        self.assertEqual(len(r["tr_to_un"]["src"]), 2)
+        self.assertEqual(r["un_to_dmz"]["dst"], ["h_10.0.3.3"])
+        self.assertEqual(r["un_to_dmz"]["services"], ["telnet", "ftp", "icmp"])
+        self.assertEqual(m["routes"][0]["dst"], "10.0.1.0/24")
+        self.assertEqual(m["hostname"], "FW1")
+
+    def test_ipsec_summary(self):
+        m = H.read(text(os.path.join(FIX, "usg6600-ipsec-huaweicloud.cfg")))
+        v = m["vpns"][0]
+        self.assertEqual((v["name"], v["interface"], v["peer"], v["ike"], v["psk"]), ("vpnIPsec64", "GigabitEthernet0/0/2.64", "1.1.1.1", 1, True))
+        self.assertEqual(v["local"], ["192.168.3.0/24", "192.168.4.0/24"])
+        self.assertEqual(v["remote"], ["192.168.1.0/24", "192.168.2.0/24"])
+        self.assertEqual(v["dh"], ["5"])
+        self.assertNotIn("PLACEHOLDER", repr(m))                     # keys are never read
+
+    def test_synthetic_objects(self):
+        m = H.read(text(SYN))
+        A, S = model.index(m)
+        self.assertEqual((m["hostname"], m["version"]), ("HQ-USG6650", "V500R005C10SPC300"))
+        self.assertEqual(A["LAN_Users"]["value"], "10.10.0.0/16")
+        self.assertEqual([A[x]["value"] for x in A["Web_Servers"]["members"]], ["10.20.0.10", "10.20.0.11", "10.20.0.20-10.20.0.25"])
+        self.assertEqual(A["Mgmt_Hosts_2"]["value"], "192.168.100.0/24")               # wildcard 0.0.0.255
+        self.assertIn("LAN_Users", A["Branch Nets"]["members"])                          # quoted name, nested set
+        self.assertEqual((S["Web_Alt"]["proto"], S["Web_Alt"]["dst"]), ("tcp-udp", [[8000, 8010]]))
+        self.assertEqual((S["TCP_8080"]["dst"], S["TCP_8080"]["src"]), ([[8080, 8080]], []))
+        mixed = [S[x] for x in S["Mixed"]["members"]]
+        self.assertEqual([(s["proto"], s["icmp_type"], s["ipproto"]) for s in mixed], [("tcp", None, None), ("icmp", 8, None), ("ip", None, 47)])
+        self.assertNotIn("Odd_Wildcard", A)
+        self.assertNotIn("V6_Only", A)
+        led = {(r["kind"], r["name"]): r["status"] for r in m["ledger"]}
+        self.assertEqual((led[("address", "Odd_Wildcard")], led[("address", "Web_Servers")]), ("unsupported", "changed"))
+        self.assertEqual(A["OneToOne"]["pool"], "one-to-one")
+
+    def test_synthetic_interfaces_zones_routes(self):
+        m = H.read(text(SYN))
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertEqual((i["GigabitEthernet1/0/1.10"]["kind"], i["GigabitEthernet1/0/1.10"]["vlan"], i["GigabitEthernet1/0/1.10"]["parent"]),
+                         ("vlan", 10, "GigabitEthernet1/0/1"))
+        self.assertEqual(i["Eth-Trunk1"]["members"], ["GigabitEthernet1/0/5", "GigabitEthernet1/0/6"])
+        self.assertEqual((i["Dialer1"]["mode"], i["GigabitEthernet1/0/3"]["enabled"]), ("pppoe", False))
+        self.assertEqual(i["GigabitEthernet0/0/0"]["access"], ["http", "https", "ping", "ssh"])
+        self.assertNotIn("NULL0", i)
+        self.assertEqual({z["name"] for z in m["zones"]}, {"local", "trust", "untrust", "dmz", "mgmt", "hrp"})
+        self.assertEqual([(r["dst"], r["gateway"], r["distance"]) for r in m["routes"]],
+                         [("0.0.0.0/0", "203.0.113.1", 60), ("10.40.0.0/16", "10.20.0.254", 70), ("172.16.0.0/12", "192.168.100.254", 60)])
+        msgs = " ".join(n["msg"] for n in m["notes"])
+        for word in ("OSPF", "HRP", "Policy-based routes", "VPN instance", "secondary address"):
+            self.assertIn(word, msgs)
+
+    def test_synthetic_rules(self):
+        m = H.read(text(SYN))
+        r = {x["name"]: x for x in m["rules"]}
+        self.assertEqual([x["id"] for x in m["rules"]], [str(k) for k in range(1, 10)])
+        self.assertEqual(r["Allow_Web"]["dst"], ["Web_Servers", "h_203.0.113.2", "h_203.0.113.5"])   # global addresses added
+        self.assertTrue(r["Allow_Web"]["log"])
+        self.assertEqual(r["LAN_Out"]["profiles"], {"av": "default", "ips": "default"})
+        self.assertEqual(r["Mgmt_SSH"]["dst_if"], ["local"])
+        self.assertFalse(r["Old_Rule"]["enabled"])
+        self.assertNotIn("disabled_why", r["Old_Rule"])
+        self.assertIn("application", r["App_Block"]["disabled_why"])
+        self.assertTrue(r["Exclude_Test"].get("src_negate"))
+        self.assertEqual((r["Work_Hours"]["schedule"], r["Work_Hours"]["users"]), ("work-hours", ["/default/staff"]))
+        self.assertIn("Not_Defined", r["Broken_Refs"]["disabled_why"])
+        self.assertFalse(r["Broken_Refs"]["enabled"])
+        self.assertEqual((r["Deny_All"]["src_if"], r["Deny_All"]["action"]), (["any"], "deny"))
+
+    def test_synthetic_nat_and_vpn(self):
+        m = H.read(text(SYN))
+        n = {x["name"]: x for x in m["nat"]}
+        self.assertEqual(n["Web_HTTPS"]["kind"], "dnat")
+        self.assertEqual((n["Web_HTTPS"]["orig_port"], n["Web_HTTPS"]["trans_port"]), ("443", "8443"))
+        self.assertEqual(n["Web_Static"]["kind"], "static")
+        self.assertEqual((n["Mail_IF"]["orig_dst"], n["Mail_IF"]["in_if"], n["Mail_IF"]["orig_port"]), ("interface", "GigabitEthernet1/0/0", "25"))
+        self.assertEqual((n["NoNAT_VPN"]["kind"], n["LAN_PAT"]["trans_src"], n["DMZ_EasyIP"]["trans_src"]), ("identity", "Out_Pool", "interface"))
+        self.assertEqual(n["LAN_PAT"]["out_if"], "GigabitEthernet1/0/0")
+        self.assertEqual((n["DNAT_Policy"]["kind"], n["DNAT_Policy"]["trans_port"]), ("dnat", "80"))
+        v = m["vpns"][0]
+        self.assertEqual((v["p1"], v["p2"], v["dh"]), (["aes256-sha256"], ["aes256-sha256"], ["14"]))
+
+    def test_zip_and_more_prompts(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("vrpcfg.cfg", text(SYN))
+        data = buf.getvalue()
+        self.assertTrue(H.detect(data))
+        self.assertEqual(len(H.read(data)["rules"]), 9)
+        paged = text(SYN).replace(" rule name LAN_Out", "  ---- More ----\x1b[42D                                          \x1b[42D rule name LAN_Out")
+        self.assertEqual([r["name"] for r in H.read(paged)["rules"]], [r["name"] for r in H.read(text(SYN))["rules"]])
+
+    def test_odd_input_never_raises(self):
+        for bad in ("", "#\n", b"\x00\x01PK", "security-policy\n rule name\n", "nat server x global\n#\nfirewall zone\n",
+                    "ip address-set a type group\n address 0 address-set a\n#\nsecurity-policy\n rule name r\n  "
+                    "source-address address-set a\n", "ip route-static 1.2.3.4\nnat address-group p\n section 0 9.9.9.9 1.1.1.1\n",
+                    "acl number 3000\n rule 5 permit ip source 10.1.1.0 0.0.255.0\n#\nipsec policy x 1 isakmp\n security acl 3000\n"):
+            m = H.read(bad)
+            self.assertIsInstance(m, dict)
+            self.assertEqual(model.validate(m), [])
+
+    def test_v300_interzone_refused_with_note(self):
+        m = H.read("#\n sysname old\n#\nfirewall zone trust\n add interface GigabitEthernet0/0/1\n#\n"
+                   "policy interzone trust untrust outbound\n policy 0\n  action permit\n#\n")
+        self.assertTrue(any("V300" in n["msg"] for n in m["notes"]))
+
+
+# ---- writing ----------------------------------------------------------------------------------------------------
+class Write(unittest.TestCase):
+    def setUp(self):
+        self.m = H.read(text(SYN))
+        self.out = H.write(self.m, {"ifmap": ident(self.m), "vpn_keys": {"map1": "S3cretKey-123"}})
+        self.s = combined(self.out)
+
+    def test_files_and_closed_world(self):
+        names = [f["name"] for f in self.out["files"]]
+        self.assertEqual(names[0], "HQ-USG6650-to-huawei.txt")
+        self.assertEqual(names[-1], "README-load-order.txt")
+        self.assertEqual([n[:2] for n in names[1:-1]], sorted(n[:2] for n in names[1:-1]))
+        self.assertTrue(all(f["kind"] == "script" for f in self.out["files"]))
+        for f in self.out["files"][:-1]:
+            self.assertTrue(f["content"].startswith("# Ark"))
+            self.assertIn("system-view\n", f["content"])
+            self.assertTrue(f["content"].endswith("return\n"))
+        closed_world(self, self.s, [p["port"] for p in ident(self.m).values()])
+
+    def test_rules_disabled_with_reason_and_marks(self):
+        s = self.s
+        self.assertIn("rule name App_Block_id5", s)
+        blk = s[s.index("rule name App_Block_id5"):].split(" quit", 1)[0]
+        self.assertIn("  disable", blk)
+        self.assertIn("description Ark: it matches on application", blk)
+        self.assertRegex(s, r"# Error: Rule 5 \(App_Block\) written DISABLED[^\n]*\n rule name App_Block_id5")
+        led = {(r["kind"], r["name"]): r for r in self.out["ledger"]}
+        self.assertEqual(led[("rule", "5")]["status"], "disabled")
+        self.assertEqual(led[("rule", "4")]["reason"], "disabled in the source")
+        self.assertEqual(self.out["stats"]["rules_disabled"], 5)
+
+    def test_dnat_rule_names_the_inside_address(self):
+        blk = self.s[self.s.index("rule name Allow_Web_id1"):].split(" quit", 1)[0]
+        self.assertNotIn("203.0.113", blk)                      # global addresses swapped back / already covered
+        self.assertIn("destination-address address-set Web_Servers", blk)
+        self.assertIn("nat server Web_HTTPS zone untrust protocol tcp global 203.0.113.2 443 inside 10.20.0.10 8443 no-reverse", self.s)
+        self.assertIn("nat server Web_Static global 203.0.113.5 inside 10.20.0.11\n", self.s)
+        self.assertIn("global interface GigabitEthernet1/0/0 25 inside 10.20.0.12 25", self.s)
+
+    def test_nat_policy_and_pools(self):
+        s = self.s
+        self.assertIn("nat address-group Out_Pool\n mode pat\n section 0 203.0.113.3 203.0.113.4\nquit", s)
+        self.assertRegex(s, r"rule name LAN_PAT\n  source-zone trust\n  egress-interface GigabitEthernet1/0/0\n"
+                            r"  source-address address-set LAN_Users\n  action source-nat address-group Out_Pool")
+        self.assertIn("action no-nat", s)
+        self.assertIn("action source-nat easy-ip", s)
+
+    def test_vpn_key_and_ipsec(self):
+        self.assertEqual(self.out["vpn_keys"], ["map1"])
+        self.assertIn(" pre-shared-key S3cretKey-123\n", self.s)
+        self.assertNotIn("S3cretKey", " ".join(n["msg"] for n in self.out["notes"]))
+        self.assertIn("rule 5 permit ip source 10.10.0.0 0.0.255.255 destination 10.50.0.0 0.0.255.255", self.s)
+        out = H.write(self.m, {"ifmap": ident(self.m)})
+        self.assertEqual(out["vpn_keys"], [])
+        self.assertTrue(any("RANDOM" in n["msg"] for n in out["notes"]))
+        out = H.write(self.m, {"ifmap": ident(self.m), "vpn_keys": {"map1": "has space"}})
+        self.assertEqual(out["vpn_keys"], [])
+        self.assertNotIn("has space", combined(out))
+
+    def test_zones_written(self):
+        s = self.s
+        self.assertIn("firewall zone trust\n add interface GigabitEthernet0/0/0\n", s)
+        self.assertRegex(s, r"firewall zone name mgmt\n set priority \d+\n add interface GigabitEthernet1/0/2\n")
+        self.assertNotIn("zone name GigabitEthernet1_0_3", s)   # in no zone and used by nothing: no invented zone
+        self.assertIn("source-zone mgmt\n  destination-zone local", s)
+
+    def test_routes(self):
+        self.assertIn("ip route-static 0.0.0.0 0.0.0.0 GigabitEthernet1/0/0 203.0.113.1\n", self.s)
+        self.assertIn("ip route-static 10.40.0.0 255.255.0.0 10.20.0.254 preference 70 description to-lab\n", self.s)
+        self.assertIn("ip route-static 172.16.0.0 255.240.0.0 192.168.100.254\n", self.s)
+
+    def test_ledger_one_row_per_object(self):
+        led = {(r["kind"], r["name"]) for r in self.out["ledger"]}
+        for lst, kind in model.LISTS.items():
+            for o in self.m[lst]:
+                self.assertIn((kind, model.key_of(kind, o)), led, (kind, o.get("name")))
+        for r in self.out["ledger"]:
+            self.assertIn(r["status"], model.LEDGER_STATUS)
+
+    def test_options(self):
+        self.assertTrue({"keep_names", "iface_disabled", "skip:interfaces", "skip:objects"} <= H.OPTIONS)
+        s = combined(H.write(self.m, {"ifmap": ident(self.m), "keep_names": True}))
+        self.assertIn("rule name Allow_Web\n", s)
+        s = combined(H.write(self.m, {"ifmap": ident(self.m), "iface_disabled": True}))
+        blk = s[s.index("interface GigabitEthernet1/0/0\n"):].split("quit", 1)[0]
+        self.assertIn(" shutdown", blk)
+        self.assertNotIn("undo shutdown", blk)
+        mg = s[s.index("interface GigabitEthernet0/0/0\n"):].split("quit", 1)[0]
+        self.assertIn("undo shutdown", mg)                      # never lock out the management port
+        out = H.write(self.m, {"ifmap": ident(self.m), "skip_sections": ["interfaces", "objects"]})
+        s = combined(out)
+        self.assertNotIn("\ninterface GigabitEthernet1/0/2\n", s)
+        self.assertNotIn("ip address-set LAN_Users", s)
+        self.assertIn("source-address address-set LAN_Users", s)
+        led = {(r["kind"], r["name"]): r for r in out["ledger"]}
+        self.assertEqual(led[("address", "LAN_Users")]["status"], "skipped")
+
+    def test_delta_exists_not_written(self):
+        m = H.read(text(SYN))
+        for a in m["addresses"]:
+            if a["name"] == "LAN_Users":
+                a["exists"] = True
+        out = H.write(m, {"ifmap": ident(m)})
+        self.assertNotIn("ip address-set LAN_Users ", combined(out))
+        self.assertIn("address-set LAN_Users", combined(out))
+
+    def test_unmapped_side_disables_rule(self):
+        ifmap = {k: v for k, v in ident(self.m).items() if k != "GigabitEthernet1/0/2"}      # zone mgmt not mapped
+        out = H.write(self.m, {"ifmap": ifmap})
+        s = combined(out)
+        blk = s[s.index("rule name Mgmt_SSH_id3"):].split(" quit", 1)[0]
+        self.assertIn("  disable", blk)
+        self.assertNotIn("source-zone", blk)
+        self.assertEqual({r["name"]: r["status"] for r in out["ledger"] if r["kind"] == "rule"}["3"], "disabled")
+        closed_world(self, s, [p["port"] for p in ifmap.values()])
+
+    def test_empty_model_and_bad_ifmap(self):
+        out = H.write(model.empty("fortigate"), {})
+        self.assertTrue(any(n["level"] == "error" for n in out["notes"]))
+        out = H.write(self.m, {"ifmap": {"GigabitEthernet1/0/0": {"port": "bad name?"}}})
+        self.assertTrue(any("not a Huawei interface name" in n["msg"] for n in out["notes"]))
+
+
+# ---- round trip and cross-vendor -----------------------------------------------------------------------------------
+class EndToEnd(unittest.TestCase):
+    def check(self, m, ifmap, tag):
+        out = H.write(m, {"ifmap": ifmap})
+        self.assertFalse([n for n in out["notes"] if n["area"] == "output"], tag)
+        s = combined(out)
+        closed_world(self, s, [r["port"] for r in ifmap.values()])
+        back = H.read(s)
+        self.assertEqual(model.validate(back), [], tag)
+        self.assertFalse([n for n in back["notes"] if n["area"] == "file"], tag)
+        return out, back
+
+    def test_round_trip(self):
+        for f in sorted(glob.glob(os.path.join(FIX, "*.cfg"))):
+            with self.subTest(f=os.path.basename(f)):
+                m = H.read(text(f))
+                out, back = self.check(m, ident(m), f)
+                self.assertEqual(len(back["rules"]), len(m["rules"]))
+                self.assertEqual([r["action"] for r in back["rules"]], [r["action"] for r in m["rules"]])
+                self.assertEqual([r["enabled"] for r in back["rules"]], [r["enabled"] and not r.get("disabled_why")
+                                                                         and not r["users"] and not r["schedule"]
+                                                                         and not r.get("src_negate") for r in m["rules"]])
+                kinds = lambda mm: sorted(n["kind"] for n in mm["nat"])
+                self.assertEqual(kinds(back), kinds(m))
+                self.assertEqual(len(back["routes"]), len(m["routes"]))
+        m = H.read(text(SYN))
+        out, back = self.check(m, ident(m), "syn")
+        self.assertEqual([r["name"] for r in back["rules"]][:2], ["Allow_Web_id1", "LAN_Out_id2"])
+        b = {r["name"]: r for r in back["rules"]}
+        A, _ = model.index(back)
+        leaves = lambda r: {A[y]["value"] for x in r["dst"] if x != model.ANY for y in model.flatten(x, {g["name"]: g for g in back["addr_groups"]})}
+        self.assertIn("10.20.0.10", leaves(b["Allow_Web_id1"]))
+
+    def test_fortigate_fixtures(self):
+        import fortigate_ir
+        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*.conf")))
+        self.assertTrue(files)
+        for f in files:
+            with self.subTest(f=os.path.basename(f)):
+                m = fortigate_ir.read(text(f), f)
+                out, back = self.check(m, ports_for(m), f)
+                written = sum(1 for r in out["ledger"] if r["kind"] == "rule" and r["status"] != "unsupported")
+                self.assertEqual(written, len(m["rules"]))
+                self.assertEqual(len(source_rules(back)), len(m["rules"]))
+
+    def test_sophos_fixtures(self):
+        import sophos
+        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "sophos", "*.xml")))
+        self.assertTrue(files)
+        for f in files:
+            with self.subTest(f=os.path.basename(f)):
+                with open(f, "rb") as fh:
+                    m = sophos.read(fh.read(), f)
+                out, back = self.check(m, ports_for(m), f)
+                self.assertEqual(len(source_rules(back)), len(m["rules"]))
+
+    def test_fortigate_policy_nat_and_vip(self):
+        import fortigate_ir
+        conf = """config system interface
+    edit "port1"
+        set ip 10.0.0.1 255.255.255.0
+    next
+    edit "wan1"
+        set ip 203.0.113.2 255.255.255.0
+    next
+end
+config firewall address
+    edit "lan"
+        set subnet 10.0.0.0 255.255.255.0
+    next
+end
+config firewall vip
+    edit "web"
+        set extip 203.0.113.10
+        set mappedip "10.0.0.10"
+        set extintf "wan1"
+        set portforward enable
+        set extport 443
+        set mappedport 8443
+    next
+end
+config firewall policy
+    edit 1
+        set name "out"
+        set srcintf "port1"
+        set dstintf "wan1"
+        set srcaddr "lan"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "ALL"
+        set nat enable
+    next
+    edit 2
+        set name "in"
+        set srcintf "wan1"
+        set dstintf "port1"
+        set srcaddr "all"
+        set dstaddr "web"
+        set action accept
+        set schedule "always"
+        set service "HTTPS"
+    next
+end
+"""
+        m = fortigate_ir.read(conf)
+        out, back = self.check(m, {"port1": {"port": "GigabitEthernet1/0/1"}, "wan1": {"port": "GigabitEthernet1/0/0", "zone": "untrust"}}, "fgt")
+        s = combined(out)
+        self.assertIn("nat server web zone untrust protocol tcp global 203.0.113.10 443 inside 10.0.0.10 8443 no-reverse", s)
+        blk = s[s.index("rule name in_id2"):].split(" quit", 1)[0]
+        self.assertIn("destination-address address-set", blk)
+        self.assertNotIn("203.0.113.10", s.split("nat server")[0])          # the rule names the inside address
+        self.assertRegex(s, r"rule name out_id1_nat\n(.*\n)*?  action source-nat easy-ip")
+        self.assertTrue(any("8443" in n["msg"] for n in out["notes"]))      # the rule's service names the public port
+        z = {r["name"]: r for r in out["ledger"]}
+        self.assertEqual(z["1"]["status"], "changed")
+
+
+# ---- review fixes ---------------------------------------------------------------------------------------------------
+class ReviewFixes(unittest.TestCase):
+    def ipsec(self, s):
+        return s[s.index("acl number 3999"):]
+
+    def test_pfs_kept_apart_from_phase1_dh(self):
+        m = H.read(text(SYN))
+        v = m["vpns"][0]
+        self.assertEqual((v["dh"], v["pfs"], v["mode"], v["local_ip"]), (["14"], "14", "main", "203.0.113.2"))
+        s = self.ipsec(combined(H.write(m, {"ifmap": ident(m)})))
+        self.assertRegex(s, r"ipsec policy ark_ipsec_1 10 isakmp\n security acl 3999\n ike-peer map1\n proposal map1\n pfs dh-group14\n")
+        self.assertNotIn("tunnel local", s)                      # local-address = the interface address: the default
+        no_pfs = text(SYN).replace(" pfs dh-group14\n", "")
+        m = H.read(no_pfs)
+        self.assertEqual(m["vpns"][0]["pfs"], "")
+        self.assertNotIn("pfs", self.ipsec(combined(H.write(m, {"ifmap": ident(m)}))))
+
+    def test_lifetimes_local_address_and_mode_carried(self):
+        cfg = text(SYN).replace(" prf hmac-sha2-256\n", " prf hmac-sha2-256\n sa duration 28800\n") \
+            .replace(" exchange-mode main\n", " exchange-mode aggressive\n") \
+            .replace(" local-address 203.0.113.2\n", " tunnel local 203.0.113.3\n sa duration time-based 3600\n")
+        m = H.read(cfg)
+        v = m["vpns"][0]
+        self.assertEqual((v["life1"], v["life2"], v["mode"], v["local_ip"]), (28800, 3600, "aggressive", "203.0.113.3"))
+        out = H.write(m, {"ifmap": ident(m)})
+        s = self.ipsec(combined(out))
+        for line in (" sa duration 28800\nquit", " exchange-mode aggressive\n", " tunnel local 203.0.113.3\n",
+                     " sa duration time-based 3600\nquit"):
+            self.assertIn(line, s)
+        back = H.read(combined(out))["vpns"][0]
+        self.assertEqual({k: back[k] for k in ("pfs", "life1", "life2", "mode", "local_ip")},
+                         {"pfs": "14", "life1": 28800, "life2": 3600, "mode": "aggressive", "local_ip": "203.0.113.3"})
+
+    def test_other_vendor_tunnel_gets_ike_esp_rules_and_named_gaps(self):
+        m = H.read(text(SYN))
+        m["vendor"] = "fortigate"
+        for k in ("pfs", "life1", "life2", "mode", "local_ip"):
+            m["vpns"][0].pop(k)
+        m["vpns"][0].update(ike=2, p1=["3des-sha1"], comment="crypto map x 10, PFS group5")   # the ASA reader's form
+        out = H.write(m, {"ifmap": ident(m)})
+        s = combined(out)
+        closed_world(self, s, [p["port"] for p in ident(m).values()])
+        pol = s[s.index("\nsecurity-policy\n"):]
+        self.assertRegex(pol, r"^\nsecurity-policy\n rule name ark_ike_map1_in\n")          # before the source rules
+        self.assertRegex(pol, r"rule name ark_ike_map1_in\n  description [^\n]*\n  destination-zone local\n"
+                              r"  source-address address-set h_198.51.100.7\n  service ark_ike_esp\n  action permit\n")
+        self.assertIn("rule name ark_ike_map1_out\n", pol)
+        self.assertIn("ip service-set ark_ike_esp type object\n service 0 protocol udp destination-port 500\n"
+                      " service 1 protocol udp destination-port 4500\n service 2 protocol 50\n", s)
+        ip = self.ipsec(s)
+        self.assertIn(" integrity-algorithm hmac-sha1-96\n prf hmac-sha1\n", ip)
+        self.assertIn(" pfs dh-group5\n", ip)
+        why = {r["name"]: r for r in out["ledger"] if r["kind"] == "vpn"}["map1"]["reason"]
+        for word in ("IKE SA lifetime", "IPsec SA lifetime", "DES/3DES", "hmac-sha1-96", "ark_ike_map1_in"):
+            self.assertIn(word, why)
+        self.assertNotIn("PFS (none written)", why)
+        back = H.read(s)
+        self.assertEqual(sorted(r["name"] for r in back["rules"] if r["name"].startswith("ark_ike")), ["ark_ike_map1_in", "ark_ike_map1_out"])
+        self.assertNotIn("rule name ark_ike", combined(H.write(H.read(text(SYN)), {"ifmap": ident(m)})))   # Huawei source: its own
+        s = combined(H.write(m, {"ifmap": ident(m), "skip_sections": ["objects"]}))
+        self.assertIn("ip service-set ark_ike_esp type object", s)          # Ark-made objects cannot be on the target yet
+        self.assertIn("ip address-set h_198.51.100.7 type object", s)
+
+    def test_ip_domain_set_form(self):
+        for head in ("ip domain-set name DS1 type object", "domain-set name DS1"):
+            with self.subTest(head=head):
+                m = H.read(f"#\n sysname x\n#\n{head}\n add domain www.example.com\n#\nsecurity-policy\n rule name r1\n"
+                           "  destination-address domain-set DS1\n  action deny\n#\n")
+                self.assertEqual(model.index(m)[0]["DS1"]["value"], "www.example.com")
+                self.assertEqual((m["rules"][0]["dst"], m["rules"][0]["enabled"]), (["DS1"], True))
+                self.assertFalse([n for n in m["notes"] if "domain-set" in n["msg"]])
+
+    def test_interface_name_with_space(self):
+        m = H.read("#\n sysname x\n#\ninterface GigabitEthernet 1/0/1\n description to GigabitEthernet 1/0/9\n"
+                   " ip address 1.1.1.1 255.255.255.0\n#\ninterface Eth-Trunk 1\n#\ninterface GigabitEthernet 1/0/5\n eth-trunk 1\n#\n"
+                   "firewall zone untrust\n set priority 5\n add interface GigabitEthernet 1/0/1\n#\n"
+                   "nat server web protocol tcp global interface GigabitEthernet 1/0/1 80 inside 10.0.0.5 80\n"
+                   "ip route-static 0.0.0.0 0.0.0.0 GigabitEthernet 1/0/1 1.1.1.254\n#\n")
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertEqual(sorted(i), ["Eth-Trunk1", "GigabitEthernet1/0/1", "GigabitEthernet1/0/5"])
+        self.assertEqual(i["GigabitEthernet1/0/1"]["zone"], "untrust")
+        self.assertEqual(i["GigabitEthernet1/0/1"]["description"], "to GigabitEthernet 1/0/9")   # free text untouched
+        self.assertEqual(i["Eth-Trunk1"]["members"], ["GigabitEthernet1/0/5"])             # 'eth-trunk 1' is a command
+        self.assertEqual((m["routes"][0]["interface"], m["routes"][0]["gateway"]), ("GigabitEthernet1/0/1", "1.1.1.254"))
+        self.assertEqual(m["nat"][0]["in_if"], "GigabitEthernet1/0/1")
+
+    def test_rename_warning_quotes_names(self):
+        import sophos
+        with open(os.path.join(HERE, "fixtures", "sophos", "sfos-synthetic-full.xml"), "rb") as fh:
+            m = sophos.read(fh.read())
+        s = combined(H.write(m, {"ifmap": ports_for(m)}))
+        self.assertIn("# Warning: renamed 'LAN to WAN' to 'LAN_to_WAN_id1': forbidden characters", s)
+
+    def test_tunnel_zone_member_is_flagged(self):
+        m = model.empty("fortigate")
+        m["interfaces"] = [model.iface("wan1", ip="203.0.113.2/24"), model.iface("ADVPN", kind="tunnel")]
+        m["zones"] = [{"name": "OVERLAY", "interfaces": ["ADVPN"]}]
+        m["rules"] = [model.rule(1, name="r", src_if=["OVERLAY"], dst_if=["wan1"], action="accept")]
+        out = H.write(m, {"ifmap": {"wan1": {"port": "GigabitEthernet1/0/0"}, "ADVPN": {"port": "GigabitEthernet1/0/11"}}})
+        s = combined(out)
+        self.assertRegex(s, r"# Warning: Zone OVERLAY: GigabitEthernet1/0/11 stands in for tunnel interface ADVPN[^\n]*\n"
+                            r"firewall zone name OVERLAY\n")
+        self.assertEqual({r["name"]: r["status"] for r in out["ledger"] if r["kind"] == "interface"}["ADVPN"], "partial")
+
+    def test_nat_server_on_interface_address(self):
+        m = H.read(text(SYN))
+        s = combined(H.write(m, {"ifmap": ident(m)}))
+        self.assertRegex(s, r"# Warning: NAT Web_HTTPS: global address 203.0.113.2 is the address of GigabitEthernet1/0/0[^\n]*\n"
+                            r"nat server Web_HTTPS ")
+        m = model.empty("fortigate")
+        m["interfaces"] = [model.iface("wan1", ip="203.0.113.2/24"), model.iface("lan", ip="10.0.0.1/24")]
+        m["addresses"] = [model.addr("pub", "host", "203.0.113.2"), model.addr("srv", "host", "10.0.0.5")]
+        m["nat"] = [model.nat("all_ports", "static", in_if="wan1", orig_dst="pub", trans_dst="srv")]
+        out = H.write(m, {"ifmap": {"wan1": {"port": "GigabitEthernet1/0/0"}, "lan": {"port": "GigabitEthernet1/0/1"}}})
+        self.assertNotIn("nat server all_ports", combined(out))
+        self.assertEqual({r["name"]: r["status"] for r in out["ledger"] if r["kind"] == "nat"}["all_ports"], "manual")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

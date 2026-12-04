@@ -332,7 +332,7 @@ def _ifset(names, zones):
 
 def rules(m, today=None, schedules=None, cap=RULE_CAP, budget=TIME_BUDGET):
     """-> (findings, info). Finding = {type, rule, rule_name, base, why}; types shadowed, redundant, disabled, expired,
-    overlap, mergeable, empty."""
+    overlap, mergeable, empty, never_hit (rule hits == 0 from a pasted 'show access-list')."""
     today = (today or datetime.date.today()).isoformat()
     sched = schedules if schedules is not None else (m.get("schedules") or {})
     A, S = {a["name"]: a for a in m["addresses"]}, {s["name"]: s for s in m["services"]}
@@ -348,6 +348,8 @@ def rules(m, today=None, schedules=None, cap=RULE_CAP, budget=TIME_BUDGET):
     for r in R:
         if not r.get("enabled", True):
             add("disabled", r, "disabled in the source")
+        elif r.get("hits") == 0:
+            add("never_hit", r, "0 hits in the pasted 'show access-list' (counters reset on reboot or clear)")
         end = (sched.get(r.get("schedule") or "") or {}).get("end") or ""
         if end and end[:10] < today:
             add("expired", r, f"one-time schedule {r['schedule']} ended {end[:10]}")
@@ -504,10 +506,17 @@ FGT_TABLE = {"address": "firewall address", "addr_group": "firewall addrgrp", "s
              "nat": "firewall vip"}
 
 
-def deletions_text(dels, vendor, host=""):
-    """deletions.txt: listed, never applied by Ark. Names are the source names (check renames on the target)."""
+def deletions_text(dels, vendor, host="", changed=()):
+    """deletions.txt: listed, never applied by Ark. Names are the source names (check renames on the target).
+    changed: rules the delta writes again; their old copy from the earlier run is still on the target."""
     head = [f"# Ark: items deleted on the source {host} since the earlier run. Ark never applies deletes.",
             "# Check each one on the target (names may have been changed by Ark), then remove it by hand.", ""]
+    how = {"asa": "find its old ACE by its remark (show running-config access-list | include _#{k}|rule {k}) and remove "
+                  "it with 'no access-list <acl> extended <the old ACE>'",
+           "fortigate": "delete the old policy (its name ends in _id{k}; check 'show firewall policy')",
+           "sophos": "delete the old rule (its name ends in _{k})"}.get(vendor, "delete the old copy by hand")
+    head += [f"# rule {x['key']} changed: the delta adds the new version and the old one from the earlier run is still "
+             f"there: {how.format(k=x['key'])}" for x in changed] + ([""] if changed else [])
     if vendor != "fortigate":
         return "\n".join(head + [f"{x['kind']}\t{x['key']}" for x in dels]) + "\n"
     body, by = [], {}

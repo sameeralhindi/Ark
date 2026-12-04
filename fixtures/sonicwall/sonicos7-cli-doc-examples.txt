@@ -1,0 +1,111 @@
+zone "Office Servers"
+    security-type trusted
+    exit
+interface X0
+    ip-assignment LAN static
+        ip 192.168.168.168
+        netmask 255.255.255.0
+        no gateway
+        exit
+    comment "Default LAN"
+    management https
+    management ping
+    exit
+interface X1
+    ip-assignment WAN static
+        ip 203.0.113.10 netmask 255.255.255.0
+        gateway 203.0.113.1
+        exit
+    comment test
+    exit
+interface X2 vlan 100
+    ip-assignment "Office Servers" static
+        ip 10.100.0.1 netmask 255.255.255.0
+        exit
+    exit
+interface X3
+    ip-assignment WAN dhcp
+        exit
+    exit
+address-object ipv4 "Office LAN"
+    zone VPN
+    network 192.168.15.0 255.255.255.0
+    exit
+address-object ipv4 "My Webserver Private" host 192.168.1.100 zone LAN
+address-object ipv4 "My Webserver Public" host 203.0.113.80 zone WAN
+address-object ipv4 "Mail Server" host 192.168.168.33 zone DMZ
+address-object ipv4 "Web Servers" range 192.168.100.50 192.168.100.60
+address-object ipv4 "HR Network" network 192.168.100.0 /24
+address-object fqdn "Vendor Site" domain www.example.com zone WAN
+address-object mac "Sales Network Access Point"
+    address 00:16:3E:00:00:01
+    zone LAN
+    exit
+address-group ipv4 "Corp Web Servers"
+    name "Corp Web Servers"
+    address-object ipv4 "Web Servers"
+    address-object ipv4 "Mail Server"
+    address-object fqdn "Vendor Site"
+    exit
+service-object "Example Service Object" TCP 639 639
+service-object "Web Server" TCP 80 80
+service-object "Ping Request" icmp echo-request
+service-object "GRE Tunnel" gre
+service-group "Corporate Servers"
+    service-object "Web Server"
+    service-object "Example Service Object"
+    exit
+access-rule ipv4 from WAN to LAN action allow source address any service name "Example Service Object" destination address name "My Webserver Public" schedule always-on
+    exit
+access-rule ipv4 from LAN to LAN action allow source address name "X0 IP" port any service name BGP destination address any schedule name "After hours"
+    name OfficePolicy
+    comment "Access Rule to allow IT to access servers"
+    exit
+access-rule ipv4 from LAN to "Office Servers" action deny source address name "HR Network" service group "Corporate Servers" destination address group "Corp Web Servers"
+    name "HR blocked"
+    logging
+    no enable
+    exit
+access-rule ipv4 from LAN to WAN action discard source address any service any destination address range 198.51.100.10 198.51.100.20
+    name "Drop bad range"
+    exit
+nat-policy ipv4 inbound X1 outbound X0 source any translated-source original destination name "My Webserver Public" translated-destination name "My Webserver Private" service name "Example Service Object" translated-service original
+    name "Webserver inbound"
+    comment "KB port forward example"
+    exit
+nat-policy ipv4 inbound X0 outbound X1 source name "My Webserver Private" translated-source name "My Webserver Public" destination any translated-destination original service name HTTP translated-service original
+    exit
+nat-policy ipv4 inbound X0 outbound any source name "Firewalled Subnets" translated-source name "My Webserver Public" destination name "My Webserver Public" translated-destination name "My Webserver Private" service name "Example Service Object" translated-service original
+    exit
+nat-policy ipv4 inbound X0 outbound X1 source name "HR Network" translated-source name "X1 IP" destination any translated-destination original service any translated-service original
+    reflexive
+    exit
+route-policy ipv4 interface X1 metric 255 source any destination name "Office LAN" service any gateway host 203.0.113.254
+    name "To office"
+    exit
+route-policy ipv4 interface X4 metric 255 source any destination any service any gateway default
+    exit
+route-policy ipv4 interface X1 metric 10 source name "HR Network" destination any service any gateway host 203.0.113.254
+    exit
+vpn policy site-to-site testS2S
+    enable
+    gateway primary 198.51.100.2
+    auth-method shared-secret
+        shared-secret PLACEHOLDER-NOT-A-SECRET
+        exit
+    network local any
+    network remote name "Office LAN"
+    proposal ike exchange ikev2
+    proposal ike encryption aes-128
+    proposal ike authentication sha-1
+    proposal ike dh-group 2
+    proposal ike lifetime 28800
+    proposal ipsec protocol esp
+    proposal ipsec encryption aes-128
+    proposal ipsec authentication sha-1
+    no proposal ipsec perfect-forward-secrecy
+    proposal ipsec lifetime 28800
+    bound-to zone WAN
+    exit
+user local
+    exit

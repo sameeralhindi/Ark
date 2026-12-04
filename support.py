@@ -1,11 +1,13 @@
 """What Ark carries per vendor pair (F2). Filled from what the code does today, not from marketing:
 FortiGate -> FortiGate = convert.py (full-config copy); the other pairs = reader -> model.py -> writer
-(fortigate_ir.py read/write, sophos.py read/write). Writer only notes it -> Manual; not read at all -> Not supported.
+(fortigate_ir.py, sophos.py, asa.py read/write). Writer only notes it -> Manual; not read at all -> Not supported.
 
 SUPPORT[(src, tgt)] = [(feature, status, detail)]; rows(src, tgt, counts) adds the per-file count.
 """
+import re
 S, P, M, N = "Supported", "Partial", "Manual", "Not supported"
-PAIRS = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortigate"), ("sophos", "sophos"))
+PAIRS = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortigate"), ("sophos", "sophos"),
+         ("asa", "fortigate"), ("asa", "sophos"), ("fortigate", "asa"), ("sophos", "asa"), ("asa", "asa"))
 
 # feature: (FGT->FGT, FGT->Sophos, Sophos->FGT, Sophos->Sophos), each (status, detail)
 _T = {
@@ -59,13 +61,90 @@ _T = {
     "Logging": ((S, "copied"), (N, ""), (N, ""), (N, "")),
     "Dynamic routing (OSPF/BGP)": ((S, "copied; interfaces remapped"), (M, "noted"), (N, ""), (N, "")),
 }
-SUPPORT = {p: [(f, *v[i]) for f, v in _T.items()] for i, p in enumerate(PAIRS)}
+# Cisco ASA pairs: (ASA->FGT, ASA->Sophos, FGT->ASA, Sophos->ASA, ASA->ASA). ASA reader: running-config 8.3+;
+# ASA writer: CLI script per section (nameif/level from the map).
+_ASA_IF = "physical + subinterface, nameif/level from the map, IPv4 static/DHCP; PPPoE by hand"
+_ASA_VPN = "crypto map + tunnel-group for real selectors (key typed on Review, else RANDOM); any/any route-based tunnels by hand"
+_A = {
+    "Interfaces and VLANs": ((P, "physical + subinterfaces, IPv4 static/DHCP; standby and IPv6 addresses noted"),
+                             (P, "physical + subinterfaces, imported OFF by default; standby and IPv6 noted"),
+                             (P, _ASA_IF), (P, _ASA_IF), (P, _ASA_IF)),
+    "Aggregates": ((S, "port-channel -> aggregate of the mapped members"), (M, "create the LAG by hand; rules keep its zone"),
+                   (M, "add member ports with channel-group by hand"), (M, "add member ports with channel-group by hand"),
+                   (M, "add member ports with channel-group by hand")),
+    "Zones": ((N, "ASA traffic zones not read; target interfaces from the map"),
+              (P, "zone per mapped interface (ASA has none); new zones get ping/DNS access only"),
+              (P, "zones expanded to their member interfaces (ASA has no zones)"),
+              (P, "zones expanded to their member interfaces (ASA has no zones)"), (N, "")),
+    "Static routes": ((P, "IPv4; tunneled default, SLA tracking and IPv6 noted"), (P, "IPv4; tunneled default, SLA tracking and IPv6 noted"),
+                      (P, "IPv4 with gateway; blackhole and interface-only routes noted"),
+                      (P, "IPv4 with gateway; blackhole and interface-only routes noted"), (P, "IPv4; tunneled default and tracking noted")),
+    "Policy routes": ((N, ""), (N, ""), (M, "listed in notes"), (N, ""), (N, "")),
+    "SD-WAN": ((N, ""), (N, ""), (P, "members kept as interfaces; SD-WAN rules, health checks noted"), (N, ""), (N, "")),
+    "Address objects": ((S, "host, subnet, range; names and inline addresses"), (S, "host, subnet, range -> IPHost"),
+                        (S, "host, subnet, range -> object network"), (S, "host, subnet, range -> object network"),
+                        (S, "host, subnet, range")),
+    "FQDN and geography objects": ((P, "FQDN; IPv6 objects noted"), (P, "FQDN -> FQDNHost; IPv6 objects noted"),
+                                   (P, "FQDN -> fqdn object; geography left out"), (P, "FQDN -> fqdn object; country groups left out"),
+                                   (P, "FQDN; IPv6 objects noted")),
+    "Address groups": ((S, "object-group network (nested)"), (P, "flattened (no nesting)"),
+                       (S, "object-group network (nested)"), (S, "object-group network"), (S, "object-group network (nested)")),
+    "Service objects": ((S, "object service, inline ports, port groups"), (S, "TCP/UDP/ICMP/IP protocol"),
+                        (S, "object service"), (S, "object service"), (S, "object service, inline ports")),
+    "Service groups (nested)": ((S, "service, port and protocol groups"), (P, "flattened (no nesting)"),
+                                (S, "object-group service"), (P, "object-group service (Sophos groups are flat)"),
+                                (S, "object-group service")),
+    "Schedules": ((M, "time-range rules are written disabled"), (M, "time-range rules are written disabled"),
+                  (M, "rules that use one are written inactive"), (M, "rules that use one are written inactive"),
+                  (M, "time-range not carried; rules written inactive")),
+    "Firewall rules": ((P, "interface ACLs -> policies; destination interface from routes; out ACLs partly disabled"),
+                       (P, "interface ACLs -> rules; destination zone from routes; out ACLs partly disabled"),
+                       (P, "ACL per source interface; destination interface not expressible (noted)"),
+                       (P, "ACL per source interface; destination zone not expressible (noted)"),
+                       (P, "bound ACLs re-written per mapped nameif; out ACLs partly disabled")),
+    "Source NAT": ((P, "object/twice dynamic NAT -> policy NAT on matching rules; others noted"), (P, "object/twice dynamic NAT -> SNAT rules"),
+                   (P, "twice NAT after-auto; service-scoped SNAT by hand"), (P, "twice NAT after-auto; service-scoped SNAT by hand"),
+                   (P, "object/twice dynamic NAT; order kept")),
+    "Destination NAT / VIP": ((P, "static NAT and static PAT -> VIP"), (P, "static NAT and static PAT -> DNAT rule"),
+                              (P, "VIP -> object static NAT / static PAT (one port per rule)"),
+                              (P, "DNAT -> object static NAT / static PAT (one port per rule)"), (P, "object static NAT / static PAT")),
+    "Central NAT": ((P, "twice NAT read in order; translate-both noted"), (P, "twice NAT read in order; translate-both noted"),
+                    (P, "central SNAT -> twice NAT after-auto"), (N, ""), (P, "twice NAT; translate-both noted")),
+    "IP pools": ((P, "dynamic NAT pools -> IP pool"), (P, "one IP host or range"), (P, "PAT pool"), (P, "PAT pool"), (P, "PAT pool")),
+    "IPsec site-to-site": ((P, "crypto map -> tunnel; RANDOM key unless typed on Review"), (M, "summary noted; build it on Sophos"),
+                           (P, _ASA_VPN), (P, _ASA_VPN), (P, "crypto map + tunnel-group; key typed on Review, else RANDOM")),
+    "SSL VPN": ((M, "AnyConnect/webvpn noted"), (M, "AnyConnect/webvpn noted"), (M, "noted"), (N, ""), (M, "AnyConnect/webvpn noted")),
+    "Dial-up VPN": ((M, "dynamic crypto maps noted"), (M, "dynamic crypto maps noted"), (M, "noted"), (M, "noted"),
+                    (M, "dynamic crypto maps noted")),
+    "Users and groups": ((M, "names only; identity rules disabled"), (M, "names only; identity rules disabled"),
+                         (M, "not written; user rules written inactive"), (M, "not written; user rules written inactive"),
+                         (M, "names only")),
+    "LDAP/RADIUS servers": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "Security profiles": ((M, "inspection policies noted"), (M, "inspection policies noted"), (M, "dropped; listed per rule"),
+                          (M, "dropped; listed per rule"), (M, "inspection policies noted")),
+    "DHCP servers": ((M, "noted"), (M, "noted"), (M, "noted"), (N, ""), (M, "noted")),
+    "DNS": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "NTP": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "Admin accounts": ((M, "usernames listed under users; passwords not carried"), (M, "usernames listed under users; passwords not carried"),
+                       (N, ""), (N, ""), (M, "usernames listed under users; passwords not carried")),
+    "Certificates": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "HA": ((M, "failover noted"), (M, "failover noted"), (N, ""), (N, ""), (M, "failover noted")),
+    "SNMP": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "Logging": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
+    "Dynamic routing (OSPF/BGP)": ((M, "noted; rule interfaces from static and connected routes only"),
+                                   (M, "noted; rule zones from static and connected routes only"), (M, "noted"), (N, ""),
+                                   (M, "noted; rule interfaces from static and connected routes only")),
+}
+SUPPORT = {p: [(f, *(v + _A[f])[i]) for f, v in _T.items()] for i, p in enumerate(PAIRS)}
 
 # writer stats key that proves a Supported cross-vendor row (used by the honesty test)
 STAT = {"Address objects": {"fortigate": "addresses", "sophos": "IPHost"}, "Address groups": {"fortigate": "addr_groups"},
         "Service objects": {"fortigate": "services", "sophos": "Services"}, "Service groups (nested)": {"fortigate": "svc_groups"},
         "Firewall rules": {"fortigate": "rules", "sophos": "FirewallRule"}, "Static routes": {"sophos": "UnicastRoute"},
         "Zones": {"fortigate": "zones"}, "Aggregates": {"fortigate": "interfaces"}}
+for f, k in (("Address objects", "objects"), ("Address groups", "object_groups"), ("Service objects", "objects"),
+             ("Service groups (nested)", "object_groups")):
+    STAT[f]["asa"] = k
 
 # FortiGate tables per feature (counts from the loaded backup for what the model does not hold)
 FGT_TABLES = {"Policy routes": ("router policy",), "Central NAT": ("firewall central-snat-map",),
@@ -77,6 +156,11 @@ SFOS_TAGS = {"DHCP servers": ("DHCPServer",), "LDAP/RADIUS servers": ("Authentic
              "Certificates": ("Certificate", "CertificateAuthority"), "SNMP": ("SNMPCommunity", "SNMPv3User"),
              "SSL VPN": ("SSLVPNPolicy",), "Policy routes": ("SDWANPolicyRoute",),
              "Admin accounts": ("AdminSettings",)}
+# ASA running-config lines per feature the model does not hold (counted in the file text)
+ASA_RX = {"Policy routes": r"^ policy-route route-map ", "LDAP/RADIUS servers": r"^aaa-server \S+ (\(\S+\) )?host ",
+          "Certificates": r"^crypto ca trustpoint ", "SNMP": r"^snmp-server (host|user) ", "DHCP servers": r"^dhcpd address ",
+          "DNS": r"^ name-server ", "NTP": r"^ntp server ", "Logging": r"^logging host ", "HA": r"^failover lan unit ",
+          "Dynamic routing (OSPF/BGP)": r"^router (ospf|bgp|eigrp|rip)\b", "SSL VPN": r"^tunnel-group \S+ type remote-access"}
 
 
 def model_counts(m):
@@ -87,7 +171,7 @@ def model_counts(m):
         "Interfaces and VLANs": sum(1 for x in i if x["kind"] not in ("aggregate", "tunnel")),
         "Aggregates": sum(1 for x in i if x["kind"] == "aggregate"),
         "Zones": sum(1 for z in m["zones"] if not z.get("sdwan")), "SD-WAN": sum(1 for z in m["zones"] if z.get("sdwan")),
-        "Static routes": len(m["routes"]),
+        "Static routes": sum(1 for r in m["routes"] if not r.get("extra")),
         "Address objects": sum(1 for a in m["addresses"] if a["type"] in ("host", "subnet", "range") and not a.get("pool")),
         "FQDN and geography objects": sum(1 for a in m["addresses"] if a["type"] in ("fqdn", "geo")),
         "Address groups": len(m["addr_groups"]), "Service objects": len(m["services"]),
@@ -95,7 +179,9 @@ def model_counts(m):
         "Source NAT": sum(1 for n in m["nat"] if n["kind"] == "snat") + sum(1 for r in m["rules"] if r.get("nat")),
         "Destination NAT / VIP": sum(1 for n in m["nat"] if n["kind"] in ("dnat", "static")),
         "IP pools": sum(1 for a in m["addresses"] if a.get("pool")),
-        "IPsec site-to-site": len(v) - dyn, "Dial-up VPN": dyn, "Users and groups": len(m.get("users") or []),
+        "IPsec site-to-site": len(v) - dyn + sum(1 for x in m.get("ledger") or [] if x["kind"] == "vpn"   # ASA:
+                                                 and x["name"].startswith("tunnel-group ") and x["status"] == "manual"),  # no map
+        "Dial-up VPN": dyn, "Users and groups": len(m.get("users") or []),
         "Security profiles": sum(1 for r in m["rules"] if r.get("profiles")),
         "Schedules": len({r["schedule"] for r in m["rules"] if r.get("schedule")}),
     }
@@ -120,6 +206,13 @@ def sophos_counts(tags):
         n = sum(tags.get(t, 0) for t in ts)
         if n:
             out[f] = n
+    return out
+
+
+def asa_counts(text):
+    """Extra counts from an ASA running-config (features the Model does not hold)."""
+    out = {f: len(re.findall(rx, text, re.M)) for f, rx in ASA_RX.items()}
+    out["Dial-up VPN"] = len(set(re.findall(r"^crypto dynamic-map (\S+ \d+) ", text, re.M)))
     return out
 
 

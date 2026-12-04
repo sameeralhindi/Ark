@@ -20,7 +20,8 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": None, "lock": threading.Lock(),
          "src_vendor": "", "src_raw": b"", "src_model": None, "tgt_vendor": "", "tgt_model": None, "mig": None, "mig_req": None,
-         "merge_hist": [], "cmp": {}, "delta": None, "conv_opts": {}, "vpn_key_names": {}, "review": None}
+         "merge_hist": [], "cmp": {}, "delta": None, "conv_opts": {}, "vpn_key_names": {}, "review": None,
+         "hits": {}}        # hits: (acl, line) -> count from the last pasted 'show access-list' (ASA source)
 
 
 _KEY = secrets.token_hex(16)
@@ -129,6 +130,12 @@ class H(BaseHTTPRequestHandler):
                     out["mig"] = mig_payload(STATE["mig"])
                     out["mig_req"] = STATE["mig_req"]
                 return self.send(out)
+        if u.path == "/api/routes":                  # ASA source: routes that decide rule destination interfaces
+            with STATE["lock"]:
+                try:
+                    return self.send(routes_payload(asa_model()))
+                except ValueError as e:
+                    return self.send({"error": str(e)}, 400)
         if u.path == "/api/support":
             with STATE["lock"]:
                 src, tgt = q.get("src", ""), q.get("tgt", "")
@@ -232,7 +239,7 @@ class H(BaseHTTPRequestHandler):
             if not vendor:
                 raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
             STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
-                         merge_hist=[], delta=None, vpn_key_names={}, review=None)
+                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={})
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
                 c = convert.load(decode(data), name)
                 STATE.update(src=c)
@@ -281,12 +288,17 @@ class H(BaseHTTPRequestHandler):
             if not isinstance(body, dict) or not isinstance(body.get("ifmap") or {}, dict):
                 raise ValueError("ifmap must map interface names to {port, zone}.")
             ifmap = {str(k): {"port": str(v.get("port") or "")[:60], "zone": str(v.get("zone") or "")[:60],
-                              "nameif": str(v.get("nameif") or "")[:48], "level": int(v.get("level") or 0) if str(v.get("level") or "0").lstrip("-").isdigit() else 0,
+                              "nameif": str(v.get("nameif") or "")[:48], "level": map_level(k, v.get("level")),
                               **({"auto_zone": True} if v.get("auto_zone") is True else {})}   # zone made by Auto-create zones
                      for k, v in (body.get("ifmap") or {}).items() if isinstance(v, dict)}
+            for k, v in ifmap.items():                   # a line break in a port name would add a command to a script
+                for f in ("port", "nameif"):
+                    if re.search(r"[\s\x00-\x1f\x7f]", v[f]):
+                        raise ValueError(f"Interface map {k}: {f} must not hold spaces or control characters.")
             opts = {k: body.get(k) for k in ("hostname", "implicit_permit", "any_mode") if k in body}
             raw = body.get("opts") if body.get("opts") is not None else {}
             migrate.check(raw)
+            src = source_model()
             fb = raw.get("fallback_iface") or ""
             tg = generic_target() if STATE["tgt"] is None else target_payload(STATE["tgt"])
             if fb and fb not in {p["name"] for p in tg["ports"]} | {v["port"] for v in ifmap.values()}:
@@ -295,8 +307,13 @@ class H(BaseHTTPRequestHandler):
             dec = body.get("decisions") if body.get("decisions") is not None else {}
             if not isinstance(dec, dict) or any(v not in ("as_is", "disabled", "skip") for v in dec.values()):
                 raise ValueError("decisions must map rule ids to as_is, disabled or skip.")
-            dec = {str(k)[:64]: v for k, v in dec.items()}
-            r = migrate.run(source_model(), STATE["tgt_vendor"], ifmap, {**raw, **opts}, keys, dec)
+            dec = {str(k)[:300]: v for k, v in dec.items()}                  # ASA rule ids hold the ACL name
+            if STATE["src_vendor"] == "asa":             # reader options: read the file again when they changed
+                if raw.get("extra_routes") is not None:
+                    migrate.check_routes(raw["extra_routes"], {i["name"] for i in src["interfaces"]})
+                src = reread(migrate.read_opts({**src["read_opts"], **{k: raw[k] for k in migrate.READ_OPTS if raw.get(k) is not None}}))
+                raw = dict(raw, extra_routes=src["read_opts"]["extra_routes"])
+            r = migrate.run(src, STATE["tgt_vendor"], ifmap, {**raw, **opts}, keys, dec)
             r["notes"] = warn + r["notes"]
             STATE.update(mig=r, mig_req={"ifmap": ifmap, **opts, "opts": r["options"], "decisions": dec}, review=None,
                          vpn_key_names=r["vpn_keys"])         # names only: keys are never kept after the run
@@ -313,6 +330,28 @@ class H(BaseHTTPRequestHandler):
                 {k: str(i.get(k) or "")[:200 if k == "note" else 1000] for k in ("key", "level", "kind", "name", "msg", "choice", "note")}
                 for i in items]}
             return self.send({"ok": True})
+        if u.path == "/api/hitcounts":               # raw 'show access-list' text; counts go on the source rules
+            m = asa_model()
+            import asa
+            aces = {}
+            got = asa.parse_hitcounts(decode(data), aces)
+            if not got:
+                raise ValueError("No hit counts found: paste the output of 'show access-list' (lines with hitcnt=).")
+            keys = {(r.get("acl"), r.get("line")) for r in m["rules"]}
+            if not keys & set(got):                      # another device or ACL: keep the counts loaded before
+                raise ValueError("None of the pasted ACL lines belongs to a rule of this file (ACL name and line); "
+                                 "the earlier hit counts were kept.")
+            STATE["hits"], STATE["hit_aces"] = got, aces
+            return self.send(apply_hits(m))
+        if u.path == "/api/routes":
+            m = asa_model()
+            body = json.loads(data or b"{}")
+            rts = migrate.check_routes(body.get("extra_routes") if isinstance(body, dict) else None,
+                                       {i["name"] for i in m["interfaces"]})
+            was = {str(r["id"]): (r["src_if"], r["dst_if"]) for r in m["rules"]}
+            m = reread(dict(m["read_opts"], extra_routes=rts))
+            now = {str(r["id"]): (r["src_if"], r["dst_if"]) for r in m["rules"]}
+            return self.send(dict(routes_payload(m), changed_rules=sum(was.get(k) != now.get(k) for k in was.keys() | now.keys())))
         if u.path == "/api/analyze":
             body = json.loads(data or b"{}")
             return self.send(analysis(bool(body.get("by_name"))))
@@ -337,7 +376,7 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("X-Slot must be a or b.")
             vendor = migrate.detect(data)
             if not vendor:
-                raise ValueError("Not recognised as a FortiGate backup or a Sophos Firewall export.")
+                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
             cmp, other = STATE["cmp"], STATE["cmp"].get("b" if slot == "a" else "a")
             if other and other["vendor"] != vendor:                 # refused before the slot changes
                 raise ValueError("Compare two backups of the same vendor.")
@@ -370,8 +409,10 @@ class H(BaseHTTPRequestHandler):
             sub, dels = analyze.delta(cmp["a"]["model"], b, keys)
             req = STATE["mig_req"] or {}
             r = migrate.run(sub, tv, last_ifmap(b), dict(req.get("opts") or {}, discard_unref=False))  # changed objects stay
+            want = {(k, str(v)) for k, v in keys}            # a changed rule is added again: its old copy stays
+            chg = [x for x in cmp["diff"] if x["kind"] == "rule" and x["status"] == "changed" and (x["kind"], str(x["key"])) in want]
             files = r["files"] + [{"name": "deletions.txt", "kind": "script",
-                                   "content": analyze.deletions_text(dels, tv, b.get("hostname", ""))}]
+                                   "content": analyze.deletions_text(dels, tv, b.get("hostname", ""), chg)}]
             STATE["delta"] = files
             note = {"level": "info", "area": "compare", "msg": "Only the ticked changes are written. What they use is taken "
                     "to be on the target already (from the earlier run) and is not written again."}
@@ -396,7 +437,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/clear":
             STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
                          tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
-                         conv_opts={}, vpn_key_names={}, review=None)
+                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={})
             return self.send({"ok": True})
         if u.path == "/api/convert":
             if STATE["src"] is None or STATE["tgt"] is None:
@@ -414,12 +455,72 @@ class H(BaseHTTPRequestHandler):
         self.send({"error": "not found"}, 404)
 
 
+def map_level(name, v):
+    """ifmap security level: None when unset (the writer then keeps the source level), else an int; the writer
+    clamps it to 0-100 with a note."""
+    if v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"Interface map {name}: security level must be a number from 0 to 100.")
+
+
 def source_model():
     if STATE["src_model"] is None:
         if STATE["src_vendor"] != "fortigate" or STATE["src"] is None:
             raise ValueError("Load the old firewall's file first.")
         STATE["src_model"] = migrate.read("fortigate", STATE["src"].text, STATE["src_name"])
     return STATE["src_model"]
+
+
+def asa_model():
+    if STATE["src_vendor"] != "asa":
+        raise ValueError("Hit counts and the route table are for a Cisco ASA source.")
+    return source_model()
+
+
+def apply_hits(m):
+    """The last pasted hit counts onto the source rules by (ACL, line) -> /api/hitcounts payload."""
+    import asa
+    got, aces, out, bad = STATE["hits"], STATE.get("hit_aces") or {}, {}, []
+    for r in m["rules"]:
+        k = (r.get("acl"), r.get("line"))
+        r["hits"] = got.get(k)
+        if r["hits"] is not None and k in aces and r.get("ace") and asa.ace_key(aces[k]) != asa.ace_key(r["ace"]):
+            r["hits"] = None                             # same ACL and line, another ACE: a paste from another config
+            bad.append(str(r["id"]))
+        if r["hits"] is not None:
+            out[str(r["id"])] = r["hits"]
+    used = {(r.get("acl"), r.get("line")) for r in m["rules"]}
+    return {"matched": len(out), "unmatched": sum(k not in used for k in got), "rules": out, "mismatched": bad}
+
+
+def reread(ro):
+    """The ASA source read again with reader options ro (merges and hit counts applied again); the same model when
+    ro is what it was read with. An earlier output no longer matches it."""
+    m = source_model()
+    if m.get("read_opts") == ro:
+        return m
+    new = migrate.read("asa", decode(STATE["src_raw"]), STATE["src_name"], ro)
+    hist, STATE["merge_hist"] = STATE["merge_hist"], []
+    for h in hist:
+        try:
+            analyze.merge(new, [{"kind": x["kind"], "keep": x["keep"], "remove": x["removed"]} for x in h["merged"]],
+                          STATE["merge_hist"])
+        except ValueError as e:
+            model.note(new, "warn", "Merge", f"A merge could not be applied again after the file was re-read: {e}")
+    apply_hits(new)
+    STATE.update(src_model=new, mig=None, review=None)
+    return new
+
+
+def routes_payload(m):
+    import asa
+    row = lambda r, s: {"dst": r.get("dst") or "", "gateway": r.get("gateway") or "", "interface": r.get("interface") or "", "source": s}
+    return {"routes": [row(r, "connected") for r in asa.connected_routes(m)] + [row(r, "added" if r.get("extra") else "file")
+                                                                                for r in m["routes"]],
+            "guessed": sum(1 for r in m["rules"] if r.get("guessed"))}
 
 
 def msummary(m):
@@ -497,6 +598,8 @@ def support_counts():
         return {**support.fgt_counts(STATE["src"]), **c}
     if STATE["src_vendor"] == "sophos":
         return {**support.sophos_counts(sophos_tags()), **c}
+    if STATE["src_vendor"] == "asa":
+        return {**c, **support.asa_counts(decode(STATE["src_raw"]))}
     return c
 
 
@@ -582,6 +685,7 @@ def report_ctx(kind):
             "merged": analyze.merged(STATE["merge_hist"]), "decisions": ((STATE["mig_req"] or {}).get("decisions") or {}) if mig is not None else {},
             "notes": (mig or {}).get("notes") if mig is not None else list(m.get("notes") or []),
             "analysis": analysis(), "unparsed": list(m.get("unparsed") or []),
+            "hits": {str(r["id"]): r["hits"] for r in m["rules"] if r.get("hits") is not None},
             "vpns": report.vpn_rows(m, STATE["vpn_key_names"] if mig is not None else {}, enc, plain),
             "review": STATE["review"] if kind == "post" else None,
             "secrets": [x for x in convert.secret_list(STATE["src"]) if x["field"] != "psksecret"][:500]

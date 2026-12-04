@@ -64,6 +64,27 @@ MODULE CONTRACT (fortigate_ir.py, asa.py, sophos.py):
 
 Built-in names: "any" is the universal address/service/interface name in the model. Readers map their vendor's
 built-ins to it ("all"/"ALL" on FortiGate, "Any" on Sophos, "any"/"any4" on ASA); writers map it back.
+
+PAN-OS (paloalto.py, vendor "paloalto"): optional rule keys "applications": [App-ID names] (the rule matched these
+applications; also listed in profiles["app"] for the other writers) and "app_default": True (service
+application-default, read as services any); Model "format": "xml" | "set" | "brace" (which PAN-OS export was read).
+Rule "panos_match": {"category"|"source-hip"|"destination-hip"|"source"|"destination": [names], "rule-type": str}: match
+criteria only PAN-OS has (URL categories, HIP profiles, predefined panw-* lists, intra/interzone); other vendors cannot
+carry them, so the reader also puts them in "disabled_why"; "panos_why": str = the part of disabled_why (its end) they
+caused, which the PAN-OS writer drops when it writes them back. Nat "panos_zones": [from, to] (dnat/static: the PAN-OS
+NAT rule's own zones).
+
+ASA / FortiGate readers (2026-12-05): Vpn "pairs": [[local, remote]] (the source's own selectors; absent = every local
+with every remote), "pfs" and "life2" as below; Group and Rule "lost": str (members the reader left out, e.g. IPv6:
+migrate.run makes their ledger rows 'partial'); ASA reader: Rule "unbound": True (from asa_unref_acls), Rule "ace": str
+(the ACE text, to match pasted hit counts), Iface "acl": bool (an inbound or global ACL filters it; False = the ASA's
+implicit higher-to-lower permit applies), Model "schedules": {name: {"kind": "recurring", "days": [monday..sunday],
+"start": "hh:mm", "stop": "hh:mm"}} (simple periodic time-ranges; FortiGate and ASA writers write them).
+
+Huawei (huawei.py): optional Vpn keys "pfs": str (phase-2 PFS DH group, "" = no PFS), "life1" / "life2": int | None
+(IKE / IPsec SA lifetime in seconds, None = device default), "mode": "main" | "aggressive" | None (IKEv1 exchange
+mode), "local_ip": str (explicit local tunnel address, "" = the interface address). An absent key = not known from
+the source. For this reader "dh" holds the phase-1 group only.
 """
 import ipaddress, re
 

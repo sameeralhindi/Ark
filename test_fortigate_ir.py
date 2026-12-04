@@ -51,7 +51,7 @@ def closed_world(tc, text, ports):
         tc.assertTrue(set(g("dstaddr")) <= addrs, g("dstaddr"))
         tc.assertTrue(set(g("service")) <= svcs, g("service"))
         tc.assertTrue(set(g("poolname")) <= names("firewall ippool"), g("poolname"))
-        tc.assertEqual(e.get1("schedule"), "always")
+        tc.assertIn(e.get1("schedule"), {"always"} | names("firewall schedule recurring"))   # ASA time-range: recurring
     for e in d.get("firewall addrgrp", []):
         tc.assertTrue(set(e.get("member")) <= names("firewall address") | names("firewall addrgrp"), e.get("member"))
     for e in d.get("firewall service group", []):

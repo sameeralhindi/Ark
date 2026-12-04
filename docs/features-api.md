@@ -199,3 +199,118 @@ Writers return the ledger in `write()` output as `"ledger"` (rows for what they 
   fetches the file. `/api/target` with a FortiGate backup while the source is one undoes merges (`merges_undone: n`).
   `/api/compare/export` 400 for an empty `keys`; its notes are the ticked items' (plus errors) and its ledger leaves out the
   "already on the target" rows. `sophos.write` returns `vpn_keys: []`.
+
+## Cisco ASA stage (2026-12-04)
+
+Cisco ASA is switched ON (remove "asa" from `migrate.LATER`). Pairs: asa->fortigate, asa->sophos, fortigate->asa, sophos->asa, asa->asa.
+
+### Reader options (ASA source; asa.read(data, name="", opts=None))
+| key | default | meaning |
+|---|---|---|
+| `asa_default_allow` | false | synthesise the implicit "higher to lower security level" permit for interfaces with no inbound ACL (never when a global ACL exists; note either way) |
+| `asa_unref_acls` | false | also convert ACLs that are not bound by access-group (as disabled rules, ledger `disabled`) |
+| `asa_inline_groups` | true | expand ASDM/CSM auto groups (`DM_INLINE_*`, `CSM_INLINE_*`) into their members |
+| `extra_routes` | [] | `[{dst: "a.b.c.d/nn", gateway, interface}]` added to the routes used to derive rule destination interfaces (never written to the output) |
+`migrate.run` re-reads an ASA source with these options when any differs from the default (`migrate.READ_OPTS`), and `migrate.check` validates them.
+
+### Model additions
+Rule: `acl` (ACL name), `line` (ACE line number, 1-based within the ACL, as in `show access-list`), `hits` (int or null).
+Route: `extra: true` for routes from `extra_routes`.
+
+### Endpoints
+| Method + path | Body | Returns |
+|---|---|---|
+| POST `/api/hitcounts` | raw text of `show access-list` (header `X-Ark: 1`) | `{"matched": n, "unmatched": n, "rules": {rule_id: hits}}`; stores hits on the in-memory source model (rule.hits); FortiGate/Sophos sources: 400 |
+| GET `/api/routes` | - | `{"routes": [{dst, gateway, interface, source: "file"|"connected"|"added"}]}` for an ASA source |
+| POST `/api/routes` | `{"extra_routes": [...]}` | validates and stores; re-derives `guessed` interfaces; returns `{"routes": [...], "changed_rules": n}` |
+
+### Analysis
+`analyze` adds finding type `never_hit` (rule.hits == 0) with the caveat "counters reset on reboot or clear". Rule tables show a Hits column when any rule has hits.
+
+### Writer (asa.write) - same contract as the others
+ledger rows; names via `names.fit("asa", ...)`; rules that cannot be expressed written as `inactive` ACEs with a `remark Ark: <reason>` line above; marks `! Error: ...` / `! Warning: ...` above the object; numbered files 01-interfaces, 02-objects, 03-object-groups, 04-access-lists, 05-access-groups, 06-nat, 07-routes, 08-vpn + combined script + README-load-order.txt; module-level `OPTIONS` (honour keep_names, iface_disabled -> `shutdown`, skip_sections, nat_mode where it applies); `opts["vpn_keys"]` -> `tunnel-group X ipsec-attributes / ikev1|ikev2 ... pre-shared-key`, returning `vpn_keys: [names written]`.
+
+### App / UI side of the ASA stage (2026-12-04) - shapes fixed while building; nothing above changed meaning
+- `migrate.read(vendor, data, name="", opts=None)`: an ASA file is read with `migrate.read_opts(opts)` (READ_OPTS defaults
+  filled) and the model keeps them as `m["read_opts"]`. **The re-read is done by `app.reread(ro)`, not inside `migrate.run`**
+  (the app holds the raw file, the merge history and the hit counts): `/api/migrate` re-reads an ASA source when a reader
+  option in `opts` differs from `m["read_opts"]` (keys not sent keep their stored value; `extra_routes` defaults to the list
+  stored by POST `/api/routes`), then applies the merge history again (a merge that no longer applies: warn note, area
+  `Merge`) and the last hit counts. A re-read clears the last output (`mig`) and the review answers.
+- `asa_route_ifs` (bool, default true, ASA source only, not a reader option): false = rules the reader marked `guessed`
+  get destination interface `any` in `migrate.prepare` (one warn note listing them). UI: the Routes card toggle.
+- `migrate.live(src="asa", ...)` adds READ_OPTS keys and `asa_route_ifs`; other sources warn when one is set away from its
+  default. `migrate.check` validates them; `migrate.check_routes(list, ifaces=None)` -> normalised
+  `[{dst: network, gateway: "" | IPv4, interface}]`, at most 1000, interface must be a source interface name (API: 400 else).
+- Routes with `extra: true` are removed by `migrate.prepare` for every target, ledger `skipped` reason
+  `added on the Map page to find rule interfaces; never written`.
+- `asa.parse_hitcounts(text) -> {(acl, line): hits}` (the parent line's hitcnt; expanded child lines share its number).
+  POST `/api/hitcounts`: `matched` = source rules given a count, `unmatched` = pasted ACL lines no rule has (e.g. IPv6 ACEs);
+  a paste with no counts is 400 and keeps the earlier counts. Counts live in the app (`STATE["hits"]`) and are put back on
+  the rules after every re-read. GET/POST `/api/routes` also return `"guessed": n` (rules with `guessed`); POST
+  `changed_rules` = rules whose src_if/dst_if changed, appeared or disappeared. Body/route errors 400; non-ASA source 400.
+- `default_ifmap` for ASA -> ASA keeps the source nameif and security level.
+- Report: context `"hits"` `{rule id: hits}`; a Hits column in the rule-analysis table and on rule rows of the ledger tables
+  when present; report.json `"hits"`; analysis.xlsx Detail gets a Hits column when any rule has hits. ledger.csv unchanged.
+  `never_hit` is only reported for enabled rules (a disabled rule is already `disabled`).
+- support: 9 pairs (`support.PAIRS`); `support.asa_counts(text)` counts features the model does not hold (policy routes,
+  AAA servers, trustpoints, SNMP, DHCP, DNS, NTP, logging, failover, dynamic routing, AnyConnect, dynamic crypto maps).
+- `/api/migrate` `decisions` keys up to 300 characters (ASA rule ids hold the ACL name).
+
+### asa.py details (2026-12-04) - values the shapes above take; no shape changed
+- Reader ledger kinds besides the model ones: `acl` (an ACL that gives no rules: unbound `skipped`, crypto-map selector
+  `changed`, standard/webtype `ignored`, bound to a missing nameif / control-plane `manual`) and `other` (one `ignored` row
+  per command keyword the model does not hold, e.g. `logging`, `snmp-server`, `crypto ca`). Unreadable lines go to
+  `m["unparsed"]`. `implicit_permit` is still accepted as the old name of `asa_default_allow`.
+- `parse_hitcounts`: per (acl, line) max(parent hitcnt, sum of its expanded lines) - ASA prints the sum on the parent;
+  max also covers outputs where the parent shows 0 or no count.
+- Writer: `OPTIONS = {"keep_names", "iface_disabled", "skip:interfaces", "skip:objects"}`; `nat_mode` is not declared (the
+  ASA script never adds rules for NAT). Combined file `<host>-to-asa.txt`. Rule remark `<name>_#<id> <comment>` (keep_names:
+  `<name> <comment>`; reader-made names `<acl>-<line>` are not repeated), then for an inactive rule
+  `remark Ark: <reason> [rule <id>]`, max 100 characters each. `iface_disabled` never shuts a `mgmt*`/`management*` port.
+- VPN: written only for a fixed IPv4 peer, a mapped interface, pre-shared key, real local/remote subnets (no any/any:
+  a crypto map would catch all traffic), AES with SHA (IKEv1: SHA-1) and DH 14/15/16/19/20/21; else not written, ledger
+  `unsupported` (refused algorithms) or `manual`. IKE policies from priority 1000; one tunnel-group per peer (one key).
+
+### Second review of the ASA stage (2026-12-05) - shapes added, no shape above changed
+- **Model keys** (model.py documents them):
+  - Vpn `pairs` `[[local, remote]]`: the source's own selectors (FortiGate phase 2s, ASA crypto-ACL ACEs); the ASA and
+    FortiGate writers use them instead of every local x remote. Vpn `pfs` (phase-2 PFS group, `""` = none, absent =
+    unknown) and `life2` (phase-2 SA lifetime, seconds) are now set by the ASA and FortiGate readers (the Huawei keys) and
+    written by the ASA writer (`set pfs groupN`, `set security-association lifetime seconds`) and the FortiGate writer
+    (`set dhgrp N` / `set pfs disable`, `set keylifeseconds`).
+  - Group / Rule `lost` (str): the reader left members out (IPv6, unreadable); `migrate.run` raises their ledger rows
+    from converted/changed to `partial` with that reason, for every target.
+  - Rule `unbound: true`: an ASA rule from `asa_unref_acls` (switched off by the option); not counted in the F5 note.
+  - Rule `ace` (str): the ASA reader's ACE text; `/api/hitcounts` compares it (`asa.ace_key`) with the pasted line.
+  - Iface `acl` (bool, ASA reader): an inbound or the global ACL filters it. ASA source -> ASA target: an interface with
+    `acl: false` gets no access-group and no deny-all (the implicit higher-to-lower permit stays); `implicit:*` rules are
+    not written there.
+  - Model `schedules` `{name: {"kind": "recurring", "days": ["monday", ...], "start": "hh:mm", "stop": "hh:mm"}}`: ASA
+    time-ranges that are one simple `periodic` line. FortiGate writer: `config firewall schedule recurring` (in
+    10-firewall-policy, before the policies) + `set schedule`; ASA writer: `time-range` (02-objects) + `time-range X` on
+    the ACE. Other schedules still make the rule disabled.
+  - Rule `guessed` only when a route lookup chose the interface; the fan-out of destination any is not guessed (one info
+    note lists those rules).
+- **Endpoints**: `/api/hitcounts` answers 400 when no pasted line has the ACL name and line of a rule (the earlier
+  counts are kept) and returns `"mismatched": [rule ids]` (same ACL and line, another ACE: count not applied).
+  `/api/migrate` answers 400 for an ifmap `port`/`nameif` with spaces or control characters and for a non-numeric
+  `level`; `level` `""`/null = unset (the ASA writer keeps the source level, else by role; out of 0-100 is clamped with a
+  warn note). `asa.parse_hitcounts(text, aces=None)` fills `aces` with each parent line's ACE text.
+- **ASA writer**: a non-ASA rule with destination any and a destination-interface limit is written with the networks
+  the source routes there (object-group, at most 256; not with dynamic/policy routing, nor for a WAN-like interface
+  when no default route is in the file); a still-widened permit that comes before an enabled deny in the same ACL is
+  written `inactive` (Ark remark, ledger `disabled`). A written tunnel is a destination interface (its crypto map's
+  nameif); a rule FROM a tunnel is left out with a vpn-filter note. Identity NAT per crypto selector is written before
+  a source NAT/PAT on the same interface. `skip_sections` `rules`: no ACL, access-group or deny-all. Compare delta
+  (interfaces `exists`): no deny-all, no access-group (warn note). Text outside ASCII is left out of remarks and
+  descriptions (warn note). Merged ports: warn (error when level/zone/role differ), ledger `partial` naming the dropped
+  address. An ACE to the public address of a NAT that was not written is `inactive`. Unnamed source: `<vendor>-to-asa.txt`.
+- **FortiGate writer**: a source NAT that covers a rule's addresses and services but only part of its interfaces (ASA
+  rules fanned out, global ACL rules) becomes an extra policy `<name>_nat` with the NAT's interfaces and `set nat enable`
+  right above the rule (rule ledger `changed`); the NAT row says "written" only then. ASA `static interface service`
+  -> VIP with extip = that interface's address; host objects with that address mean the VIP (never the box itself).
+- **Other**: support "IPsec site-to-site" also counts ASA l2l tunnel-groups that no crypto map uses (ledger `vpn`
+  `tunnel-group X` `manual`). `analyze.deletions_text(dels, vendor, host, changed=())` lists changed rules of a delta
+  (their old copy stays on the target). Sophos writer: the zone-merge shadow check stops after `TIME_BUDGET/3` s (info
+  note). `migrate.prepare` and the emitted-name scan are linear (20,000 ACEs: seconds, not minutes).

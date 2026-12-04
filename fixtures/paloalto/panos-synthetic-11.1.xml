@@ -1,0 +1,404 @@
+<?xml version="1.0"?>
+<!-- Synthetic PAN-OS 11.1 running-config written for Ark's tests (not from a real device). Every feature paloalto.py
+     reads appears at least once. Addresses are RFC 5737 / RFC 1918; keys are placeholders. -->
+<config version="11.1.0" urldb="paloaltonetworks" detail-version="11.1.4">
+  <mgt-config>
+    <users>
+      <entry name="admin">
+        <phash>PLACEHOLDER-HASH</phash>
+        <permissions><role-based><superuser>yes</superuser></role-based></permissions>
+      </entry>
+    </users>
+  </mgt-config>
+  <shared>
+    <address>
+      <entry name="shared-dns">
+        <ip-netmask>192.0.2.53</ip-netmask>
+        <description>DNS server from the shared scope</description>
+      </entry>
+    </address>
+    <service>
+      <entry name="tcp-8443">
+        <protocol><tcp><port>8443</port></tcp></protocol>
+      </entry>
+    </service>
+  </shared>
+  <devices>
+    <entry name="localhost.localdomain">
+      <network>
+        <interface>
+          <ethernet>
+            <entry name="ethernet1/1">
+              <layer3>
+                <ip><entry name="203.0.113.2/29"/></ip>
+                <interface-management-profile>allow-ping</interface-management-profile>
+              </layer3>
+              <comment>ISP uplink</comment>
+            </entry>
+            <entry name="ethernet1/2">
+              <layer3>
+                <ip><entry name="10.1.0.1/24"/></ip>
+                <interface-management-profile>mgmt-https</interface-management-profile>
+                <units>
+                  <entry name="ethernet1/2.20">
+                    <tag>20</tag>
+                    <ip><entry name="10.20.0.1/24"/></ip>
+                    <comment>voice VLAN</comment>
+                  </entry>
+                </units>
+              </layer3>
+            </entry>
+            <entry name="ethernet1/3">
+              <layer3><dhcp-client><enable>yes</enable></dhcp-client></layer3>
+              <link-state>down</link-state>
+            </entry>
+            <entry name="ethernet1/4"><aggregate-group>ae1</aggregate-group></entry>
+            <entry name="ethernet1/5"><aggregate-group>ae1</aggregate-group></entry>
+            <entry name="ethernet1/6"><virtual-wire/></entry>
+          </ethernet>
+          <aggregate-ethernet>
+            <entry name="ae1">
+              <layer3><ip><entry name="srv-gw"/></ip></layer3>
+            </entry>
+          </aggregate-ethernet>
+          <loopback>
+            <units>
+              <entry name="loopback.1"><ip><entry name="10.255.0.1"/></ip></entry>
+            </units>
+          </loopback>
+          <tunnel>
+            <units>
+              <entry name="tunnel.1"><ip><entry name="169.254.10.1/30"/></ip></entry>
+            </units>
+          </tunnel>
+        </interface>
+        <profiles>
+          <interface-management-profile>
+            <entry name="allow-ping"><ping>yes</ping></entry>
+            <entry name="mgmt-https"><ping>yes</ping><https>yes</https><ssh>yes</ssh><telnet>no</telnet></entry>
+          </interface-management-profile>
+        </profiles>
+        <ike>
+          <crypto-profiles>
+            <ike-crypto-profiles>
+              <entry name="ike-branch">
+                <encryption><member>aes-256-cbc</member></encryption>
+                <hash><member>sha256</member></hash>
+                <dh-group><member>group14</member></dh-group>
+                <lifetime><hours>8</hours></lifetime>
+              </entry>
+            </ike-crypto-profiles>
+            <ipsec-crypto-profiles>
+              <entry name="esp-branch">
+                <esp>
+                  <encryption><member>aes-256-gcm</member></encryption>
+                  <authentication><member>none</member></authentication>
+                </esp>
+                <dh-group>group14</dh-group>
+              </entry>
+            </ipsec-crypto-profiles>
+          </crypto-profiles>
+          <gateway>
+            <entry name="gw-branch">
+              <authentication><pre-shared-key><key>-AQ==PLACEHOLDER=</key></pre-shared-key></authentication>
+              <protocol>
+                <ikev2><ike-crypto-profile>ike-branch</ike-crypto-profile></ikev2>
+                <version>ikev2</version>
+              </protocol>
+              <local-address><interface>ethernet1/1</interface><ip>203.0.113.2/29</ip></local-address>
+              <peer-address><ip>198.51.100.20</ip></peer-address>
+            </entry>
+          </gateway>
+        </ike>
+        <tunnel>
+          <ipsec>
+            <entry name="to-branch">
+              <auto-key>
+                <ike-gateway><entry name="gw-branch"/></ike-gateway>
+                <ipsec-crypto-profile>esp-branch</ipsec-crypto-profile>
+                <proxy-id>
+                  <entry name="p1"><local>10.1.0.0/24</local><remote>10.50.0.0/24</remote><protocol><any/></protocol></entry>
+                </proxy-id>
+              </auto-key>
+              <tunnel-interface>tunnel.1</tunnel-interface>
+            </entry>
+          </ipsec>
+        </tunnel>
+        <virtual-router>
+          <entry name="default">
+            <interface>
+              <member>ethernet1/1</member><member>ethernet1/2</member><member>ethernet1/2.20</member>
+              <member>ethernet1/3</member><member>ae1</member><member>loopback.1</member><member>tunnel.1</member>
+            </interface>
+            <routing-table>
+              <ip>
+                <static-route>
+                  <entry name="default-route">
+                    <destination>0.0.0.0/0</destination>
+                    <nexthop><ip-address>203.0.113.1</ip-address></nexthop>
+                    <interface>ethernet1/1</interface>
+                    <metric>10</metric>
+                  </entry>
+                  <entry name="to-branch-net">
+                    <destination>10.50.0.0/24</destination>
+                    <interface>tunnel.1</interface>
+                  </entry>
+                  <entry name="dc-backup">
+                    <destination>10.60.0.0/16</destination>
+                    <nexthop><ip-address>10.1.0.254</ip-address></nexthop>
+                    <admin-dist>200</admin-dist>
+                  </entry>
+                  <entry name="sinkhole">
+                    <destination>192.0.2.128/25</destination>
+                    <nexthop><discard/></nexthop>
+                  </entry>
+                </static-route>
+              </ip>
+            </routing-table>
+            <protocol><bgp><enable>no</enable></bgp></protocol>
+          </entry>
+        </virtual-router>
+        <logical-router>
+          <entry name="lr-lab">
+            <vrf>
+              <entry name="default">
+                <routing-table>
+                  <ip>
+                    <static-route>
+                      <entry name="lab-net">
+                        <destination>172.16.99.0/24</destination>
+                        <nexthop><ip-address>10.1.0.253</ip-address></nexthop>
+                        <interface>ethernet1/2</interface>
+                      </entry>
+                    </static-route>
+                  </ip>
+                </routing-table>
+              </entry>
+            </vrf>
+          </entry>
+        </logical-router>
+      </network>
+      <deviceconfig>
+        <system>
+          <hostname>PA-HQ-01</hostname>
+          <timezone>UTC</timezone>
+        </system>
+      </deviceconfig>
+      <vsys>
+        <entry name="vsys1">
+          <zone>
+            <entry name="untrust"><network><layer3><member>ethernet1/1</member><member>ethernet1/3</member></layer3></network></entry>
+            <entry name="trust"><network><layer3><member>ethernet1/2</member><member>ethernet1/2.20</member></layer3></network></entry>
+            <entry name="dmz"><network><layer3><member>ae1</member><member>loopback.1</member></layer3></network></entry>
+            <entry name="vpn"><network><layer3><member>tunnel.1</member></layer3></network></entry>
+            <entry name="vwire"><network><virtual-wire><member>ethernet1/6</member></virtual-wire></network></entry>
+          </zone>
+          <address>
+            <entry name="lan-net"><ip-netmask>10.1.0.0/24</ip-netmask><description>Office LAN</description></entry>
+            <entry name="voice-net"><ip-netmask>10.20.0.0/24</ip-netmask></entry>
+            <entry name="srv-gw"><ip-netmask>10.30.0.1/24</ip-netmask></entry>
+            <entry name="web-srv"><ip-netmask>10.30.0.10</ip-netmask></entry>
+            <entry name="web-pub"><ip-netmask>203.0.113.10</ip-netmask></entry>
+            <entry name="mail-srv"><ip-netmask>10.30.0.25/32</ip-netmask></entry>
+            <entry name="mail-pub"><ip-netmask>203.0.113.11</ip-netmask></entry>
+            <entry name="nat-pool"><ip-range>203.0.113.4-203.0.113.5</ip-range></entry>
+            <entry name="branch-net"><ip-netmask>10.50.0.0/24</ip-netmask></entry>
+            <entry name="updates"><fqdn>updates.example.com</fqdn></entry>
+            <entry name="v6-host"><ip-netmask>2001:db8::10/128</ip-netmask></entry>
+            <entry name="odd-wildcard"><ip-wildcard>10.0.0.1/0.0.255.0</ip-wildcard></entry>
+          </address>
+          <address-group>
+            <entry name="servers"><static><member>web-srv</member><member>mail-srv</member></static></entry>
+            <entry name="internal"><static><member>lan-net</member><member>voice-net</member><member>servers</member></static>
+              <description>All internal networks</description></entry>
+            <entry name="mixed"><static><member>lan-net</member><member>v6-host</member></static></entry>
+            <entry name="tagged-hosts"><dynamic><filter>'quarantine'</filter></dynamic></entry>
+          </address-group>
+          <service>
+            <entry name="tcp-web-alt"><protocol><tcp><port>8080-8081,8888</port></tcp></protocol><description>alt web</description></entry>
+            <entry name="udp-syslog"><protocol><udp><port>514</port><source-port>1024-65535</source-port></udp></protocol></entry>
+            <entry name="sctp-sig"><protocol><sctp><port>2905</port></sctp></protocol></entry>
+            <entry name="smtp"><protocol><tcp><port>25</port></tcp></protocol></entry>
+          </service>
+          <service-group>
+            <entry name="web-all"><members><member>service-http</member><member>service-https</member><member>tcp-web-alt</member></members></entry>
+          </service-group>
+          <rulebase>
+            <security>
+              <rules>
+                <entry name="lan-to-internet" uuid="00000000-0000-0000-0000-000000000001">
+                  <from><member>trust</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>internal</member></source>
+                  <destination><member>any</member></destination>
+                  <source-user><member>any</member></source-user>
+                  <application><member>any</member></application>
+                  <service><member>web-all</member><member>tcp-8443</member></service>
+                  <action>allow</action>
+                  <profile-setting><group><member>default</member></group></profile-setting>
+                  <description>Outbound web</description>
+                </entry>
+                <entry name="dns-out">
+                  <from><member>trust</member><member>dmz</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>shared-dns</member></destination>
+                  <application><member>dns</member></application>
+                  <service><member>application-default</member></service>
+                  <action>allow</action>
+                </entry>
+                <entry name="web-inbound">
+                  <from><member>untrust</member></from>
+                  <to><member>dmz</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>web-pub</member></destination>
+                  <application><member>any</member></application>
+                  <service><member>service-https</member></service>
+                  <action>allow</action>
+                  <log-start>yes</log-start>
+                  <profile-setting><profiles><virus><member>default</member></virus><vulnerability><member>strict</member></vulnerability></profiles></profile-setting>
+                </entry>
+                <entry name="mail-inbound">
+                  <from><member>untrust</member></from>
+                  <to><member>dmz</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>mail-pub</member></destination>
+                  <service><member>smtp</member></service>
+                  <application><member>any</member></application>
+                  <action>allow</action>
+                </entry>
+                <entry name="block-bad-countries">
+                  <from><member>untrust</member></from>
+                  <to><member>any</member></to>
+                  <source><member>KP</member><member>198.51.100.0/24</member></source>
+                  <destination><member>any</member></destination>
+                  <service><member>any</member></service>
+                  <application><member>any</member></application>
+                  <action>drop</action>
+                  <log-end>no</log-end>
+                </entry>
+                <entry name="not-to-servers">
+                  <from><member>trust</member></from>
+                  <to><member>dmz</member></to>
+                  <source><member>voice-net</member></source>
+                  <destination><member>servers</member></destination>
+                  <negate-destination>yes</negate-destination>
+                  <service><member>any</member></service>
+                  <application><member>any</member></application>
+                  <action>reset-both</action>
+                </entry>
+                <entry name="syslog-to-dc" >
+                  <from><member>dmz</member></from>
+                  <to><member>vpn</member></to>
+                  <source><member>servers</member></source>
+                  <destination><member>branch-net</member></destination>
+                  <service><member>udp-syslog</member><member>sctp-sig</member></service>
+                  <application><member>any</member></application>
+                  <action>allow</action>
+                  <schedule>business-hours</schedule>
+                </entry>
+                <entry name="it-admins">
+                  <from><member>trust</member></from>
+                  <to><member>dmz</member></to>
+                  <source><member>lan-net</member></source>
+                  <source-user><member>example\it-admins</member></source-user>
+                  <destination><member>servers</member></destination>
+                  <service><member>any</member></service>
+                  <application><member>ssh</member><member>ms-rdp</member></application>
+                  <category><member>any</member></category>
+                  <action>allow</action>
+                </entry>
+                <entry name="old-v6-rule">
+                  <from><member>trust</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>mixed</member><member>tagged-hosts</member></source>
+                  <destination><member>panw-known-ip-list</member></destination>
+                  <service><member>any</member></service>
+                  <application><member>any</member></application>
+                  <action>deny</action>
+                </entry>
+                <entry name="disabled-test">
+                  <from><member>any</member></from>
+                  <to><member>any</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>updates</member></destination>
+                  <service><member>any</member></service>
+                  <application><member>any</member></application>
+                  <action>allow</action>
+                  <disabled>yes</disabled>
+                </entry>
+                <entry name="voice-intrazone">
+                  <rule-type>intrazone</rule-type>
+                  <from><member>trust</member></from>
+                  <source><member>voice-net</member></source>
+                  <destination><member>lan-net</member></destination>
+                  <service><member>any</member></service>
+                  <application><member>any</member></application>
+                  <action>deny</action>
+                </entry>
+              </rules>
+            </security>
+            <nat>
+              <rules>
+                <entry name="lan-pat">
+                  <from><member>trust</member></from>
+                  <to><member>untrust</member></to>
+                  <to-interface>ethernet1/1</to-interface>
+                  <source><member>lan-net</member><member>voice-net</member></source>
+                  <destination><member>any</member></destination>
+                  <service>any</service>
+                  <source-translation><dynamic-ip-and-port><interface-address><interface>ethernet1/1</interface></interface-address></dynamic-ip-and-port></source-translation>
+                </entry>
+                <entry name="servers-pool">
+                  <from><member>dmz</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>servers</member></source>
+                  <destination><member>any</member></destination>
+                  <service>any</service>
+                  <source-translation><dynamic-ip-and-port><translated-address><member>nat-pool</member></translated-address></dynamic-ip-and-port></source-translation>
+                </entry>
+                <entry name="no-nat-vpn">
+                  <from><member>trust</member></from>
+                  <to><member>vpn</member></to>
+                  <source><member>lan-net</member></source>
+                  <destination><member>branch-net</member></destination>
+                  <service>any</service>
+                </entry>
+                <entry name="web-dnat">
+                  <from><member>untrust</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>web-pub</member></destination>
+                  <service>service-https</service>
+                  <destination-translation><translated-address>web-srv</translated-address><translated-port>8443</translated-port></destination-translation>
+                </entry>
+                <entry name="mail-static">
+                  <from><member>dmz</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>mail-srv</member></source>
+                  <destination><member>any</member></destination>
+                  <service>any</service>
+                  <source-translation><static-ip><translated-address>mail-pub</translated-address><bi-directional>yes</bi-directional></static-ip></source-translation>
+                </entry>
+                <entry name="lb-fqdn">
+                  <from><member>untrust</member></from>
+                  <to><member>untrust</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>web-pub</member></destination>
+                  <service>any</service>
+                  <dynamic-destination-translation><translated-address>updates</translated-address><distribution>round-robin</distribution></dynamic-destination-translation>
+                </entry>
+              </rules>
+            </nat>
+            <default-security-rules>
+              <rules>
+                <entry name="interzone-default"><action>deny</action><log-end>yes</log-end></entry>
+              </rules>
+            </default-security-rules>
+            <decryption><rules><entry name="no-decrypt"><action>no-decrypt</action></entry></rules></decryption>
+          </rulebase>
+        </entry>
+      </vsys>
+    </entry>
+  </devices>
+</config>
