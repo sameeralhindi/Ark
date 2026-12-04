@@ -79,10 +79,19 @@ class _E:
 
 
 def _merge(blocks):
-    by = {}
-    for b in blocks:
-        for e in b.edits():
-            by.setdefault(e.name, []).append(e)
+    """Entries by name (one entry split over several blocks is merged). A repeated unquoted 'edit 0' is a new entry
+    with the next free id, as FortiOS does: Ark's own scripts use it for every policy and route."""
+    edits = [e for b in blocks for e in b.edits()]
+    top = max((int(e.name) for e in edits if e.name.isdigit()), default=0)
+    by, zero = {}, False
+    for e in edits:
+        k = e.name
+        if k == "0" and not e.quoted:
+            if zero:
+                top += 1
+                k = str(top)
+            zero = True
+        by.setdefault(k, []).append(e)
     return [_E(k, v) for k, v in by.items()]
 
 
@@ -157,6 +166,8 @@ def _svc(name, e):
             dr, sr = _range(d), (_range(s) if s else [0, 65535])
             if dr is None or sr is None:
                 return None, f"port range '{r}' is not understood"
+            if dr == [0, 0]:                             # 'tcp-portrange 0' (older FortiOS): no ports of this protocol
+                continue
             by.setdefault(() if sr[0] <= 1 and sr[1] == 65535 else tuple(sr), {}).setdefault(p, []).append(dr)
     if not by:
         return None, "it has no ports"
@@ -290,6 +301,10 @@ def _read_interfaces(m, T, S, vdom):
         sec = [cidr(x.get("ip")) for x in e.sub("secondaryip") if x.get("ip")]
         if sec:
             note(m, "warn", "interface", f"Interface {e.name}: secondary addresses {', '.join(sec)} are not converted.")
+    have = {i["name"] for i in m["interfaces"]}
+    for e in T("vpn ipsec phase1-interface"):            # FortiOS makes its tunnel interface; some backups leave it out
+        if e.name not in have:
+            m["interfaces"].append(model.iface(e.name, kind="tunnel", parent=e.get1("interface")))
     return {i["name"]: i for i in m["interfaces"]}
 
 

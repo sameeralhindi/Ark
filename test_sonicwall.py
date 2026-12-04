@@ -2,6 +2,12 @@
 Every fixture in fixtures/sonicwall is read; FortiGate, Sophos and ASA fixtures are written as SonicWall scripts and read back."""
 import glob, os, re, sys, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
 sys.path.insert(0, HERE)
 import model, sonicwall
 from model import ANY
@@ -67,7 +73,7 @@ BIFMAP = {"port1": {"port": "X0", "zone": "LAN"}, "port2": {"port": "X2", "zone"
 # =====================================================================================================================
 class TestRead(unittest.TestCase):
     def test_every_fixture_detects_reads_and_validates(self):
-        files = [f for f in sorted(glob.glob(os.path.join(FIX, "*"))) if not f.endswith(".md")]
+        files = fixture_files("sonicwall")
         self.assertGreaterEqual(len(files), 4)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -75,12 +81,13 @@ class TestRead(unittest.TestCase):
                 self.assertTrue(sonicwall.detect(data))
                 m = sonicwall.read(data, f)
                 self.assertEqual(model.validate(m), [])
-                self.assertTrue(m["rules"] and m["interfaces"])
+                self.assertTrue(m["rules"] and m["interfaces"] if os.sep + "extra" + os.sep not in f
+                                else m["rules"] or m["vpns"])          # extra/: KB snippets with no interfaces
                 self.assertFalse([n for n in m["notes"] if n["level"] == "error"], msgs(m["notes"]))
 
     def test_detect_refuses_other_vendors_and_noise(self):
-        for pat in ("fortigate/*", "sophos/*", "asa/*"):
-            for f in glob.glob(os.path.join(HERE, "fixtures", pat)):
+        for v in ("fortigate", "sophos", "asa"):
+            for f in fixture_files(v):
                 self.assertFalse(sonicwall.detect(load(f)), f)
         for x in ("", "hello world", "QUJD", b"\x00\x01\x02", "address-object ipv4 x host 1.1.1.1"):
             self.assertFalse(sonicwall.detect(x), repr(x))
@@ -498,7 +505,7 @@ class TestRoundTripAndCrossVendor(unittest.TestCase):
 
     def test_fortigate_fixtures(self):
         import fortigate_ir
-        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*")))
+        files = fixture_files("fortigate")
         self.assertTrue(files)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -506,7 +513,7 @@ class TestRoundTripAndCrossVendor(unittest.TestCase):
 
     def test_sophos_fixtures(self):
         import sophos
-        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "sophos", "*")))
+        files = fixture_files("sophos")
         self.assertTrue(files)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -517,9 +524,49 @@ class TestRoundTripAndCrossVendor(unittest.TestCase):
             import asa
         except Exception:                                # asa.py is being changed by another agent
             self.skipTest("asa.py not importable")
-        for f in sorted(glob.glob(os.path.join(HERE, "fixtures", "asa", "*"))):
+        for f in fixture_files("asa"):
             with self.subTest(f=os.path.basename(f)):
                 self.round(asa.read(load(f).decode("utf-8", "replace"), f), f)
+
+
+class TestSweepFindings(unittest.TestCase):
+    """Real-world sweep (fixtures/sonicwall/extra and cross-vendor findings)."""
+    def kb(self, name):
+        return sonicwall.read(load(os.path.join(FIX, "extra", name)))
+
+    def test_65_one_liners_and_routing_policy(self):
+        m = self.kb("kb-port-forward-nat.txt")                        # 'access-rule from ...' / 'nat-policy inbound ...'
+        self.assertEqual([(r["src_if"], r["dst_if"], r["action"]) for r in m["rules"]], [(["WAN"], ["LAN"], "accept")])
+        self.assertEqual([(n["kind"], n["in_if"], n["orig_port"]) for n in m["nat"]], [("dnat", "X1", "639"), ("snat", "X0", "80")])
+        m = self.kb("kb-tunnel-interface-vpn.txt")
+        self.assertEqual([(r["dst"], r["interface"]) for r in m["routes"]], [("172.27.24.0/24", "TI2")])
+        self.assertFalse([n for n in m["notes"] if "not converted" in n["msg"]])
+
+    def test_tunnel_interface_vpn_and_zone_binding(self):
+        m = self.kb("kb-tunnel-interface-vpn.txt")
+        self.assertEqual([(v["name"], v["interface"], v["peer"], v["local"], v["p2"]) for v in m["vpns"]],
+                         [("To Remote Site", "X1", "192.168.170.51", ["0.0.0.0/0"], ["3des-sha256"]),
+                          ("To Central Site", "X1", "192.168.170.31", ["0.0.0.0/0"], ["3des-sha256"])])
+        t = load(os.path.join(FIX, "extra", "kb-s2s-vpn-ikev2.txt")).decode().replace(
+            "configure\n", "configure\ninterface X1\n    ip-assignment WAN static\n        ip 192.0.2.2 netmask 255.255.255.0\n"
+                           "        exit\n    exit\n", 1)
+        self.assertEqual({v["interface"] for v in sonicwall.read(t)["vpns"]}, {"X1"})      # 'bound-to zone WAN'
+        self.assertEqual({v["interface"] for v in self.kb("kb-s2s-vpn-ikev2.txt")["vpns"]}, {""})   # no WAN port in the file
+
+    def test_writer_zone_rename_port_translation_and_marks(self):
+        import paloalto, sophos
+        m = sonicwall.read(load(SYN))
+        ifm = {i["name"]: {"port": i["name"], "zone": i["zone"] or "LAN"} for i in m["interfaces"]}
+        ifm["X0"]["zone"] = "ZX0"
+        t = sonicwall.write(m, {"ifmap": ifm})["files"][0]["content"]
+        self.assertRegex(t, r'address-object ipv4 "Corp LAN"\n    network \S+ \S+\n    zone ZX0\n')
+        m = paloalto.read(load(os.path.join(HERE, "fixtures", "paloalto", "panos-batfish-destination-nat-brace.txt")).decode())
+        out = sonicwall.write(m, {"ifmap": {"ethernet1/2.1": {"port": "X1", "zone": "WAN"},
+                                            "ethernet1/1.1": {"port": "X0:V1", "zone": "LAN"}}})
+        self.assertTrue([n for n in out["notes"] if "port translation to 1234 was left out" in n["msg"]])
+        m = sophos.read(load(os.path.join(HERE, "fixtures", "sophos", "sfos-synthetic-full.xml")))
+        out = sonicwall.write(m, {"ifmap": {i["name"]: {"port": f"X{k}", "zone": "LAN"} for k, i in enumerate(m["interfaces"])}})
+        self.assertIn("# Warning: address #Port2: renamed #Port2 to _Port2", out["files"][0]["content"])
 
 
 if __name__ == "__main__":

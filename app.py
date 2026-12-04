@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, convert, report, sanitize, migrate, model, support
 
 APP = "Ark"
-VERSION = "2026.12.04.01"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.05.01"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
@@ -48,6 +48,15 @@ def decode(data):
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data.decode("latin-1")
+
+
+def raw_in(vendor, data):
+    """The upload as the vendor's read() takes it: bytes for a Sophos .tar / Huawei .zip, else decoded text."""
+    return data if vendor in migrate.BYTES_IN else decode(data)
+
+
+NOT_RECOGNISED = ("Not recognised as a firewall configuration: FortiGate backup, Sophos Firewall export, Cisco ASA "
+                  "running-config, PAN-OS XML or set output, Huawei USG display current-configuration, SonicWall .exp or CLI.")
 
 
 def safe_name(s):
@@ -237,7 +246,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/source":
             vendor = migrate.detect(data)
             if not vendor:
-                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
+                raise ValueError(NOT_RECOGNISED)
             STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
                          merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={})
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
@@ -247,13 +256,13 @@ class H(BaseHTTPRequestHandler):
                 if STATE["tgt"] is not None:
                     out["ports"] = ports_payload()
                 return self.send(out)
-            m = migrate.read(vendor, data if vendor == "sophos" else decode(data), name)
+            m = migrate.read(vendor, raw_in(vendor, data), name)
             STATE.update(src=None, src_model=m)
             return self.send({"vendor": vendor, "msummary": msummary(m)})
         if u.path == "/api/target":
             vendor = migrate.detect(data)
             if not vendor:
-                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
+                raise ValueError(NOT_RECOGNISED)
             STATE.update(tgt_name=name, result=None, mig=None, mig_req=None, tgt_vendor=vendor, tgt_model=None, tgt=None, review=None)
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
                 c = convert.load(decode(data), name)
@@ -265,7 +274,7 @@ class H(BaseHTTPRequestHandler):
                 if STATE["src"] is not None:
                     out["ports"] = ports_payload()
                 return self.send(out)
-            STATE["tgt_model"] = migrate.read(vendor, data if vendor == "sophos" else decode(data), name)
+            STATE["tgt_model"] = migrate.read(vendor, raw_in(vendor, data), name)
             return self.send({"vendor": vendor, "target": generic_target()})
         if u.path == "/api/target-vendor":            # new box chosen by vendor only, no backup of it loaded
             v = str(json.loads(data or b"{}").get("vendor", ""))
@@ -279,8 +288,9 @@ class H(BaseHTTPRequestHandler):
             m = source_model()
             tg = generic_target() if STATE["tgt"] is None else dict(target_payload(STATE["tgt"]), vendor="fortigate")
             keys, secs = migrate.live(STATE["src_vendor"], STATE["tgt_vendor"], engine=False)   # /api/migrate: model path
-            return self.send({"rows": migrate.interface_rows(m), "default": migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]]),
-                              "target": tg, "zones": migrate.SOPHOS_ZONES, "live": {"options": sorted(keys), "sections": secs}})
+            return self.send({"rows": migrate.interface_rows(m), "default": migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]],
+                                                                                              bool(tg.get("generic"))),
+                              "target": tg, "zones": migrate.ZONES.get(STATE["tgt_vendor"], []), "live": {"options": sorted(keys), "sections": secs}})
         if u.path == "/api/migrate":
             if not STATE["tgt_vendor"]:
                 raise ValueError("Choose the new firewall first.")
@@ -376,12 +386,12 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("X-Slot must be a or b.")
             vendor = migrate.detect(data)
             if not vendor:
-                raise ValueError("Not recognised as a FortiGate backup, a Cisco ASA running-config or a Sophos Firewall export.")
+                raise ValueError(NOT_RECOGNISED)
             cmp, other = STATE["cmp"], STATE["cmp"].get("b" if slot == "a" else "a")
             if other and other["vendor"] != vendor:                 # refused before the slot changes
                 raise ValueError("Compare two backups of the same vendor.")
             cmp[slot] = {"vendor": vendor, "name": name,
-                         "model": migrate.read(vendor, data if vendor == "sophos" else decode(data), name)}
+                         "model": migrate.read(vendor, raw_in(vendor, data), name)}
             cmp.pop("diff", None)
             if not other:
                 return self.send({"slot": slot, "vendor": vendor, "name": name, "waiting": "b" if slot == "a" else "a"})
@@ -428,6 +438,11 @@ class H(BaseHTTPRequestHandler):
                 if not data:
                     raise ValueError("No Entities.xml inside that .tar file.")
                 name = re.sub(r"\.tar$", "", name, flags=re.I) + " Entities.xml"
+            elif data[:4] == b"PK\x03\x04":        # Huawei vrpcfg.zip: clean the .cfg inside
+                data = sanitize.cfg_from_zip(data) or b""
+                if not data:
+                    raise ValueError("No .cfg file inside that .zip file.")
+                name = re.sub(r"\.zip$", "", name, flags=re.I) + ".cfg"
             words = [w for w in re.split(r"[,;\n]", q.get("words", "")) if w.strip()][:50]
             text, vendor, stats = sanitize.sanitize(decode(data), "", ips=q.get("pub") != "0", private_ips=q.get("priv") != "0",
                                                     names=q.get("names") != "0", comments=q.get("comments") != "0", words=words)
@@ -655,7 +670,7 @@ def last_ifmap(m):
         mp = STATE["result"]["map"]
         return {i["name"]: {"port": mp.get(i["name"], i["name"])} for i in m["interfaces"] if mp.get(i["name"], i["name"])}
     tg = generic_target()
-    return migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]])
+    return migrate.default_ifmap(m, STATE["tgt_vendor"], [p["name"] for p in tg["ports"]], bool(tg.get("generic")))
 
 
 def report_ctx(kind):

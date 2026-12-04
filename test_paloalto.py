@@ -3,6 +3,12 @@ Every fixture in fixtures/paloalto is read; the writer runs on them (round trip)
 fixtures (cross tests, ASA only while asa.py imports and reads)."""
 import glob, os, re, sys, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
 sys.path.insert(0, HERE)
 import model, paloalto
 from model import ANY
@@ -89,7 +95,7 @@ def closed_world(test, text):
 # =====================================================================================================================
 class TestRead(unittest.TestCase):
     def test_every_fixture_detects_reads_and_validates(self):
-        files = sorted(glob.glob(os.path.join(FIX, "*.xml")) + glob.glob(os.path.join(FIX, "*.txt")))
+        files = fixture_files("paloalto", "*.xml") + fixture_files("paloalto", "*.txt")
         self.assertGreaterEqual(len(files), 5)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -103,8 +109,7 @@ class TestRead(unittest.TestCase):
                     self.assertIn(n["level"], ("error", "warn", "info"))
 
     def test_other_vendors_are_not_mine(self):
-        others = glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*")) + glob.glob(os.path.join(HERE, "fixtures", "sophos", "*")) \
-            + glob.glob(os.path.join(HERE, "fixtures", "asa", "*"))
+        others = fixture_files("fortigate") + fixture_files("sophos") + fixture_files("asa")
         for f in others:
             with self.subTest(f=os.path.basename(f)):
                 self.assertFalse(paloalto.detect(slurp(f, True)))
@@ -582,7 +587,7 @@ class TestCross(unittest.TestCase):
         return out, back
 
     def test_paloalto_round_trip_every_fixture(self):
-        for f in sorted(glob.glob(os.path.join(FIX, "*"))):
+        for f in fixture_files("paloalto"):
             if f.endswith(("README.md",)):
                 continue
             with self.subTest(f=os.path.basename(f)):
@@ -590,7 +595,7 @@ class TestCross(unittest.TestCase):
 
     def test_fortigate_fixtures(self):
         import fortigate_ir
-        for f in sorted(glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*"))):
+        for f in fixture_files("fortigate"):
             with self.subTest(f=os.path.basename(f)):
                 m = fortigate_ir.read(slurp(f), f)
                 out, back = self.run_model(m, f)
@@ -599,7 +604,7 @@ class TestCross(unittest.TestCase):
 
     def test_sophos_fixtures(self):
         import sophos
-        for f in sorted(glob.glob(os.path.join(HERE, "fixtures", "sophos", "*"))):
+        for f in fixture_files("sophos"):
             with self.subTest(f=os.path.basename(f)):
                 self.run_model(sophos.read(slurp(f, True), f), f)
 
@@ -608,7 +613,7 @@ class TestCross(unittest.TestCase):
             import asa
         except Exception:                                                  # asa.py is being extended elsewhere
             self.skipTest("asa.py does not import right now")
-        for f in sorted(glob.glob(os.path.join(HERE, "fixtures", "asa", "*"))):
+        for f in fixture_files("asa"):
             with self.subTest(f=os.path.basename(f)):
                 m = asa.read(slurp(f), f)
                 self.run_model(m, f)

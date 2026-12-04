@@ -1,13 +1,17 @@
 """What Ark carries per vendor pair (F2). Filled from what the code does today, not from marketing:
 FortiGate -> FortiGate = convert.py (full-config copy); the other pairs = reader -> model.py -> writer
-(fortigate_ir.py, sophos.py, asa.py read/write). Writer only notes it -> Manual; not read at all -> Not supported.
+(fortigate_ir.py, sophos.py, asa.py, paloalto.py, huawei.py, sonicwall.py read/write). Writer only notes it -> Manual;
+not read at all -> Not supported. The 9 FortiGate / Sophos / ASA pairs are written out by hand (_T, _A); every pair
+with PAN-OS, Huawei or SonicWall is the reader's row (_RD) combined with the writer's row (_WR): the worse status wins.
 
 SUPPORT[(src, tgt)] = [(feature, status, detail)]; rows(src, tgt, counts) adds the per-file count.
 """
 import re
 S, P, M, N = "Supported", "Partial", "Manual", "Not supported"
-PAIRS = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortigate"), ("sophos", "sophos"),
+VENDORS = ("fortigate", "sophos", "asa", "paloalto", "huawei", "sonicwall")
+_HAND = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortigate"), ("sophos", "sophos"),
          ("asa", "fortigate"), ("asa", "sophos"), ("fortigate", "asa"), ("sophos", "asa"), ("asa", "asa"))
+PAIRS = _HAND + tuple((s, t) for s in VENDORS for t in VENDORS if (s, t) not in _HAND)
 
 # feature: (FGT->FGT, FGT->Sophos, Sophos->FGT, Sophos->Sophos), each (status, detail)
 _T = {
@@ -135,7 +139,151 @@ _A = {
                                    (M, "noted; rule zones from static and connected routes only"), (M, "noted"), (N, ""),
                                    (M, "noted; rule interfaces from static and connected routes only")),
 }
-SUPPORT = {p: [(f, *(v + _A[f])[i]) for f, v in _T.items()] for i, p in enumerate(PAIRS)}
+SUPPORT = {p: [(f, *(v + _A[f])[i]) for f, v in _T.items()] for i, p in enumerate(_HAND)}
+
+# Readers (file -> model), per feature: (FortiGate, Sophos, ASA, PAN-OS, Huawei, SonicWall). Manual / Not supported here
+# means the model never holds it, so that row stands whatever the target.
+_n = (N, "")
+_RD = {
+    "Interfaces and VLANs": ((P, "physical + VLAN, IPv4 static/DHCP; secondary IPs, PPPoE login noted"),
+                             (P, "physical + VLAN, IPv4 static/DHCP; alias IPs, PPPoE login noted"),
+                             (P, "physical + subinterfaces, IPv4 static/DHCP; standby and IPv6 noted"),
+                             (P, "layer 3 ethernet + subinterfaces, IPv4 static/DHCP; secondary IPs, layer 2 / vwire noted"),
+                             (P, "physical + dot1q subinterfaces, IPv4 static/DHCP/PPPoE; secondary IPs, VRFs noted"),
+                             (P, "interfaces + VLANs, IPv4 static/DHCP; IPv6 noted")),
+    "Aggregates": ((S, "aggregate with members"), (S, "LAG with members"), (S, "port-channel with members"),
+                   (S, "aggregate-ethernet with members"), (S, "Eth-Trunk with members"), _n),
+    "Zones": ((S, "zones with members"), (S, "zones of the ports"), (P, "ASA has none: zone per mapped interface"),
+              (S, "layer 3 zones with members"), (S, "security zones with members"), (S, "zones and their interfaces")),
+    "Static routes": ((P, "IPv4; blackhole and IPv6 noted"), (P, "IPv4 unicast; blackhole and IPv6 noted"),
+                      (P, "IPv4; tunneled default, SLA tracking and IPv6 noted"),
+                      (P, "IPv4 (virtual and logical routers); discard and IPv6 noted"), (P, "IPv4; NULL0 and VRF routes noted"),
+                      (P, "IPv4 from undocumented .exp keys (check each); policy-based routes noted")),
+    "Policy routes": ((M, "listed in notes"), _n, _n, (M, "PBF rulebase noted"), (M, "noted"), (M, "noted")),
+    "SD-WAN": ((P, "members as zones; SD-WAN rules, health checks noted"), _n, _n, _n, _n, _n),
+    "Address objects": ((S, "host, subnet, range"), (S, "host, subnet, range"), (S, "host, subnet, range; inline addresses"),
+                        (S, "ip-netmask, ip-range; IPv6 and wildcards noted"), (S, "address-set entries; IPv6 and wildcards noted"),
+                        (S, "host, network, range; MAC and IPv6 noted")),
+    "FQDN and geography objects": ((S, "FQDN, geography"), (P, "FQDN; country groups, MAC hosts noted"), (P, "FQDN; IPv6 noted"),
+                                   (P, "FQDN, region codes"), (P, "domain-set FQDN"), (P, "FQDN")),
+    "Address groups": ((S, "nested"), (S, "IP host groups"), (S, "object-group network (nested)"),
+                       (P, "static groups (nested); dynamic groups noted"), (S, "address-set groups (nested)"),
+                       (S, "address groups (nested)")),
+    "Service objects": ((S, "TCP/UDP/SCTP/ICMP/IP"), (S, "TCP/UDP/ICMP/IP protocol"), (S, "object service, inline ports"),
+                        (S, "TCP/UDP/SCTP ports"), (S, "service-set TCP/UDP/SCTP/ICMP/IP"), (S, "TCP/UDP/ICMP/IP")),
+    "Service groups (nested)": ((S, "nested"), (S, "service groups"), (S, "service, port and protocol groups"),
+                                (S, "service groups (nested)"), (S, "service-set groups (nested)"), (S, "service groups (nested)")),
+    "Schedules": ((P, "schedule per rule; recurring definitions read"), (P, "schedule name per rule"),
+                  (P, "time-range per rule; simple periodic ones read"), (P, "schedule name per rule"),
+                  (P, "time-range name per rule; definitions noted"), (P, "schedule name per rule")),
+    "Firewall rules": ((S, "policies"), (S, "rules"), (P, "interface ACLs; destination interface from routes"),
+                       (P, "security rules; App-ID read as services + note, URL category / HIP rules disabled"),
+                       (P, "security-policy rules; application rules disabled"),
+                       (P, "access rules (one zone pair each); built-in default rules not carried")),
+    "Source NAT": ((S, "policy NAT, central SNAT"), (P, "SNAT rules"), (P, "object/twice dynamic NAT"),
+                   (P, "dynamic-ip(-and-port), static-ip"), (P, "nat-policy easy-ip / address-group / no-nat"),
+                   (P, "translated source")),
+    "Destination NAT / VIP": ((S, "VIPs, port forwards"), (P, "DNAT rules"), (P, "static NAT and static PAT"),
+                              (P, "destination translation; dynamic (FQDN) noted"), (P, "nat server, destination-nat"),
+                              (P, "translated destination, reflexive")),
+    "Central NAT": ((S, "central SNAT map in order"), _n, (P, "twice NAT in order; translate-both noted"),
+                    (P, "NAT rulebase in order"), (P, "nat-policy in order"), (P, "NAT policies in order; both-way noted")),
+    "IP pools": ((S, "IP pools"), (P, "one IP host or range"), (P, "dynamic NAT pools"), (P, "translated address lists"),
+                 (P, "nat address-group (first section)"), (P, "translated-source objects")),
+    "IPsec site-to-site": ((P, "phase 1/2 summary; ENC keys never carried"), (P, "summary; keys never carried"),
+                           (P, "crypto map summary; keys never carried"), (P, "IKE gateway + tunnel summary; keys never read"),
+                           (P, "ipsec policy and Tunnel + ipsec profile summary; keys never read"),
+                           (P, "site-to-site and tunnel-interface summary; auth method and keys not read")),
+    "SSL VPN": ((M, "noted"), _n, (M, "AnyConnect/webvpn noted"), (M, "GlobalProtect noted"), _n, _n),
+    "Dial-up VPN": ((M, "noted"), (M, "noted"), (M, "dynamic crypto maps noted"), (M, "dynamic peers noted"),
+                    (M, "IPsec templates noted"), (M, "GroupVPN noted")),
+    "Users and groups": ((M, "names only"), (M, "names only"), (M, "names only"), (M, "source-user names only"),
+                         (M, "noted; rules that use them say so"), (M, "noted; rules that use them say so")),
+    "LDAP/RADIUS servers": (_n,) * 6,
+    "Security profiles": ((M, "names per rule"), (M, "names per rule"), (M, "inspection policies noted"),
+                          (M, "profile names per rule"), (M, "profile names per rule"), _n),
+    "DHCP servers": ((M, "noted"), _n, (M, "noted"), (M, "noted"), _n, (M, "noted")),
+    "DNS": (_n,) * 6, "NTP": (_n,) * 6,
+    "Admin accounts": (_n, _n, (M, "usernames listed under users; passwords not carried"), _n, _n, _n),
+    "Certificates": (_n,) * 6,
+    "HA": (_n, _n, (M, "failover noted"), _n, (M, "HRP noted"), _n),
+    "SNMP": (_n,) * 6, "Logging": (_n,) * 6,
+    "Dynamic routing (OSPF/BGP)": ((M, "noted"), _n, (M, "noted; rule interfaces from static and connected routes only"),
+                                   (M, "noted"), (M, "noted"), _n),
+}
+# Writers (model -> file), same order. Features missing here are not in the model: the reader's row stands.
+_WR = {
+    "Interfaces and VLANs": ((P, "IPv4 static/DHCP; alias IPs, PPPoE by hand"), (P, "imported OFF by default; PPPoE by hand"),
+                             (P, "nameif/level from the map; PPPoE by hand"),
+                             (P, "ethernetN/N + .tag subinterfaces, link-state down by default"),
+                             (P, "dot1q subinterfaces, shutdown by default"), (P, "zone from the map, shutdown-port by default")),
+    "Aggregates": ((S, "aggregate of the mapped members"), (M, "create the LAG by hand; rules keep its zone"),
+                   (M, "add member ports with channel-group by hand"), (S, "aeN with aggregate-group members"),
+                   (M, "written as one port; add Eth-Trunk members by hand"), (M, "written as one port; add members by hand")),
+    "Zones": ((S, "zones of the mapped ports"), (P, "zone per mapped interface; new zones get ping/DNS access only"),
+              (P, "expanded to their member interfaces"), (S, "zone per mapped interface"),
+              (P, "trust/untrust/dmz or custom zones (unique priorities)"), (P, "built-in or custom zones from the map")),
+    "Static routes": ((S, "IPv4"), (S, "IPv4, gateway or mapped interface"), (P, "with gateway; interface-only routes noted"),
+                      (P, "virtual router default"), (P, "IPv4; routes into IPsec noted"), (P, "route-policy with gateway")),
+    "Address objects": ((S, "address"), (S, "IPHost"), (S, "object network"), (S, "ip-netmask / ip-range"),
+                        (S, "address-set"), (S, "address-object ipv4")),
+    "FQDN and geography objects": ((S, "FQDN, geography"), (P, "FQDN -> FQDNHost; geography noted"),
+                                   (P, "FQDN -> fqdn object; geography left out"), (P, "FQDN; countries as region codes in rules"),
+                                   (M, "not written: create domain-sets by hand"), (P, "FQDN; countries not written")),
+    "Address groups": ((S, "addrgrp (nested)"), (P, "flattened (no nesting); FQDN members in a separate group"),
+                       (S, "object-group network (nested)"), (S, "static groups (nested)"), (S, "address-set groups"),
+                       (S, "address-group (nested)")),
+    "Service objects": ((S, "custom services"), (S, "TCP/UDP/ICMP/IP protocol"), (S, "object service"),
+                        (P, "TCP/UDP/SCTP; ICMP and IP protocols as App-ID"), (S, "service-set"), (S, "service-object")),
+    "Service groups (nested)": ((S, "service groups"), (P, "flattened (no nesting)"), (S, "object-group service"),
+                                (S, "service groups"), (S, "service-set groups"), (S, "service-group (nested)")),
+    "Schedules": ((P, "recurring schedules written; others disable the rule"), (M, "rules that use one are written disabled"),
+                  (M, "rules that use one are written inactive"), (M, "rules that use one are written disabled"),
+                  (M, "rules that use one are written disabled"), (M, "rules that use one are written disabled")),
+    "Firewall rules": ((S, "policies"), (S, "zones from the map; negation as exclusions"),
+                       (P, "ACL per source interface; destination interface not expressible"),
+                       (P, "port-based (application any); ICMP rules split off"),
+                       (P, "security-policy; negated rules disabled"), (P, "one access rule per zone pair; lists as groups")),
+    "Source NAT": ((P, "policy NAT on matching rules; others noted"), (P, "linked / SNAT rules"), (P, "twice NAT after-auto"),
+                   (P, "NAT rule per egress zone"), (P, "nat-policy easy-ip / address-group"), (P, "nat-policy translated-source")),
+    "Destination NAT / VIP": ((P, "VIPs, port forwards"), (P, "DNAT rule + public host"),
+                              (P, "object static NAT / static PAT (one port per rule)"),
+                              (P, "destination translation; port changes warned"), (P, "nat server; port changes warned"),
+                              (P, "nat-policy translated-destination")),
+    "Central NAT": ((P, "written as policy NAT"), (P, "single-entry SNAT -> NAT rule; others noted"), (P, "twice NAT after-auto"),
+                    (P, "NAT rulebase in order"), (P, "nat-policy in order"), (P, "NAT policies, priority in order")),
+    "IP pools": ((P, "IP pool"), (P, "one IP host or range"), (P, "PAT pool"), (P, "translated addresses"),
+                 (P, "nat address-group"), (P, "translated-source object")),
+    "IPsec site-to-site": ((P, "RANDOM key unless typed on Review"), (M, "summary noted; build it on Sophos"),
+                           (P, "crypto map + tunnel-group; key typed on Review, else RANDOM"),
+                           (P, "IKE gateway + tunnel; key typed on Review, else RANDOM"),
+                           (P, "policy-based IPsec for real selectors (any/any route-based by hand); key typed on Review, else RANDOM"),
+                           (M, "noted; build the VPN policy by hand")),
+    "Users and groups": ((M, "user rules written disabled"), (M, "user rules written disabled"),
+                         (M, "user rules written inactive"), (M, "user rules written disabled"),
+                         (M, "user rules written disabled"), (M, "user rules written disabled")),
+    "Security profiles": ((M, "add profiles by hand"), (M, "set inspection by hand"), (M, "dropped; listed per rule"),
+                          (M, "set profiles by hand"), (M, "set profiles by hand"), (M, "set security services by hand")),
+}
+_OVR = {("paloalto", "paloalto", "Firewall rules"): (P, "App-ID, URL categories, HIP and source-user written back as read"),
+        ("paloalto", "paloalto", "Users and groups"): (P, "rules keep source-user; users come from the box's directory"),
+        ("paloalto", "paloalto", "FQDN and geography objects"): (P, "FQDN, region codes")}
+_RANK = {S: 0, P: 1, M: 2, N: 3}
+
+
+def _pair(f, src, tgt):
+    """(status, detail) of one feature for a pair not written out by hand."""
+    if (src, tgt, f) in _OVR:
+        return _OVR[(src, tgt, f)]
+    rs, rd = _RD[f][VENDORS.index(src)]
+    if rs in (M, N) or f not in _WR:
+        return rs, rd
+    ws, wd = _WR[f][VENDORS.index(tgt)]
+    st = max(rs, ws, key=_RANK.get)
+    return st, "" if st == N else "; ".join(dict.fromkeys(x for x in ((wd,) if ws in (M, N) else (rd, wd)) if x))
+
+
+SUPPORT.update({p: [(f, *_pair(f, *p)) for f in _T] for p in PAIRS if p not in SUPPORT})
 
 # writer stats key that proves a Supported cross-vendor row (used by the honesty test)
 STAT = {"Address objects": {"fortigate": "addresses", "sophos": "IPHost"}, "Address groups": {"fortigate": "addr_groups"},
@@ -145,6 +293,11 @@ STAT = {"Address objects": {"fortigate": "addresses", "sophos": "IPHost"}, "Addr
 for f, k in (("Address objects", "objects"), ("Address groups", "object_groups"), ("Service objects", "objects"),
              ("Service groups (nested)", "object_groups")):
     STAT[f]["asa"] = k
+for f, pan, hw, sw in (("Address objects", "address", "address", "addresses"), ("Address groups", "addr_group", "address", "addr_groups"),
+                       ("Service objects", "service", "service", "services"), ("Service groups (nested)", "svc_group", "service", "svc_groups"),
+                       ("Firewall rules", "rules", "security-policy", "rules"), ("Zones", "zones", "zone", ""),
+                       ("Aggregates", "interfaces", "", "")):
+    STAT[f].update({k: v for k, v in (("paloalto", pan), ("huawei", hw), ("sonicwall", sw)) if v})
 
 # FortiGate tables per feature (counts from the loaded backup for what the model does not hold)
 FGT_TABLES = {"Policy routes": ("router policy",), "Central NAT": ("firewall central-snat-map",),

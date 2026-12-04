@@ -7,7 +7,12 @@ import copy, html, importlib, io, ipaddress, re, tarfile
 import model
 from model import ANY
 
-VENDORS = {"fortigate": ("fortigate_ir", "FortiGate"), "sophos": ("sophos", "Sophos Firewall"), "asa": ("asa", "Cisco ASA")}
+VENDORS = {"fortigate": ("fortigate_ir", "FortiGate"), "sophos": ("sophos", "Sophos Firewall"), "asa": ("asa", "Cisco ASA"),
+           "paloalto": ("paloalto", "Palo Alto PAN-OS"), "huawei": ("huawei", "Huawei USG"), "sonicwall": ("sonicwall", "SonicWall")}
+# detect(): a module's own detect() in this order. FortiGate first; PAN-OS before Sophos (both XML); SonicWall and Huawei
+# before ASA, whose loose fallback below ('hostname x', 'interface GigabitEthernet...') would otherwise take their text.
+DETECT_ORDER = ("fortigate", "paloalto", "sophos", "sonicwall", "huawei", "asa")
+BYTES_IN = ("sophos", "huawei")      # read() takes the raw upload: Sophos .tar, Huawei vrpcfg.zip
 
 # Port names to offer when no backup of the new box was loaded (the engineer can also type any name).
 DEFAULT_PORTS = {
@@ -15,8 +20,19 @@ DEFAULT_PORTS = {
                   "port13", "port14", "port15", "port16", "wan1", "wan2", "dmz", "internal", "mgmt", "x1", "x2"],
     "sophos": [f"Port{i}" for i in range(1, 17)] + ["PortA", "PortB", "PortC", "PortD", "PortE", "PortF"],
     "asa": [f"GigabitEthernet0/{i}" for i in range(8)] + ["Management0/0", "TenGigabitEthernet0/0", "TenGigabitEthernet0/1"],
+    "paloalto": [f"ethernet1/{i}" for i in range(1, 17)],
+    "huawei": ["GigabitEthernet0/0/0"] + [f"GigabitEthernet1/0/{i}" for i in range(16)],
+    "sonicwall": [f"X{i}" for i in range(16)] + ["MGMT"],
 }
+# The port a new box ships with for the internet link and for the inside network: (WAN, LAN).
+USUAL_PORTS = {"fortigate": ("wan1", "internal"), "sophos": ("Port2", "Port1"), "asa": ("GigabitEthernet0/0", "GigabitEthernet0/1"),
+               "paloalto": ("ethernet1/1", "ethernet1/2"), "huawei": ("GigabitEthernet1/0/0", "GigabitEthernet1/0/1"),
+               "sonicwall": ("X1", "X0")}
+MGMT = re.compile(r"(?i)^(mgmt\d*|management\d*(/\d+)*|ha-?mgmt\d*|GigabitEthernet0/0/0)$")   # never suggested for traffic
 SOPHOS_ZONES = ["LAN", "WAN", "DMZ", "VPN", "WiFi"]
+ZONES = {"sophos": SOPHOS_ZONES, "paloalto": ["trust", "untrust", "dmz"], "huawei": ["trust", "untrust", "dmz"],
+         "sonicwall": ["LAN", "WAN", "DMZ", "WLAN"]}     # zone choices on the Map page; targets without zones: none
+_TRUST = {"LAN": "trust", "WAN": "untrust", "DMZ": "dmz"}      # PAN-OS / Huawei names for guess_zone's answer
 
 
 def module(vendor):
@@ -31,22 +47,36 @@ def module(vendor):
 
 
 def detect(data):
-    """Vendor of an uploaded file: 'fortigate' | 'sophos' | 'asa' | ''."""
+    """Vendor of an uploaded file: a VENDORS key or ''. Each module's own detect() first (DETECT_ORDER), then loose
+    fallbacks for odd FortiGate / Sophos / ASA files."""
     if isinstance(data, bytes):
         if data[257:262] == b"ustar":
             return "sophos"
-        text = data[:20000].decode("utf-8", "replace")
-    else:
-        text = data[:20000]
-    t = text.lstrip("﻿ \r\n\t")
+        if data[:4] == b"PK\x03\x04":                    # Huawei vrpcfg.zip (the module looks inside)
+            return "huawei" if _detect("huawei", data) else ""
+        data = data[:300000].decode("utf-8", "replace")
+    for v in DETECT_ORDER:
+        if _detect(v, data[:300000]):
+            return v
+    t = data[:20000].lstrip("﻿ \r\n\t")
     if t.startswith("#config-version=") or t.startswith("config system ") or "\nconfig system global" in t[:5000]:
         return "fortigate"
     if t.startswith("<?xml") or "<Configuration" in t[:2000]:
         return "sophos"
+    if re.search(r"^\s*sysname \S", t, re.M):          # Huawei VRP (a router or switch config): never an ASA
+        return ""
     if re.search(r"^(: Saved|:\s*Hardware:|ASA Version|hostname \S+|interface (GigabitEthernet|Management|Ethernet|Port-channel|TenGigabitEthernet))",
                  t, re.M) or re.search(r"^access-list \S+ (extended|line|remark)", t, re.M):
         return "asa"
     return ""
+
+
+def _detect(vendor, data):
+    """The vendor module's own detect(); False when it is missing or fails on odd input."""
+    try:
+        return bool(module(vendor).detect(data))
+    except Exception:                                    # a detector must never stop the upload
+        return False
 
 
 LATER = set()            # vendors switched off until their converter is verified
@@ -97,10 +127,11 @@ def check_routes(v, ifaces=None):
     return out
 
 
-def guess_zone(i):
-    """Sophos zone for a source interface: from its role / security level / name."""
-    r, n, lvl = (i.get("role") or "").lower(), i["name"].lower(), i.get("level")
-    if r == "wan" or lvl == 0 or re.search(r"wan|outside|internet|isp", n):
+def guess_zone(i, zone=""):
+    """LAN / WAN / DMZ / VPN for a source interface: from its role / security level / name / source zone (Huawei
+    trust/untrust/dmz, SonicWall LAN/WAN/DMZ, PAN-OS zone names such as untrust or Internet)."""
+    r, n, lvl = (i.get("role") or "").lower(), f"{i['name']} {zone or i.get('zone') or ''}".lower(), i.get("level")
+    if r == "wan" or lvl == 0 or re.search(r"wan|outside|internet|isp|untrust|external", n):
         return "WAN"
     if r == "dmz" or re.search(r"dmz", n) or (lvl is not None and 0 < lvl < 100):
         return "DMZ"
@@ -109,14 +140,29 @@ def guess_zone(i):
     return "LAN"
 
 
-def guess_level(i):
-    z = guess_zone(i)
+def guess_level(i, zone=""):
+    z = guess_zone(i, zone)
     return {"WAN": 0, "DMZ": 50, "VPN": 0}.get(z, 100)
 
 
-def guess_nameif(i, taken, keep=False):
+def target_zone(i, tgt_vendor, src_vendor="", zone=""):
+    """Zone suggested on the target. PAN-OS keeps the source zone name; Huawei / SonicWall keep their own zones when the
+    source is the same vendor; otherwise the guess in the target's words (trust/untrust/dmz on PAN-OS and Huawei)."""
+    if zone and (tgt_vendor == "paloalto" or tgt_vendor == src_vendor in ("huawei", "sonicwall")):
+        return zone
+    z = guess_zone(i, zone)
+    return _TRUST.get(z, z.lower()) if tgt_vendor in ("paloalto", "huawei") else z
+
+
+def _zones_of(m):
+    """Source interface -> its zone name (Iface "zone", else the zone that lists it)."""
+    out = {x: z["name"] for z in m["zones"] for x in z["interfaces"]}
+    return {i["name"]: i.get("zone") or out.get(i["name"], "") for i in m["interfaces"]}
+
+
+def guess_nameif(i, taken, keep=False, zone=""):
     """keep: the source is an ASA, its interface name is already a nameif."""
-    z = guess_zone(i)
+    z = guess_zone(i, zone)
     base = i["name"] if keep else {"WAN": "outside", "DMZ": "dmz", "LAN": "inside"}.get(z, i["name"])
     n = re.sub(r"[^A-Za-z0-9_-]", "_", base)[:48] or "if"
     k, j = n, 2
@@ -145,32 +191,49 @@ def used_interfaces(m):
     return {i["name"] for i in m["interfaces"] if i["ip"] or i["mode"] != "static" or i["name"] in used}
 
 
-def default_ifmap(src, tgt_vendor, tgt_ports):
-    """First guess of where each source interface goes on the new box (the engineer reviews every row)."""
+def default_ifmap(src, tgt_vendor, tgt_ports, suggest=False):
+    """First guess of where each source interface goes on the new box (the engineer reviews every row).
+    suggest: no backup of the new box was loaded, so the used physical ports that keep no same-named port get the
+    vendor's usual ports: WAN-like first to its WAN port (USUAL_PORTS), LAN-like to its LAN port, the rest in list order
+    (management ports never); VLANs follow their parent."""
     out, taken_ports, taken_if = {}, set(), set()
-    used = used_interfaces(src)
+    used, zof = used_interfaces(src), _zones_of(src)
+    if suggest:                                          # a used VLAN needs its parent port, even one with no address
+        used |= {i["parent"] for i in src["interfaces"] if i["kind"] == "vlan" and i["name"] in used and i.get("parent")}
     names = list(tgt_ports or DEFAULT_PORTS.get(tgt_vendor, []))
     for i in src["interfaces"]:
         if i["kind"] in ("tunnel",) or i["name"] not in used:
             continue
-        port = ""
+        port, z = "", zof.get(i["name"], "")
         if i["kind"] == "physical":
             cand = i.get("physical_port") or i["name"]
             if cand in names and cand not in taken_ports:
                 port = cand
         elif i["kind"] == "vlan" and i.get("parent"):
             port = ""                                    # filled from the parent below
-        row = {"port": port, "zone": guess_zone(i), "level": guess_level(i) if i.get("level") is None else i["level"],
-               "nameif": guess_nameif(i, taken_if, src.get("vendor") == "asa") if tgt_vendor == "asa" else ""}
+        row = {"port": port, "zone": target_zone(i, tgt_vendor, src.get("vendor", ""), z),
+               "level": guess_level(i, z) if i.get("level") is None else i["level"],
+               "nameif": guess_nameif(i, taken_if, src.get("vendor") == "asa", z) if tgt_vendor == "asa" else ""}
         if port:
             taken_ports.add(port)
         out[i["name"]] = row
     by = {i["name"]: i for i in src["interfaces"]}
+    if suggest:
+        wan, lan = USUAL_PORTS.get(tgt_vendor, ("", ""))
+        free = [p for p in names if p not in (wan, lan) and not MGMT.match(p)] + [p for p in (wan, lan) if p in names]
+        todo = [n for n, row in out.items() if not row["port"] and by[n]["kind"] == "physical" and not MGMT.match(n)]
+        kind = {n: guess_zone(by[n], zof.get(n, "")) for n in todo}
+        for n in sorted(todo, key=lambda n: {"WAN": 0, "LAN": 1}.get(kind[n], 2)):      # sorted() is stable: source order
+            want = {"WAN": wan, "LAN": lan}.get(kind[n], "")
+            port = want if want in names and want not in taken_ports else next((p for p in free if p not in taken_ports), "")
+            if port:
+                out[n]["port"] = port
+                taken_ports.add(port)
     for name, row in out.items():                        # VLAN: parent's new port + .vlan (FortiGate keeps its own name)
         i = by[name]
         if i["kind"] == "vlan" and not row["port"]:
             parent = out.get(i.get("parent"), {}).get("port")
-            if parent:
+            if parent and (i.get("vlan") or tgt_vendor == "fortigate"):     # untagged subinterface: no ".None" port
                 row["port"] = name if tgt_vendor == "fortigate" else f"{parent}.{i.get('vlan')}"
     return out
 
@@ -226,7 +289,8 @@ def options(src_vendor, tgt_vendor, opts=None, engine=None):
 OPTION_KEYS = set(options("", ""))
 FORCE_KINDS = ("address", "addr_group", "service", "svc_group", "schedule")      # "Move to carried" (F7)
 LIVE = {"skip_sections", "discard_unref", "fallback_iface", "hairpin_discard", "force_keep"}   # prepare() / run() apply these
-LIVE_SECTIONS = ("routes", "rules", "nat", "vpn", "users")                     # sections prepare() can leave out
+LIVE_SECTIONS = ("routes", "objects", "rules", "nat", "vpn", "users")          # sections prepare() applies for every writer
+SKIP_OBJ = "uses objects that are not written (objects unticked)"
 FGT_LIVE = {"skip_sections", "discard_unref", "policy_index_start", "force_keep"}   # convert.apply_options
 ASA_LIVE = set(READ_OPTS) | {"asa_route_ifs"}                                  # ASA source: reader options, prepare()
 BOOLS = ("discard_unref", "iface_disabled", "keep_names", "hairpin_discard", "asa_default_allow", "asa_unref_acls",
@@ -330,6 +394,21 @@ def prepare(src_model, o, decisions=None):
         for u in m["users"]:
             model.ledger(m, "user", u, "skipped", "not selected (users unticked)")
         m["users"] = []
+    if "objects" in skip:              # writers leave the objects out; a rule that uses one is never on trusting it exists
+        objs = {x["name"] for k in ("addresses", "addr_groups", "services", "svc_groups") for x in m[k]}
+        off = []
+        for r in m["rules"]:
+            need = [x for x in dict.fromkeys(r["src"] + r["dst"] + r["services"] + [r.get("pool") or ""]) if x in objs]
+            if need and r.get("enabled", True):
+                why = f"{SKIP_OBJ}: {', '.join(need[:8])}{' ...' if len(need) > 8 else ''}"
+                r["enabled"], r["disabled_why"] = False, why
+                model.ledger(m, "rule", str(r["id"]), "disabled", why, "Create them on the target (or tick Addresses & "
+                             "services), then enable the rule.")
+                off.append(str(r["id"]))
+        if off:
+            model.note(m, "warn", "rules", f"{len(off)} rule(s) use addresses or services that are not written (objects "
+                       "unticked) and are written DISABLED: " + ", ".join(off[:15]) + (" ..." if len(off) > 15 else "")
+                       + ". Enable each once its objects exist on the target.")
     if o["discard_unref"]:                               # force_keep: moved to carried, with every member it needs
         ag, sg = analyze._groups(m)
         fk = o.get("force_keep") or []
@@ -380,6 +459,12 @@ def _emitted(files, tgt_vendor):
         return lambda n: html.escape(n, quote=False) in got
     if tgt_vendor == "asa":
         got = set(re.findall(r"^object(?:-group)? \S+ (\S+)", text, re.M))
+        return lambda n: n in got
+    rx = {"paloalto": r"^set (?:address|address-group|service|service-group) ",
+          "huawei": r"^\s*(?:ip (?:address-set|service-set)|nat address-group|nat server) ",
+          "sonicwall": r"^\s*(?:address-object (?:ipv4|fqdn)|address-group ipv4|service-object|service-group) "}.get(tgt_vendor)
+    if rx:
+        got = {a or b for a, b in re.findall(rx + r'(?:"((?:[^"\\]|\\.)*)"|(\S+))', text, re.M)}
         return lambda n: n in got
     got = set(re.findall(r'^[ \t]*edit (?:"((?:[^"\\]|\\.)*)"|(\S+))[ \t]*$', text, re.M))
     got = {a or b for a, b in got}
@@ -536,9 +621,12 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
     o = dict(raw, **opt)
     o["ifmap"] = {k: v for k, v in (ifmap or {}).items() if v and v.get("port")}
     if opt["fallback_iface"]:                            # unmapped interfaces go to the fallback port, each one logged
+        used, zof = used_interfaces(m), _zones_of(m)
         for i in m["interfaces"]:
-            if i["name"] in used_interfaces(m) and i["name"] not in o["ifmap"] and i["kind"] != "tunnel":
-                o["ifmap"][i["name"]] = {"port": opt["fallback_iface"], "zone": guess_zone(i), "level": guess_level(i), "nameif": ""}
+            if i["name"] in used and i["name"] not in o["ifmap"] and i["kind"] != "tunnel":
+                z = zof.get(i["name"], "")
+                o["ifmap"][i["name"]] = {"port": opt["fallback_iface"], "zone": target_zone(i, tgt_vendor, m.get("vendor", ""), z),
+                                         "level": guess_level(i, z), "nameif": ""}
                 extra.append({"level": "warn", "area": "interfaces", "msg": f"{i['name']} was not mapped and goes to the "
                               f"fallback port {opt['fallback_iface']}; check every rule and route on it."})
     if vpn_keys:
@@ -567,7 +655,8 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
                      action=x.get("action") or "Check that what was left out is not needed.")
     opt_off = {str(r["id"]) for r in m["rules"] if r.get("unbound")}     # switched off by a reader option, not the target
     dis = [x for x in led if x["kind"] == "rule" and x["status"] == "disabled" and x["name"] not in opt_off
-           and x["reason"] not in ("disabled in the source", "engineer chose: migrate disabled")]
+           and x["reason"] not in ("disabled in the source", "engineer chose: migrate disabled")
+           and not x["reason"].startswith(SKIP_OBJ)]
     if dis:                                              # F5: once per run
         uniq.insert(0, {"level": "warn", "area": "rules", "msg": f"{len(dis)} rules were written disabled because they use "
                         "features this target cannot express. Until you handle them, traffic they would have allowed or "

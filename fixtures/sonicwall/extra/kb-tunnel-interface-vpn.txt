@@ -1,0 +1,48 @@
+configure
+address-object ipv4 "NSA 4500 LAN" network 172.27.24.0 /24 zone VPN
+address-object ipv4 "NSA 220 LAN" network 10.10.10.0 /24 zone VPN
+vpn policy tunnel-interface "To Remote Site"
+  enable
+  gateway primary 192.168.170.51
+  auth-method shared-secret
+  shared-secret "PLACEHOLDER-NOT-A-SECRET"
+  exit
+  proposal ike authentication sha256
+  proposal ike dh-group 2
+  proposal ike encryption triple-des
+  proposal ike exchange ikev2
+  proposal ike lifetime 28800
+  proposal ipsec protocol esp
+  proposal ipsec encryption triple-des
+  proposal ipsec authentication sha256
+  proposal ipsec dh-group none
+  proposal ipsec lifetime 28800
+  keep-alive
+  management https ssh
+  bound-to interface X1
+  commit
+  exit
+vpn policy tunnel-interface "To Central Site"
+  enable
+  gateway primary 192.168.170.31
+  auth-method shared-secret
+  shared-secret "PLACEHOLDER-NOT-A-SECRET"
+  exit
+  proposal ike authentication sha256
+  proposal ike dh-group 2
+  proposal ike encryption triple-des
+  proposal ike exchange ikev2
+  proposal ike lifetime 28800
+  proposal ipsec protocol esp
+  proposal ipsec encryption triple-des
+  proposal ipsec authentication sha256
+  proposal ipsec dh-group none
+  proposal ipsec lifetime 28800
+  management https ssh
+  bound-to interface X1
+  commit
+  exit
+routing
+  policy interface TI2 metric 1 source any destination name "NSA 4500 LAN" service any gateway default
+  commit
+  exit

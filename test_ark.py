@@ -692,5 +692,47 @@ class RealSamples(unittest.TestCase):
             self.assertTrue(any(x["status"] == "skipped" or x["reason"].startswith("policy id") for x in r["ledger"]))
 
 
+class Sanitize(unittest.TestCase):
+    """Every vendor: secrets out, and the safe copy still loads as the same vendor with the same objects."""
+    SECRETS = {"paloalto": ("PLACEHOLDER-HASH", "-AQ==PLACEHOLDER=", "encrypted/blob"), "huawei": ("PLACEHOLDER-NOT-A-REAL-KEY",)}
+
+    def test_every_fixture_round_trips(self):
+        import migrate, sanitize
+        here = os.path.dirname(os.path.abspath(__file__))
+        for v in migrate.VENDORS:
+            for f in sorted(glob.glob(os.path.join(here, "fixtures", v, "**", "*"), recursive=True)):   # extra/ too
+                if not os.path.isfile(f) or f.endswith(".md"):
+                    continue
+                with open(f, "rb") as h:
+                    data = h.read()
+                text, got, st = sanitize.sanitize(data.decode("utf-8", "replace"))
+                self.assertEqual((got, migrate.detect(text)), (v, v), f)
+                for s in self.SECRETS.get(v, ()):
+                    self.assertNotIn(s, text, f)                            # fixture placeholders stand for real keys
+                a = migrate.read(v, data if v in migrate.BYTES_IN else data.decode("utf-8", "replace"), f)
+                b = migrate.read(v, text.encode() if v in migrate.BYTES_IN else text, f)
+                for k in ("rules", "addresses", "services", "interfaces", "nat", "vpns"):
+                    self.assertEqual(len(a[k]), len(b[k]), (f, k))
+
+    def test_new_vendor_secrets(self):
+        import base64, sanitize
+        t, v, st = sanitize.sanitize("set deviceconfig setting management api key lifetime 525600\n"
+                                     "set shared server-profile radius R server S secret -AQ==Rad1us\n"
+                                     "set address a ip-netmask 10.0.0.0/24\n")
+        self.assertIn("api key lifetime 525600", t)                                # a path word, not a secret
+        self.assertNotIn("Rad1us", t)
+        t, v, st = sanitize.sanitize("#\n sysname FW\n#\nfirewall zone trust\n#\nsecurity-policy\n#\n"
+                                     "radius-server shared-key cipher %@%@R4d%@%@\nospf 1\n authentication-mode simple plain Pl41n\n"
+                                     "user-interface vty 0 4\n authentication-mode password\n protocol inbound ssh\n")
+        self.assertEqual(v, "huawei")
+        self.assertNotRegex(t, r"R4d|Pl41n")
+        self.assertIn(" protocol inbound ssh", t)                                  # the line after a bare 'password' stays
+        exp = base64.b64encode(b"buildNum=6.5&userObjPass_1=Us3rPw&radiusSecret=R4d&addrObjId_0=a&addrObjType_0=1").decode()
+        t, v, st = sanitize.sanitize(exp)
+        back = base64.b64decode(t).decode()
+        self.assertEqual((v, st["secrets"]), ("sonicwall", 2))
+        self.assertNotRegex(back, r"Us3rPw|=R4d")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

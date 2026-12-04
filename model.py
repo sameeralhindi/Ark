@@ -178,7 +178,7 @@ def classify(value):
             return "subnet", v
     if re.fullmatch(r"\d+\.\d+\.\d+\.\d+\s*-\s*\d+\.\d+\.\d+\.\d+", v):
         a, b = [x.strip() for x in v.split("-")]
-        return "range", f"{a}-{b}"
+        return ("host", a) if a == b else ("range", f"{a}-{b}")
     return "fqdn", v
 
 

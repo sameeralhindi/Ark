@@ -12,12 +12,14 @@ How Huawei objects land in the model:
   security-policy rule -> rule, id = position (1-based), src_if/dst_if = zones, inline addresses and services get
                   generated objects (h_/n_/r_/tcp_... as asa.py). Rule names stay the Huawei names.
   nat server -> Nat "static" (no protocol, reverse allowed) or "dnat". Huawei rules name the INSIDE address; a permit
-                  rule whose destination is that address also gets the global address (model contract: rules name the
+                  rule whose destination is (or holds) that address also gets the global address (model contract: rules name the
                   public address), so every writer finds the forward. The Huawei writer swaps it back.
   nat-policy rule -> Nat "snat" (easy-ip = "interface", address-group = pool address) / "identity" (no-nat) /
                   "dnat" (destination-nat static address-to-address). nat address-group -> address with "pool".
   ipsec policy (isakmp) + ike peer/proposal + acl -> Vpn summary (keys are never read); phase-1 DH in "dh", PFS,
                   SA lifetimes, IKEv1 exchange mode and an explicit local address in optional keys (model.py).
+  interface TunnelN (tunnel-protocol ipsec, source, destination, ipsec profile) -> route-based Vpn named after the
+                  tunnel (as FortiGate models them), networks any/any; the Huawei writer does not write any/any.
   Interface names typed with a space ('GigabitEthernet 1/0/1') are joined, so one port is one interface.
 """
 import io, ipaddress, re, secrets, sys, zipfile
@@ -189,6 +191,23 @@ def _acl_net(k, word):
     return "0.0.0.0/0" if typ == "any" else v if typ == "subnet" else f"{v}/32" if typ == "host" else None
 
 
+def _trunkports(t):
+    """'trunkport GigabitEthernet1/0/0 1/0/3' or '... 1/0/0 to 1/0/3' (type already joined to the first number) -> ports."""
+    m = re.match(r"(\D+)(\d\S*)", t[1]) if len(t) > 1 else None
+    if not m:
+        return []
+    typ, nums, out = m.group(1), [m.group(2)] + t[2:], []
+    for k, x in enumerate(nums):
+        if x == "to" and out and k + 1 < len(nums):
+            head, lo = out[-1][len(typ):].rpartition("/")[::2]
+            hi = nums[k + 1].rpartition("/")[2]
+            if lo.isdigit() and hi.isdigit():
+                out += [f"{typ}{head}/{p}" for p in range(int(lo) + 1, int(hi))]
+        elif x != "to":
+            out.append(typ + x)
+    return out
+
+
 def _gone(m, level, area, kind, name, msg, status="unsupported", line=None):
     """A source object the reader does not carry: its note and its ledger row (F1) with the note as the reason."""
     note(m, level, area, msg)
@@ -235,7 +254,7 @@ class _Reader:
         self.m = m
         self.addrs, self.agroups, self.svcs, self.sgroups = {}, {}, {}, {}
         self.amap, self.abad, self.smap, self.sbad, self.gen = {}, {}, {}, {}, {}
-        self.zones, self.ifs, self.ipsec_if, self.inside = {}, {}, {}, {}
+        self.zones, self.ifs, self.ipsec_if, self.inside, self.tun = {}, {}, {}, {}, {}
         self.default_permit = None
 
     def lines(self, text):
@@ -352,8 +371,16 @@ class _Reader:
                     i["access"].append(acc.get(t[1], t[1]))
                 elif t[0] == "service-manage" or t[0].startswith("ipv6") or t[:2] == ["undo", "service-manage"]:
                     pass
-                elif t[:2] == ["ipsec", "policy"] and len(t) > 2:
+                elif [x.lower() for x in t[:2]] == ["ipsec", "policy"] and len(t) > 2:
                     self.ipsec_if.setdefault(t[2], name)
+                elif [x.lower() for x in t[:3]] == ["ipsec", "apply", "policy"] and len(t) > 3:    # V5 / Huawei Cloud form
+                    self.ipsec_if.setdefault(t[3], name)
+                elif kind == "tunnel" and t[0] in ("tunnel-protocol", "source", "destination") and len(t) > 1:
+                    self.tun.setdefault(name, {})[t[0]] = t[1]
+                elif kind == "tunnel" and t[:2] == ["ipsec", "profile"] and len(t) > 2:
+                    self.tun.setdefault(name, {})["profile"] = t[2]
+                elif t[0] == "trunkport" and _trunkports(t):
+                    i["members"] = list(dict.fromkeys(i["members"] + _trunkports(t)))
                 elif t[:3] == ["ip", "binding", "vpn-instance"]:
                     note(self.m, "warn", "interface", f"Interface {name} is in VPN instance (VRF) {t[3] if len(t) > 3 else '?'}; "
                          "VRFs are not converted, it is read as a normal interface.")
@@ -362,7 +389,7 @@ class _Reader:
         for k, mem in trunk.items():
             t = next((x for x in self.ifs.values() if x["kind"] == "aggregate" and re.sub(r"\D", "", x["name"]) == k), None)
             if t:
-                t["members"] = mem
+                t["members"] = list(dict.fromkeys(t["members"] + mem))
 
     def zones_(self, bl):
         for no, head, kids in bl:
@@ -777,9 +804,10 @@ class _Reader:
         for x in r["dst"]:
             for y in model.flatten(x, G):
                 a = A.get(y)
-                for pub, zone in self.inside.get(a["value"] if a and a["type"] == "host" else None, []):
-                    if zone in (ANY, "") or r["src_if"] == [ANY] or zone in r["src_if"]:
-                        add.append(pub)
+                for ip, pubs in self.inside.items():         # the inside host, or a subnet/range that holds it
+                    for pub, zone in (pubs if a and model.addr_contains(a, ip) else []):
+                        if zone in (ANY, "") or r["src_if"] == [ANY] or zone in r["src_if"]:
+                            add.append(pub)
         add = [x for x in dict.fromkeys(add) if x not in r["dst"]]
         if add:
             r["dst"] += add
@@ -902,7 +930,7 @@ class _Reader:
             a = act or []
             if a[:1] == ["no-nat"]:
                 self.m["nat"].append(model.nat(nm, "identity", **base))
-            elif a[:2] == ["source-nat", "easy-ip"]:
+            elif a[:2] in (["source-nat", "easy-ip"], ["nat", "easy-ip"]):      # 'nat easy-ip': V5 / USG6600 V100 form
                 self.m["nat"].append(model.nat(nm, "snat", trans_src="interface", **base))
             elif a[:2] == ["source-nat", "address-group"] and len(a) > 2 and (False, a[2]) in pools and len(a) == 3:
                 self.m["nat"].append(model.nat(nm, "snat", trans_src=pools[(False, a[2])], **base))
@@ -1000,6 +1028,25 @@ class _Reader:
                 if k[:1] == ["esp"] and len(k) > 2:
                     d[k[1]] = k[2]
             isp[_tok(head)[2]] = d
+        def add(name, iface, d, kids, nets, peer_ip="", local_ip="", comment=""):
+            peer = peers.get((d.get("ike-peer") or [""])[0], {})
+            p1, p2 = props.get(peer.get("prop"), {}), isp.get((d.get("proposal") or [""])[0], {})
+            fp = lambda e, h: f"{ENC_IN[e]}-{HASH_IN[h]}" if e in ENC_IN and h in HASH_IN else f"{e}-{h}"
+            life2 = next((int(k[3]) for k, _ in kv(kids) if k[:3] == ["sa", "duration", "time-based"] and k[3:4]
+                          and k[3].isdigit()), None)
+            self.m["vpns"].append({
+                "name": name, "interface": iface, "peer": peer_ip or peer.get("peer", ""), "ike": peer.get("ike", 2),
+                "p1": [fp(p1.get("encryption-algorithm", "default"), p1.get("authentication-algorithm", "default"))] if p1 else [],
+                "p2": [fp(p2.get("encryption-algorithm", "default"), p2.get("authentication-algorithm", "default"))] if p2 else [],
+                "dh": [p1["dh"]] if p1.get("dh") else [], "local": list(dict.fromkeys(a for a, _ in nets)),
+                "remote": list(dict.fromkeys(b for _, b in nets)), "psk": peer.get("psk", False), "comment": comment,
+                # optional keys (model.py); None / "" = not set, so the device default, which a Huawei target shares
+                "pfs": re.sub(r"\D", "", (d.get("pfs") or [""])[0]), "life1": p1.get("life"), "life2": life2,
+                "mode": peer.get("mode"), "local_ip": local_ip or next((x for x in (d.get("local-address") or []) +
+                                                                        (d.get("tunnel") or [])[1:2] if _v4(x)), "")})
+            note(self.m, "warn", "vpn", f"IPsec {comment or 'policy ' + name} read as a summary only - pre-shared keys and "
+                 "certificates are never carried over.")
+
         pols = get(r"ipsec policy \S+ \d+")
         multi = {}
         for b in pols:
@@ -1013,29 +1060,32 @@ class _Reader:
                 _gone(self.m, "warn", "vpn", "vpn", name, f"IPsec policy {name} not converted: only isakmp policies with a "
                       "fixed peer are read (templates/dial-up and manual SAs are not).", "manual", no)
                 continue
-            peer = peers.get((d.get("ike-peer") or [""])[0], {})
-            p1, p2 = props.get(peer.get("prop"), {}), isp.get((d.get("proposal") or [""])[0], {})
-            fp = lambda e, h: f"{ENC_IN[e]}-{HASH_IN[h]}" if e in ENC_IN and h in HASH_IN else f"{e}-{h}"
-            nets = acl.get((d.get("security") or ["", ""])[-1], [])
-            life2 = next((int(k[3]) for k, _ in kv(kids) if k[:3] == ["sa", "duration", "time-based"] and k[3:4]
-                          and k[3].isdigit()), None)
-            self.m["vpns"].append({
-                "name": name, "interface": self.ipsec_if.get(pname, ""), "peer": peer.get("peer", ""), "ike": peer.get("ike", 2),
-                "p1": [fp(p1.get("encryption-algorithm", "default"), p1.get("authentication-algorithm", "default"))] if p1 else [],
-                "p2": [fp(p2.get("encryption-algorithm", "default"), p2.get("authentication-algorithm", "default"))] if p2 else [],
-                "dh": [p1["dh"]] if p1.get("dh") else [], "local": list(dict.fromkeys(a for a, _ in nets)),
-                "remote": list(dict.fromkeys(b for _, b in nets)), "psk": peer.get("psk", False), "comment": "",
-                # optional keys (model.py); None / "" = not set, so the device default, which a Huawei target shares
-                "pfs": re.sub(r"\D", "", (d.get("pfs") or [""])[0]), "life1": p1.get("life"), "life2": life2,
-                "mode": peer.get("mode"), "local_ip": next((x for x in (d.get("local-address") or []) +
-                                                            (d.get("tunnel") or [])[1:2] if _v4(x)), "")})
-            note(self.m, "warn", "vpn", f"IPsec policy {name} read as a summary only - pre-shared keys and certificates are "
-                 "never carried over.")
+            add(name, self.ipsec_if.get(pname, ""), d, kids, acl.get((d.get("security") or ["", ""])[-1], []))
+        # route-based: 'interface TunnelN / tunnel-protocol ipsec / source / destination / ipsec profile P' (USG6000E,
+        # Huawei Cloud); the Vpn takes the tunnel's name, as FortiGate models them, and its selectors are any/any
+        profs = {_tok(b[1])[2]: b for b in get(r"ipsec profile \S")}
+        used = set()
+        for tname, tu in self.tun.items():
+            prof = tu.get("profile")
+            if prof not in profs or tu.get("tunnel-protocol") != "ipsec":
+                continue
+            used.add(prof)
+            no, head, kids = profs[prof]
+            src = tu.get("source", "")
+            bind = src if src in self.ifs else next((n for n, i in self.ifs.items() if i["kind"] != "tunnel" and
+                                                     i["ip"].split("/")[0] == src), "")
+            self.ifs[tname]["parent"] = bind
+            add(tname, bind, {k[0]: k[1:] for k, s in kv(kids) if k}, kids, [("0.0.0.0/0", "0.0.0.0/0")],
+                tu.get("destination", "") if _v4(tu.get("destination", "")) else "", src if _v4(src) else "",
+                f"tunnel {tname} (ipsec profile {prof})")
+        for p in sorted(set(profs) - used):
+            _gone(self.m, "warn", "vpn", "vpn", p, f"IPsec profile {p} not converted: no 'tunnel-protocol ipsec' Tunnel "
+                  "interface uses it.", "manual", profs[p][0])
 
     def left_out(self, bl):
         done = re.compile(r"(interface|firewall zone|ip address-set|ip service-set|(ip )?domain-set|security-policy|nat-policy|"
                           r"(destination-)?nat address-group|nat server|ip route-static|ike proposal|ike peer|ipsec proposal|"
-                          r"ipsec policy|acl|sysname|return|time-range|policy interzone)\b")
+                          r"ipsec policy|ipsec profile|acl|sysname|return|time-range|policy interzone)\b")
         warn = {"bgp": "Dynamic routing (BGP)", "ospf": "Dynamic routing (OSPF)", "rip": "Dynamic routing (RIP)",
                 "isis": "Dynamic routing (IS-IS)", "policy-based-route": "Policy-based routes", "hrp": "Hot standby (HRP)",
                 "ipv6": "IPv6 settings", "nat64": "NAT64", "ip pool": "Address pools"}
@@ -1073,7 +1123,7 @@ ACCESS = {"ping": "ping", "icmp": "ping", "ssh": "ssh", "https": "https", "webad
 HW_ENC = {"des": "des", "3des": "3des", "aes128": "aes-128", "aes192": "aes-192", "aes256": "aes-256"}
 HW_HASH = {"md5": "md5", "sha1": "sha1", "sha256": "sha2-256", "sha384": "sha2-384", "sha512": "sha2-512"}
 HW_INTEG = {"md5": "hmac-md5-96", "sha1": "hmac-sha1-96"}   # IKEv2 integrity; sha2: hmac-sha2-256... (confirmed)
-HW_DH = ("1", "2", "5", "14", "19", "20", "21")
+HW_DH = ("1", "2", "5", "14", "15", "19", "20", "21")    # 15: Huawei Cloud USG guide (fixtures/huawei/extra)
 
 
 def _txt(s, n):
@@ -1960,12 +2010,16 @@ class _Writer:
                            "with MD5/SHA1/SHA2 only)")
             dh = [re.match(r"\d+", str(x)) for x in v["dh"]]
             if None in dh or (dh and dh[0].group() not in HW_DH):
-                why.append("its DH group is not one Huawei writes (1, 2, 5, 14, 19, 20, 21)")
+                why.append(f"its DH group is not one Huawei writes ({', '.join(HW_DH)})")
             try:
                 pairs = [(ipaddress.IPv4Network(a, strict=False), ipaddress.IPv4Network(b, strict=False))
                          for a in v["local"] or ["0.0.0.0/0"] for b in v["remote"] or ["0.0.0.0/0"]]
             except ValueError:
                 why.append("its protected networks are not plain subnets")
+            else:
+                if any(a.prefixlen == 0 and b.prefixlen == 0 for a, b in pairs):
+                    why.append("its protected networks are any (a route-based tunnel): a policy-based ACL would encrypt all "
+                               "traffic leaving the interface; build it as a Tunnel interface with an ipsec profile")
             if why:
                 bad = any("Huawei form" in w or "pre-shared" in w for w in why)
                 self.say("warn", "vpn", f"IPsec tunnel {v['name']} (peer {v.get('peer') or '?'}) not written: {'; '.join(why)}. "

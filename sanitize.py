@@ -1,7 +1,8 @@
 """Make a firewall config safe to share: remove secrets, scramble IP addresses, replace names and comments.
 
-Works on FortiGate backups (.conf), Cisco ASA running-configs (.txt/.cfg) and Sophos Firewall exports
-(Entities.xml, or the .tar export that contains it). Runs only on this PC.
+Works on FortiGate backups (.conf), Cisco ASA running-configs (.txt/.cfg), Sophos Firewall exports (Entities.xml,
+or the .tar export that contains it), PAN-OS XML / set / brace output, Huawei USG configurations (.cfg, or the
+vrpcfg.zip that holds one) and SonicWall settings exports (.exp, decoded or not) or E-CLI text. Runs only on this PC.
 
 IP addresses are scrambled with a prefix-preserving keyed mapping (like Crypto-PAn): two addresses in the same
 subnet stay in the same (fake) subnet, so the file still converts the same way. Private addresses stay private
@@ -9,7 +10,7 @@ subnet stay in the same (fake) subnet, so the file still converts the same way. 
 /24-and-smaller networks keep their exact shape. Masks, 0.0.0.0, loopback, multicast and link-local are left alone.
 The key is random for every run, so nobody can map the fake addresses back.
 """
-import hashlib, hmac, io, ipaddress, re, secrets, tarfile
+import base64, binascii, hashlib, hmac, io, ipaddress, re, secrets, tarfile, zipfile
 
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -18,6 +19,12 @@ FG_SERIAL = re.compile(r"\b(F[GWSPAKMV][A-Z0-9]{2,4}[A-Z]{2}\d{8,})\b")
 SECRET_WORDS = r"(?:password|passwd|psksecret|psksecret-remote|secret|secondary-secret|tertiary-secret|passphrase|" \
                r"private-key|auth-pwd|priv-pwd|auth-password|priv-password|md5-key|community|pre-shared-key|" \
                r"authentication-key|key-string|server-key|sso-password|ldap-password)"
+# PAN-OS leaves / set keywords holding a secret: IKE/IPsec keys (<pre-shared-key><key>, manual-key ... key), admin and
+# local-user hashes, RADIUS/TACACS/LDAP secrets, SNMP communities and v3 passwords, certificate private keys.
+PAN_SECRETS = r"key|phash|password|passwd|secret|passphrase|bind-password|private-key|authpwd|privpwd|" \
+              r"snmp-community-string|community"
+# SonicWall prefs keys holding a secret (by name: the .exp key list is not documented); 'bypass' / 'passthrough' are not.
+SW_SECRET = re.compile(r"(?i)(?<!by)pass(?!thr)|secret|psk|pwd|community|(?:shared|auth|enc|priv(?:ate)?|manual)_?key")
 
 
 class Sanitizer:
@@ -192,6 +199,89 @@ class Sanitizer:
     def _count(self, k):
         self.stats[k] += 1
 
+    def _secret(self, m):
+        """Regex match (prefix, value) -> prefix + SANITIZED; counted once per value."""
+        if m.group(2).strip('"') != "SANITIZED":
+            self.stats["secrets"] += 1
+        return m.group(1) + "SANITIZED"
+
+    def paloalto(self, text):
+        """XML leaves (<key>, <phash>, <password>, <secret>...), set and brace output (... key X, phash X, secret X)."""
+        text = self.pem(text)
+        leaf = r"[ \t]+)(\"[^\"\n]*\"|[^\s;\"]+)(?=[ \t]*;?[ \t]*$)"   # set / brace: the value ends the line
+        text = re.sub(r"(<(?:" + PAN_SECRETS + r")>)([^<]+)(?=</)", self._secret, text)
+        text = re.sub(r"((?<![\w<-])(?:" + PAN_SECRETS + r")" + leaf, self._secret, text, flags=re.M)
+        if self.comments:
+            def com(m):
+                self.stats["comments"] += 1
+                return m.group(1) + ("comment" if m.group(1).endswith(">") else '"comment"')
+            text = re.sub(r"(<(?:description|comment)>)[^<]+(?=</)", com, text)
+            text = re.sub(r"((?<![\w<-])(?:description|comment)" + leaf, com, text, flags=re.M)
+        if self.names:
+            text = re.sub(r"(<hostname>)([^<]+)(?=</)|((?<![\w<-])hostname" + leaf,
+                          lambda m: (m.group(1) or m.group(3)) + self.fake("host", (m.group(2) or m.group(4)).strip('"')),
+                          text, flags=re.M)
+        return self.finish(text)
+
+    def huawei(self, text):
+        """VRP: %^%#...%^%# ciphertext anywhere; the value after cipher / irreversible-cipher / simple / plain, after a
+        bare pre-shared-key / shared-key / password / authentication-key, and SNMP community read|write."""
+        text = self.pem(text)
+        text = re.sub(r"%\^%#.*?%\^%#|%\$%\$.*?%\$%\$|%@%@.*?%@%@|%#%#.*?%#%#",
+                      lambda m: (self._count("secrets"), "SANITIZED")[1], text)
+        kw = r"(?:cipher|irreversible-cipher|simple|plain)\b"
+        text = re.sub(r"((?<![\w-])" + kw + r"[ \t]+)(?!" + kw + r")(\S+)", self._secret, text)
+        text = re.sub(r"((?<![\w-])(?:pre-shared-key|shared-key|password|authentication-key)[ \t]+)(?!" + kw + r")(\S+)"
+                      r"(?=[ \t]*$)", self._secret, text, flags=re.M)        # a bare value ends the line
+        text = re.sub(r"((?<![\w-])community[ \t]+(?:read|write)[ \t]+)(?!" + kw + r")(\S+)", self._secret, text)
+        if self.comments:
+            text, c = re.subn(r"^([ \t]*description[ \t]+).*$", r"\1comment", text, flags=re.M)
+            self.stats["comments"] += c
+        if self.names:
+            text = re.sub(r"^([ \t]*sysname[ \t]+)(\S+)", lambda m: m.group(1) + self.fake("host", m.group(2)), text, flags=re.M)
+            for u in sorted(set(re.findall(r"^[ \t]*local-user (\S+)", text, re.M)) - {"admin"}, key=len, reverse=True):
+                text = re.sub(r"(?<![\w.@-])" + re.escape(u) + r"(?![\w.@-])", self.fake("user", u), text)
+        return self.finish(text)
+
+    def sonicwall(self, text):
+        """.exp (base64 of key=value&...): decoded, values of keys naming a secret replaced (SW_SECRET), encoded again;
+        decoded key=value text the same; E-CLI: the rest of a shared-secret / password / secret / community line."""
+        t = text.strip()
+        if len(t) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=\r\n]+&*", t):
+            body = re.sub(r"\s+", "", t).rstrip("&")
+            try:
+                plain = base64.b64decode(body + "=" * (-len(body) % 4)).decode("utf-8", "replace")
+            except (binascii.Error, ValueError):
+                raise ValueError("The .exp file is not valid base64; nothing was saved.") from None
+            return base64.b64encode(self.finish(self._sw_pairs(plain)).encode("utf-8")).decode("ascii") + t[len(t.rstrip("&")):]
+        if re.search(r"(?:^|[&\n])[A-Za-z]\w*_\d+=", text[:200000]):
+            return self.finish(self._sw_pairs(text))
+        text = self.pem(text)
+        text = re.sub(r"((?<![\w-])(?:shared-secret|password|secret|community|passphrase|pre-shared-key)[ \t]+)(\S.*)$",
+                      self._secret, text, flags=re.M)
+        if self.comments:
+            text, c = re.subn(r"^([ \t]*comment[ \t]+).*$", r'\1"comment"', text, flags=re.M)
+            self.stats["comments"] += c
+        if self.names:
+            text = re.sub(r"^([ \t]*firewall-name[ \t]+)(\S+)", lambda m: m.group(1) + self.fake("host", m.group(2).strip('"')),
+                          text, flags=re.M)
+        return self.finish(text)
+
+    def _sw_pairs(self, text):
+        """SonicWall prefs key=value pairs ('&' or line separated, URL-encoded values)."""
+        def pair(m):
+            k, v = m.group(2), m.group(3)
+            if v and SW_SECRET.search(k):
+                self.stats["secrets"] += 1
+                v = "SANITIZED"
+            elif v and self.comments and re.search(r"(?i)comment", k):
+                self.stats["comments"] += 1
+                v = "comment"
+            elif v and self.names and k == "firewallName":
+                v = self.fake("host", v)
+            return f"{m.group(1)}{k}={v}"
+        return re.sub(r"(^|[&\n])([A-Za-z][\w.\-]*)=([^&\n]*)", pair, text)
+
 
 def _quotes(line):
     """Unescaped double quotes in a line (an odd count means a quoted value continues on the next line)."""
@@ -209,14 +299,18 @@ def is_mask(s):
 
 
 def detect(text):
-    t = text.lstrip()[:4000]
-    if t.startswith("#config-version=") or "\nconfig system global" in t:
-        return "fortigate"
-    if "<Configuration" in t or t.startswith("<?xml"):
-        return "sophos"
-    if re.search(r"^(: Saved|ASA Version|hostname |interface (GigabitEthernet|Management|Ethernet|Port-channel))", t, re.M):
-        return "asa"
-    return ""
+    import migrate                                       # the same detection as loading a file for a migration
+    return migrate.detect(text)
+
+
+def cfg_from_zip(data):
+    """The first .cfg file of a Huawei vrpcfg.zip (or None)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            n = next((i for i in z.infolist() if i.filename.lower().endswith(".cfg") and i.file_size < 64 << 20), None)
+            return z.read(n) if n else None
+    except (zipfile.BadZipFile, OSError):
+        return None
 
 
 def sophos_xml_from_tar(data):
@@ -235,9 +329,9 @@ def sanitize(text, vendor="", **opts):
     """-> (clean text, vendor, stats). vendor is detected when not given."""
     vendor = vendor or detect(text)
     if not vendor:
-        raise ValueError("Not recognised as a FortiGate, Cisco ASA or Sophos Firewall configuration.")
+        raise ValueError("Not recognised as a FortiGate, Cisco ASA, Sophos, PAN-OS, Huawei USG or SonicWall configuration.")
     s = Sanitizer(**opts)
-    out = {"fortigate": s.fortigate, "asa": s.asa, "sophos": s.sophos}[vendor](text)
+    out = getattr(s, vendor)(text)
     leftovers = [w for w in ("BEGIN RSA PRIVATE KEY", "BEGIN ENCRYPTED PRIVATE KEY", "BEGIN PRIVATE KEY") if w in out]
     if leftovers:
         raise ValueError("A private key could not be removed; nothing was saved.")
@@ -259,4 +353,29 @@ if __name__ == "__main__":                              # self-check
     t, v, st = sanitize('#config-version=FG100E-7.0.19-FW-build0696-1:opmode=0:vdom=0:user=admin\nconfig firewall address\n'
                         '    edit "y"\n        set comment "two\nlines here"\n        set subnet 10.1.1.0 255.255.255.0\n    next\nend\n')
     assert "lines here" not in t and 'set comment "comment"' in t and "set subnet" in t, t
+    t, v, st = sanitize('<config version="11.1.0"><devices><entry name="localhost.localdomain"><deviceconfig><system>'
+                        '<hostname>HQ-PA</hostname></system></deviceconfig><network><ike><gateway><entry name="g"><authentication>'
+                        '<pre-shared-key><key>-AQ==SeCrEt1</key></pre-shared-key></authentication></entry></gateway></ike>'
+                        '</network></entry></devices><mgt-config><users><entry name="admin"><phash>$5$hash2</phash></entry>'
+                        '</users></mgt-config></config>')
+    assert v == "paloalto" and "SeCrEt1" not in t and "hash2" not in t and "HQ-PA" not in t and st["secrets"] == 2, t
+    t, v, st = sanitize("set deviceconfig system hostname HQ-PA\nset network ike gateway g authentication pre-shared-key key "
+                        "-AQ==SeCrEt1\nset mgt-config users admin phash $5$hash2\nset address a ip-netmask 10.0.0.0/24\n")
+    assert v == "paloalto" and "SeCrEt1" not in t and "hash2" not in t and "pre-shared-key key SANITIZED" in t, t
+    t, v, st = sanitize("#\n sysname USG-HQ\n#\nike peer p\n pre-shared-key cipher %^%#AbC123%^%#\n#\nfirewall zone trust\n"
+                        " add interface GigabitEthernet1/0/1\n#\nsnmp-agent community read cipher %^%#XyZ%^%# acl 2000\n"
+                        "snmp-agent community write public2\n#\naaa\n local-user bob password irreversible-cipher $1a$Hh$\n#\n"
+                        "security-policy\n rule name r1\n  action permit\n#\n")
+    assert v == "huawei" and not re.search(r"AbC123|XyZ|public2|\$1a\$|USG-HQ|\bbob\b", t) and st["secrets"] == 4, (t, st)
+    assert "acl 2000" in t and "add interface GigabitEthernet1/0/1" in t, t
+    plain = "buildNum=7.0.1&firewallName=HQ-SW&ipsecSharedSecret_0=TopSecret9&bridge_bypass_on_reboot=on&addrObjId_0=X0+IP&" \
+            "addrObjType_0=1&addrObjIp1_0=10.1.2.3&policyComment_0=Acme+rule&&"
+    exp = base64.b64encode(plain.rstrip("&").encode()).decode() + "&&"
+    t, v, st = sanitize(exp, words=["Acme"])
+    back = base64.b64decode(t.rstrip("&")).decode()
+    assert v == "sonicwall" and t.endswith("&&") and "TopSecret9" not in back and "HQ-SW" not in back, back
+    assert "bridge_bypass_on_reboot=on" in back and "addrObjIp1_0=10.1.2.3" not in back and st["secrets"] == 1, back
+    t, v, st = sanitize("address-object ipv4 a\n    host 10.1.1.1\nexit\naddress-object ipv4 b\n    host 10.1.1.2\nexit\n"
+                        "vpn policy site-to-site p\n    shared-secret Abc123x Abc123x\nexit\n")
+    assert v == "sonicwall" and "Abc123x" not in t and "shared-secret SANITIZED" in t, t
     print("sanitize self-check ok")

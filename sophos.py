@@ -818,7 +818,7 @@ class _Writer:
         self.tainted = set()
         self.vip = {}                 # NAT name -> (public Sophos names, NAT rule name, port info) (FortiGate-style rules)
         self.real = {}                # real address model name -> [(public names, in_if, NAT rule name, port info)] (ASA)
-        self.fwd_warned = set()
+        self.fwd_warned, self.vpn_if = set(), set()
         self.dnat_used, self.dnats, self.dnat_el = set(), [], {}
         self.emitted, self.synth = [], {}
         self.stats = {}
@@ -1360,8 +1360,18 @@ class _Writer:
             if not got:
                 miss.append(x)
             mem += got
+        tun = {i["name"] for i in self.m["interfaces"] if i["kind"] == "tunnel"}
         for i in mem:
-            (zs.add(self.if_zone[i]) if i in self.if_zone else miss.append(i))
+            if i in self.if_zone:
+                zs.add(self.if_zone[i])
+            elif i in tun:                               # IPsec and SSL VPN traffic arrives in Sophos's VPN zone
+                zs.add("VPN")
+                if i not in self.vpn_if:
+                    self.vpn_if.add(i)
+                    self.note("info", "rules", f"Rules on tunnel interface {i} use the Sophos VPN zone; build that "
+                              "tunnel (or SSL VPN) on the Sophos box.")
+            else:
+                miss.append(i)
         return zs, set(mem), miss
 
     def ports_for(self, x):

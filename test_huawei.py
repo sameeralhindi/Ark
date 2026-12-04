@@ -5,6 +5,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model, huawei as H
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
 FIX = os.path.join(HERE, "fixtures", "huawei")
 SYN = os.path.join(FIX, "usg6650-synthetic-full.cfg")
 NAME = re.compile(r"[A-Za-z0-9_.\-]{1,31}")
@@ -86,7 +92,7 @@ def source_rules(m):
 # ---- reading ----------------------------------------------------------------------------------------------------
 class ReadFixtures(unittest.TestCase):
     def test_every_fixture_reads_clean(self):
-        files = sorted(glob.glob(os.path.join(FIX, "*.cfg")))
+        files = fixture_files("huawei", "*.cfg")
         self.assertGreaterEqual(len(files), 4)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -94,13 +100,14 @@ class ReadFixtures(unittest.TestCase):
                 self.assertTrue(H.detect(t))
                 m = H.read(t, f)
                 self.assertEqual(model.validate(m), [])
-                self.assertFalse([n for n in m["notes"] if n["area"] == "file"])
+                v300 = re.search(r"^policy interzone ", t, re.M) and not re.search(r"^security-policy\s*$", t, re.M)
+                self.assertEqual(bool([n for n in m["notes"] if n["area"] == "file"]), bool(v300))   # V300: said, not read
                 self.assertTrue(m["interfaces"])
                 for row in m.get("ledger", []):
                     self.assertIn(row["status"], model.LEDGER_STATUS)
 
     def test_detect_other_vendors(self):
-        for f in glob.glob(os.path.join(HERE, "fixtures", "*", "*")):
+        for f in fixture_files("*"):
             if os.sep + "huawei" + os.sep in f or f.endswith(".md"):
                 continue
             with open(f, "rb") as fh:
@@ -362,7 +369,7 @@ class EndToEnd(unittest.TestCase):
         return out, back
 
     def test_round_trip(self):
-        for f in sorted(glob.glob(os.path.join(FIX, "*.cfg"))):
+        for f in fixture_files("huawei", "*.cfg"):
             with self.subTest(f=os.path.basename(f)):
                 m = H.read(text(f))
                 out, back = self.check(m, ident(m), f)
@@ -373,7 +380,8 @@ class EndToEnd(unittest.TestCase):
                                                                          and not r.get("src_negate") for r in m["rules"]])
                 kinds = lambda mm: sorted(n["kind"] for n in mm["nat"])
                 self.assertEqual(kinds(back), kinds(m))
-                self.assertEqual(len(back["routes"]), len(m["routes"]))
+                tun = {i["name"] for i in m["interfaces"] if i["kind"] == "tunnel"}     # ident() maps no tunnel
+                self.assertEqual(len(back["routes"]), len([r for r in m["routes"] if r["interface"] not in tun]))
         m = H.read(text(SYN))
         out, back = self.check(m, ident(m), "syn")
         self.assertEqual([r["name"] for r in back["rules"]][:2], ["Allow_Web_id1", "LAN_Out_id2"])
@@ -384,7 +392,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_fortigate_fixtures(self):
         import fortigate_ir
-        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*.conf")))
+        files = fixture_files("fortigate", "*.conf")
         self.assertTrue(files)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -396,7 +404,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_sophos_fixtures(self):
         import sophos
-        files = sorted(glob.glob(os.path.join(HERE, "fixtures", "sophos", "*.xml")))
+        files = fixture_files("sophos", "*.xml")
         self.assertTrue(files)
         for f in files:
             with self.subTest(f=os.path.basename(f)):
@@ -583,6 +591,52 @@ class ReviewFixes(unittest.TestCase):
         out = H.write(m, {"ifmap": {"wan1": {"port": "GigabitEthernet1/0/0"}, "lan": {"port": "GigabitEthernet1/0/1"}}})
         self.assertNotIn("nat server all_ports", combined(out))
         self.assertEqual({r["name"]: r["status"] for r in out["ledger"] if r["kind"] == "nat"}["all_ports"], "manual")
+
+
+class SweepFindings(unittest.TestCase):
+    """Real-world sweep (fixtures/huawei/extra)."""
+    def read(self, name):
+        return H.read(text(os.path.join(FIX, "extra", name)))
+
+    def test_route_based_ipsec_is_read(self):
+        import fortigate_ir
+        m = self.read("hwcloud-bgp-tunnel.cfg")
+        v = {x["name"]: x for x in m["vpns"]}
+        self.assertEqual(sorted(v), ["Tunnel100", "Tunnel200"])           # named after its tunnel, as FortiGate does
+        self.assertEqual((v["Tunnel100"]["interface"], v["Tunnel100"]["peer"], v["Tunnel100"]["dh"], v["Tunnel100"]["pfs"],
+                          v["Tunnel100"]["local"], v["Tunnel100"]["life2"]),
+                         ("GigabitEthernet1/0/1", "1.1.1.2", ["15"], "15", ["0.0.0.0/0"], 3600))
+        self.assertEqual({i["name"]: i["parent"] for i in m["interfaces"] if i["kind"] == "tunnel"},
+                         {"Tunnel100": "GigabitEthernet1/0/1", "Tunnel200": "GigabitEthernet1/0/1"})
+        out = fortigate_ir.write(m, {"ifmap": ports_for(m)})
+        self.assertEqual(out["stats"].get("vpns"), 2)
+        s = H.write(m, {"ifmap": ident(m)})                                 # any/any is never a policy-based ACL
+        self.assertNotIn("ipsec policy", s["files"][0]["content"])
+        self.assertTrue([n for n in s["notes"] if "route-based tunnel" in n["msg"]])
+
+    def test_apply_policy_easy_ip_and_trunkport(self):
+        m = self.read("hwcloud-v5-ipsec-policy-ikev2.cfg")
+        self.assertEqual(m["vpns"][0]["interface"], "GigabitEthernet1/0/1")   # 'ipsec apply policy X'
+        n = {x["name"]: x for x in m["nat"]}
+        self.assertEqual((n["Snat_Internet"]["kind"], n["Snat_Internet"]["trans_src"]), ("snat", "interface"))
+        m = self.read("ensp-fw-ethtrunk-natpool.cfg")
+        t = next(i for i in m["interfaces"] if i["name"] == "Eth-Trunk1")
+        self.assertEqual(t["members"], ["GigabitEthernet1/0/0", "GigabitEthernet1/0/3"])
+        self.assertEqual(H._trunkports(["trunkport", "GigabitEthernet1/0/0", "to", "1/0/2"]),
+                         ["GigabitEthernet1/0/0", "GigabitEthernet1/0/1", "GigabitEthernet1/0/2"])
+
+    def test_nat_server_global_address_on_subnet_rule(self):
+        import paloalto
+        m = self.read("ensp-fw-ethtrunk-natpool.cfg")
+        r = {x["name"]: x for x in m["rules"]}
+        self.assertIn("h_109.1.1.15", r["untrust-dmz"]["dst"])             # 10.106.1.0/24 holds the inside host
+        ifm = {"GigabitEthernet1/0/1": {"port": "ethernet1/1", "zone": "untrust"},
+               "GigabitEthernet1/0/2": {"port": "ethernet1/2", "zone": "dmz"}, "Eth-Trunk1": {"port": "ae1", "zone": "trust"}}
+        pub = lambda mm: [n for n in paloalto.write(mm, {"ifmap": ifm})["notes"] if "its public address" in n["msg"]]
+        self.assertFalse(pub(m))
+        for x in m["rules"]:
+            x["dst"] = [d for d in x["dst"] if d != "h_109.1.1.15"]
+        self.assertTrue(pub(m))                                           # PAN-OS: no rule reaches the forward: said
 
 
 if __name__ == "__main__":

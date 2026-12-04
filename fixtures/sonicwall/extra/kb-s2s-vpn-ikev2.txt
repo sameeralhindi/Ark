@@ -1,0 +1,40 @@
+configure
+address-object ipv4 "NSA 4500 LAN" network 172.27.24.0 /24 zone VPN
+address-object ipv4 "NSA 220 LAN" network 10.10.10.0 /24 zone VPN
+address-object ipv4 "X0 Subnet" network 192.168.168.0 /24 zone LAN
+commit
+vpn policy site-to-site "To Remote Site"
+  enable
+  gateway primary 192.168.170.51
+  auth-method shared-secret
+  shared-secret "PLACEHOLDER-NOT-A-SECRET"
+  exit
+  network local name "X0 Subnet"
+  network remote name "NSA 4500 LAN"
+  proposal ike authentication sha256
+  proposal ike dh-group 2
+  proposal ike encryption triple-des
+  proposal ike exchange ikev2
+  proposal ike lifetime 28800
+  keep-alive
+  management https ssh
+  bound-to zone WAN
+  commit
+  exit
+vpn policy site-to-site "To Central Site"
+  enable
+  gateway primary 192.168.170.31
+  auth-method shared-secret
+  shared-secret "PLACEHOLDER-NOT-A-SECRET"
+  exit
+  network local name "X0 Subnet"
+  network remote name "NSA 220 LAN"
+  proposal ike authentication sha256
+  proposal ike dh-group 2
+  proposal ike encryption triple-des
+  proposal ike exchange main
+  proposal ike lifetime 28800
+  management https ssh
+  bound-to zone WAN
+  commit
+  exit

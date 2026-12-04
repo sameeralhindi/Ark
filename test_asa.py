@@ -5,7 +5,15 @@ import asa, model
 from model import ANY
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FIX = sorted(glob.glob(os.path.join(HERE, "fixtures", "asa", "*.cfg")))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
+
+
+FIX = fixture_files("asa", "*.cfg")
 
 SYN = r""": Saved
 : Hardware:   ASA5516, 8192 MB RAM
@@ -322,8 +330,7 @@ class Detect(unittest.TestCase):
     def test_other_vendors_rejected(self):
         self.assertFalse(asa.detect("#config-version=FG100E-7.0.12\nconfig system global\nend\n"))
         self.assertFalse(asa.detect("<?xml version='1.0'?><Configuration></Configuration>"))
-        for f in glob.glob(os.path.join(HERE, "fixtures", "fortigate", "*")) + \
-                glob.glob(os.path.join(HERE, "fixtures", "sophos", "*")):
+        for f in fixture_files("fortigate") + fixture_files("sophos"):
             self.assertFalse(asa.detect(rd(f)), f)
 
 
@@ -1893,6 +1900,17 @@ class ReviewRound2(unittest.TestCase):
         self.assertEqual(report._hit({"S@inside:1": 500, "S:1": 7}, "S@inside:1"), "500 (ACL total)")
         self.assertEqual(report._hit({"S@inside:1": 500, "S:1": 7}, "S:1"), 7)
         self.assertEqual(support.model_counts(asa.read(fix("asa98-dc-synthetic.cfg")))["IPsec site-to-site"], 1)
+
+
+class SweepFindings(unittest.TestCase):
+    def test_fragment_nameifs_get_stub_interfaces(self):
+        m = asa.read(rd(os.path.join(HERE, "fixtures", "asa", "asa-batfish-nat-object-mixed.cfg")))
+        self.assertEqual([(i["name"], i["kind"], i["ip"]) for i in m["interfaces"]],
+                         [("outside", "other", ""), ("inside", "other", "")])
+        self.assertTrue([x for x in msgs(m, "info") if "partial config" in x])
+        ifm = {"outside": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0},
+               "inside": {"port": "GigabitEthernet0/1", "nameif": "inside", "level": 100}}
+        self.assertGreater(asa.write(m, {"ifmap": ifm})["stats"].get("nat", 0), 0)      # mappable, so written
 
 
 if __name__ == "__main__":

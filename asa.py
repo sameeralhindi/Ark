@@ -377,7 +377,7 @@ class _Reader:
         m = self.m
         for p in (self.pass_header, self.pass_interfaces, self.pass_objects, self.pass_routes, self.pass_acls,
                   self.pass_lost, self.pass_nat, self.link_dnat, self.pass_inline, self.pass_vpn, self.pass_misc,
-                  self.pass_ledger):
+                  self.pass_stub_ifs, self.pass_ledger):
             try:
                 p()
             except Exception as e:                                   # one odd block must not cost the whole file
@@ -1756,6 +1756,17 @@ class _Reader:
         for k in ra:
             self.gone("", "VPN", "vpn", f"tunnel-group {k}", f"Remote-access tunnel-group {k} (AnyConnect/IPsec "
                       "client) is not converted.", "unsupported", action="Rebuild remote access on the target.")
+
+    def pass_stub_ifs(self):
+        """A config fragment (no interface blocks): each nameif that NAT, rules, routes or VPNs use gets a stub interface
+        with no address, so it can still be mapped."""
+        m, have = self.m, {i["name"] for i in self.m["interfaces"]}
+        used = [x for n in m["nat"] for x in (n["in_if"], n["out_if"])] + [x for r in m["rules"] for x in r["src_if"] + r["dst_if"]]             + [r["interface"] for r in m["routes"]] + [v.get("interface", "") for v in m["vpns"]]
+        stub = [x for x in dict.fromkeys(used) if x and x != ANY and x not in have]
+        m["interfaces"] += [iface(x, kind="other") for x in stub]
+        if stub:
+            self.n("info", "Interfaces", f"{', '.join(stub)}: used by NAT, rules, routes or VPNs, but this file has no "
+                                         "interface block for them (partial config); added with no address so they can be mapped.")
 
     def pass_misc(self):
         users = []

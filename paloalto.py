@@ -1611,10 +1611,29 @@ class _Writer:
             made.append(nn)
             out += self.nat_rule(nn, f, to, toi, s, d, sv, t, en, desc)
         self.add(lk, "converted" if en else "disabled", "" if en else "disabled in the source", target=", ".join(made))
+        if kind in ("dnat", "static") and self.vendor != "paloalto" and n["orig_dst"] not in ("interface", ANY) \
+                and not self.reached(n["orig_dst"], n["trans_dst"]):
+            self.say("warn", "nat", f"{tag}: no written security rule allows traffic to its public address {n['orig_dst']}; "
+                     "PAN-OS rules match the pre-NAT (public) address, so the forward passes nothing until one does.", lk,
+                     "partial", "Add a security rule with the public address as destination.")
         if len(made) > 1:
             self.add(lk, "changed", f"written as {len(made)} NAT rules ({', '.join(made)}): one per egress zone, port or "
                      "protocol", target=", ".join(made))
         return out
+
+    def reached(self, pub, real):
+        """True when a written allow rule towards the real server's zone matches public address `pub` (any, the object,
+        or a group or subnet holding it)."""
+        a, rz = self.A.get(pub) or {}, self.zone_by_ip(real)
+        for r in self.m["rules"]:
+            d, zd = self.done.get(str(r["id"])), self.zones_for(r["dst_if"])[0]
+            if not d or r["action"] != "accept" or rz and zd is not None and rz not in zd:
+                continue
+            leaves = {y for x in r["dst"] if x != ANY for y in model.flatten(x, self.agroups)}
+            if "any" in d["dst"] or set(self.aref(pub) or []) & set(d["dst"]) or pub in leaves or a.get("type") == "host" \
+                    and any(model.addr_contains(self.A[y], a["value"]) for y in leaves if y in self.A):
+                return True
+        return False
 
     def rule_nat(self, r):
         """FortiGate-style policy NAT (rule nat=True): PAN-OS keeps NAT in its own rulebase, so the rule gets a NAT rule

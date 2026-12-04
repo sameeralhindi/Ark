@@ -1,0 +1,8 @@
+configure
+address-object ipv4 "My Webserver Private" host 192.168.1.100 zone LAN
+address-object ipv4 "My Webserver Public" host 203.0.113.80 zone WAN
+service-object "Example Service Object" TCP 639 639
+nat-policy inbound X1 outbound X0 source any translated-source original destination name "My Webserver Public" translated-destination name "My Webserver Private" service name "Example Service Object" translated-service original
+nat-policy inbound X0 outbound X1 source name "My Webserver Private" translated-source name "My Webserver Public" destination any translated-destination original service name "HTTP" translated-service original
+access-rule from WAN to LAN action allow source address any service name "Example Service Object" destination address any schedule always-on
+commit

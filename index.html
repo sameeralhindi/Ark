@@ -201,7 +201,10 @@ const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source
   opts: null, decisions: {}, resolved: {}, vpnKeys: {}, force: false, dirty: false, autoZones: {}, mgmtUnlock: false,
   an: null, dupKeep: {}, mergeHist: [], sup: null, supKey: "", ruleF: ""};
 const PICK = {g: {}, a: {}, c: {}, d: {}, r: {}};   // ticked rows: g review gate, a rule analysis, c compare, d duplicates, r added routes
-const VL = {fortigate: "FortiGate", sophos: "Sophos Firewall", asa: "Cisco ASA"};
+const VL = {fortigate: "FortiGate", sophos: "Sophos Firewall", asa: "Cisco ASA", paloalto: "Palo Alto", huawei: "Huawei USG", sonicwall: "SonicWall"};
+const ZT = {sophos: 1, paloalto: 1, huawei: 1, sonicwall: 1};   // targets with a zone per mapped interface
+const ACCEPT = ".conf,.txt,.cfg,.xml,.tar,.exp,.zip,.log";
+const HINT = "FortiGate .conf &middot; Sophos .tar / Entities.xml &middot; ASA .txt / .cfg &middot; PAN-OS .xml / set &middot; Huawei .cfg / .zip &middot; SonicWall .exp / CLI";
 const cross = () => !(S.sum && S.srcVendor === "fortigate" && S.tgtVendor === "fortigate" && S.tgt && !S.tgt.generic);
 let VIEW = "home", TAB = "overview", SORT = {}, LAST = null;
 
@@ -304,16 +307,16 @@ function home() {
   later(() => { wireDrop("#dsrc", "source"); wireDrop("#dtgt", "target"); });
   const vbtn = v => `<button class="${S.tgtVendor === v ? "pri" : ""}" onclick="chooseVendor('${v}')">${VL[v]}</button>`;
   const fgfg = S.srcVendor === "fortigate" && S.tgtVendor === "fortigate";
-  return `<div class="row lead"><h1 style="margin:0">Firewall migration</h1><span class="tag n">FortiGate</span><span class="tag n">Sophos</span><span class="tag n">Cisco ASA</span><span class="mute small">any direction</span></div>
+  return `<div class="row lead"><h1 style="margin:0">Firewall migration</h1>${Object.values(VL).map(l => `<span class="tag n">${l}</span>`).join("")}<span class="mute small">any direction</span></div>
   <div class="grid2">
    <div class="card"><h3>1 &middot; Source firewall</h3>
     <div class="drop ${src ? "loaded" : ""}" id="dsrc" tabindex="0" role="button" aria-label="Load the old firewall's configuration">
-     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop source config</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml &middot; ASA show running-config .txt / .cfg</span>`}
+     ${s ? devCard(s, true) : m ? mDevCard(m) : `<b>${ic("up")} Drop source config</b><span class="mute small mono">${HINT}</span>`}
     </div>
     ${src ? `<div class="row" style="margin-top:10px"><button class="pri" onclick="go('summary')">Summary</button>${s ? `<button onclick="download('summary.xlsx')">${ic("dl")} Excel</button>` : ""}<span class="sp"></span><button class="sm" onclick="pickFile('source')">Replace</button></div>` : ""}
    </div>
    <div class="card"><h3>2 &middot; Target firewall</h3>
-    <div class="row" style="margin-bottom:10px">${vbtn("fortigate")}${vbtn("sophos")}${vbtn("asa")}</div>
+    <div class="row" style="margin-bottom:10px">${Object.keys(VL).map(vbtn).join("")}</div>
     <div class="drop ${t && !t.generic ? "loaded" : ""}" id="dtgt" tabindex="0" role="button" aria-label="Load a backup of the new firewall">
      ${t && !t.generic ? (S.tgtVendor === "fortigate" ? tgtCard(t) : gTgtCard(t)) : `<b>${ic("up")} Target backup <span class="mute small">(optional)</span></b><span class="mute small">real port names &middot; full restorable config for FGT &rarr; FGT</span>`}
     </div>
@@ -374,7 +377,7 @@ function wireDrop(sel, kind, fn) {
   d.ondragleave = () => d.classList.remove("over");
   d.ondrop = e => { e.preventDefault(); d.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) load(f); };
 }
-function pickFile(kind, fn) { const p = $("#pick"); p.value = ""; p.accept = ".conf,.txt,.cfg,.xml,.tar"; p.onchange = () => p.files[0] && (fn || (f => loadFile(f, kind)))(p.files[0]); p.click(); }
+function pickFile(kind, fn) { const p = $("#pick"); p.value = ""; p.accept = ACCEPT; p.onchange = () => p.files[0] && (fn || (f => loadFile(f, kind)))(p.files[0]); p.click(); }
 async function loadFile(f, kind) {
   if (f.size > 60 * 1024 * 1024) return toast("That file is bigger than 60 MB. Is it really a firewall config?", true);
   busy(true, "Reading " + f.name + "...");
@@ -990,12 +993,13 @@ async function loadMapInfo() {
     for (const r of S.minfo.rows) { const d = S.minfo.default[r.name]; if (d) S.ifmap[r.name] = Object.assign({}, d, saved[r.name] || {}); else if (saved[r.name]) S.ifmap[r.name] = saved[r.name]; }
     const mp = tports().find(p => isMgmt(p.name)), ms = S.minfo.rows.find(r => MGMT.test(r.name));   // source mgmt -> target mgmt by default
     if (mp && ms && !saved[ms.name] && !(S.ifmap[ms.name] || {}).port && !Object.values(S.ifmap).some(v => v.port === mp.name))
-      S.ifmap[ms.name] = Object.assign({port: "", zone: "LAN", nameif: "", level: 100}, S.ifmap[ms.name], {port: mp.name});
+      S.ifmap[ms.name] = Object.assign({port: "", zone: dz(), nameif: "", level: 100}, S.ifmap[ms.name], {port: mp.name});
     render();
   } catch (e) { toast(e.message, true); }
   busy(false);
 }
-function setIf(name, k, v) { S.ifmap[name] = Object.assign({port: "", zone: "LAN", nameif: "", level: 100}, S.ifmap[name] || {}, {[k]: v}); store(xkey(), S.ifmap); S.mig = null; }
+const dz = () => (S.minfo && S.minfo.zones[0]) || "LAN";   // first zone choice of the target (LAN / trust)
+function setIf(name, k, v) { S.ifmap[name] = Object.assign({port: "", zone: dz(), nameif: "", level: 100}, S.ifmap[name] || {}, {[k]: v}); store(xkey(), S.ifmap); S.mig = null; }
 function xmapView() {
   if (!S.minfo) { later(loadMapInfo); return `<div class="empty">Reading the interfaces...</div>`; }
   const info = S.minfo, tv = S.tgtVendor, sv = S.srcVendor;
@@ -1012,16 +1016,16 @@ function xmapView() {
   info.rows.forEach(r => { if (r.kind === "vlan" && r.parent && ports(r.name) && info.rows.some(p => p.name === r.parent) && !ports(r.parent)) hard.push(`VLAN ${r.name}: parent ${r.parent} unmapped`); });
   const usedPhys = info.rows.filter(r => r.used && r.kind === "physical").length;
   if (S.tgt && !S.tgt.generic && usedPhys > info.target.ports.length) soft.push([`${usedPhys} ports in use > ${info.target.ports.length} on target`, "Leave out the unused ones"]);
-  if (tv === "sophos") {
+  if (ZT[tv]) {
     const zm = {};
-    info.rows.forEach(r => { const m = S.ifmap[r.name]; if (m && m.port) (zm[m.zone || "LAN"] = zm[m.zone || "LAN"] || new Set()).add(r.zone || r.name); });
+    info.rows.forEach(r => { const m = S.ifmap[r.name], z = m && (m.zone || dz()); if (m && m.port) (zm[z] = zm[z] || new Set()).add(r.zone || r.name); });
     const many = Object.entries(zm).filter(([, s]) => s.size > 1);
     if (many.length) soft.push([`${many.length} zone${many.length > 1 ? "s" : ""} merge several sources`, many.map(([z, s]) => `${z} <- ${[...s].join(", ")}`).join("\n") + "\nCan reorder or hide rules: see Review > Rule analysis"]);
   }
   const body = rows.map(r => {
     const mm = S.ifmap[r.name] || {}, port = mm.port || "";
     const bad = port && taken[port] && taken[port].length > 1;
-    const extra = tv === "sophos" ? `<td><div class="dd" style="min-width:120px"><button data-n="${esc(r.name)}" onclick="zonePick(this)">${esc(mm.zone || "LAN")}</button></div>${S.autoZones[mm.zone] ? ` <span class="tag n" title="Created by Auto-create zones">auto</span>` : ""}</td>`
+    const extra = ZT[tv] ? `<td><div class="dd" style="min-width:120px"><button data-n="${esc(r.name)}" onclick="zonePick(this)">${esc(mm.zone || dz())}</button></div>${S.autoZones[mm.zone] ? ` <span class="tag n" title="Created by Auto-create zones">auto</span>` : ""}</td>`
       : tv === "asa" ? `<td><input style="width:110px" value="${esc(mm.nameif || "")}" aria-label="nameif" onchange="setIf(${jsq(r.name)},'nameif',this.value.trim());render()"></td>
           <td><input style="width:64px" type="number" min="0" max="100" value="${esc(mm.level ?? 100)}" aria-label="security level" onchange="setIf(${jsq(r.name)},'level',this.value === '' ? null : Math.max(0, Math.min(100, Math.round(+this.value) || 0)));render()"></td>` : "";
     return `<tr class="${r.enabled ? "" : "off"}"><td class="mono"><b>${esc(r.name)}</b>${r.port && r.port !== r.name ? `<div class="mute small">${esc(r.port)}</div>` : ""}</td><td>${esc(r.kind)}${r.vlan ? ` ${esc(r.vlan)}` : ""}</td>
@@ -1029,13 +1033,13 @@ function xmapView() {
       <td><div class="dd"><button class="pp ${port ? "" : "none"} ${bad ? "err" : ""}" data-n="${esc(r.name)}" onclick="portPick(this)">${port ? esc(port) : "leave out"}</button></div></td>${extra}
       <td>${bad ? `<span class="tag bad">used twice</span>` : !port && r.used ? `<span class="tag warn">in use: map it</span>` : ""}</td></tr>`;
   }).join("");
-  const head = tv === "sophos" ? "<th>Sophos zone</th>" : tv === "asa" ? "<th>nameif</th><th>Security level</th>" : "";
+  const head = ZT[tv] ? `<th>${esc(VL[tv])} zone</th>` : tv === "asa" ? "<th>nameif</th><th>Security level</th>" : "";
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Map the interfaces</h1><span class="tag n">${esc(VL[sv])} &rarr; ${esc(VL[tv])}${S.tgt && !S.tgt.generic ? " " + esc(S.tgt.model) : ""}</span><span class="sp"></span>
     <label class="small" style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" ${S.showAll ? "checked" : ""} onchange="S.showAll=this.checked;render()"> Show unused interfaces</label>${mgmtToggle()}
     ${tv === "sophos" ? `<button class="sm" title="Mapped interfaces still on the suggested zone get a zone named after their old zone, role or name; same-named zones are reused" onclick="autoZones()">Auto-create zones</button>` : ""}
     <button class="sm" title="ark-ifmap.txt: source -> target [zone=Z] [nameif=N] [level=L]" onclick="saveIfmap()">${ic("dl")} Export map</button><button class="sm" title="ark-ifmap.txt" onclick="loadIfmap()">${ic("up")} Import map</button>
     <button class="sm" onclick="resetIfmap()">Reset to suggestions</button></div>
-  <div class="help">Old interface &rarr; new port${tv === "sophos" ? " + zone" : tv === "asa" ? " + nameif / level" : ""}. Rules, NAT, routes and VPNs follow.${S.tgt && S.tgt.generic ? " Port names can be typed." : ""}</div>
+  <div class="help">Old interface &rarr; new port${ZT[tv] ? " + zone" : tv === "asa" ? " + nameif / level" : ""}. Rules, NAT, routes and VPNs follow.${S.tgt && S.tgt.generic ? " Port names can be typed." : ""}</div>
   ${checkLine(hard, soft)}
   ${missing.length ? `<div class="help warn">Unmapped but in use: ${missing.slice(0, 12).map(r => `<b class="mono">${esc(r.name)}</b>`).join(", ")}${missing.length > 12 ? " ..." : ""}.</div>` : ""}
   <div class="card" style="padding:0"><div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old interface</th><th>Type</th><th>Address</th><th>Old zone</th><th>Used by</th><th>New port</th>${head}<th></th></tr></thead><tbody>${body}</tbody></table></div></div>
@@ -1101,10 +1105,11 @@ function autoZones() {
   toast(n ? `${n} interfaces moved to their own zones` : "Nothing to change"); render();
 }
 function zonePick(btn) {
-  const n = btn.dataset.n, cur = (S.ifmap[n] || {}).zone || "LAN";
+  const n = btn.dataset.n, cur = (S.ifmap[n] || {}).zone || dz();
   const custom = [...new Set(Object.values(S.ifmap).map(x => x.zone).filter(z => z && !S.minfo.zones.includes(z)))];
-  const d = {LAN: "trusted inside networks", WAN: "internet links", DMZ: "published servers", VPN: "VPN tunnels", WiFi: "wireless"};
-  pickFrom(btn, S.minfo.zones.concat(custom).map(z => ({n: z, d: d[z] || "custom zone"})), cur, v => { setIf(n, "zone", v.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 60) || "LAN"); render(); }, true);
+  const d = {LAN: "trusted inside networks", WAN: "internet links", DMZ: "published servers", VPN: "VPN tunnels", WiFi: "wireless", WLAN: "wireless",
+    trust: "inside networks", untrust: "internet links", dmz: "published servers"};
+  pickFrom(btn, S.minfo.zones.concat(custom).map(z => ({n: z, d: d[z] || "custom zone"})), cur, v => { setIf(n, "zone", v.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 60) || dz()); render(); }, true);
 }
 async function runMigrate() {
   busy(true, "Converting...");
@@ -1125,6 +1130,9 @@ const HOWTO = {
   sophos: ["Back up the Sophos first", "Backup & firmware > Import export > Import the .tar", "Interfaces arrive disabled: review, then enable", "Check rule and NAT order, test traffic"],
   asa: ["Save running-config first (copy run flash:)", "conf t on console; paste the numbered files in order (README-load-order.txt)", "Check every line's output, show run, packet-tracer, then write mem"],
   fortigate: ["Back up the FortiGate first", "Paste the script in the CLI, section by section", "diagnose debug config-error-log read before any reboot"],
+  paloalto: ["Save a named config snapshot first", "set cli scripting-mode on; configure; paste the numbered files in order (no # lines)", "validate full, then commit", "Check zones, rule and NAT order, test traffic"],
+  huawei: ["Back up first: save backup.cfg", "system-view; paste the numbered files in order (README-load-order.txt)", "Check each line's output, display current-configuration, test traffic", "save: nothing survives a reboot before that"],
+  sonicwall: ["Export settings (.exp) first", "Strip the # lines; configure; paste the numbered files in order", "commit after each part; check the output", "Build VPN policies by hand, test traffic"],
 };
 function xexport() {
   const r = S.mig;
@@ -1214,7 +1222,7 @@ function optsCard() {
 }
 
 /* ---------- F6 mapping helpers (both map pages) ---------- */
-const MGMT = /^(mgmt\d*|management\d*(\/\d+)*|ha-?mgmt\d*)$/i;
+const MGMT = /^(mgmt\d*|management\d*(\/\d+)*|ha-?mgmt\d*|GigabitEthernet0\/0\/0)$/i;   // Huawei USG: GE0/0/0 is MGMT
 function tports() { return (cross() ? S.minfo && S.minfo.target.ports : S.tgt && S.tgt.ports) || []; }
 function isMgmt(n) { const p = tports().find(x => x.name === n); return !!(p && p.mgmt) || MGMT.test(n || ""); }
 const mgmtBlocked = (src, port) => !!port && isMgmt(port) && !S.mgmtUnlock && !MGMT.test(src);
@@ -1257,7 +1265,7 @@ function saveIfmap() {
   if (x) for (const r of S.minfo.rows) {
     const m = S.ifmap[r.name]; if (!m && !r.used) continue;
     const mm = m || {};
-    L.push(`${r.name} -> ${mm.port || "-"}${tv === "sophos" && mm.zone ? " zone=" + mm.zone : ""}${tv === "asa" ? (mm.nameif ? " nameif=" + mm.nameif : "") + (mm.level != null ? " level=" + mm.level : "") : ""}`);
+    L.push(`${r.name} -> ${mm.port || "-"}${ZT[tv] && mm.zone ? " zone=" + mm.zone : ""}${tv === "asa" ? (mm.nameif ? " nameif=" + mm.nameif : "") + (mm.level != null ? " level=" + mm.level : "") : ""}`);
   }
   else for (const k of fports()) L.push(`${k} -> ${S.map[k] || "-"}`);
   saveBlob("ark-ifmap.txt", L.join("\r\n") + "\r\n");
@@ -1439,7 +1447,7 @@ const CMP = {a: "", b: "", res: null, kind: "", st: ""};
 const ckey = x => x.kind + "\u0001" + sv(x.key);
 function compareView() {
   later(() => { wireDrop("#cma", "", f => cmpLoad(f, "a")); wireDrop("#cmb", "", f => cmpLoad(f, "b")); });
-  const slot = (s, l) => `<div class="card"><h3>${l}</h3><div class="drop ${CMP[s] ? "loaded" : ""}" id="cm${s}" tabindex="0" role="button" aria-label="${l}">${CMP[s] ? `<b class="mono">${esc(CMP[s])}</b><span class="mute small">click to replace</span>` : `<b>${ic("up")} Drop backup</b><span class="mute small mono">FortiGate .conf &middot; Sophos .tar / Entities.xml &middot; ASA .txt / .cfg</span>`}</div></div>`;
+  const slot = (s, l) => `<div class="card"><h3>${l}</h3><div class="drop ${CMP[s] ? "loaded" : ""}" id="cm${s}" tabindex="0" role="button" aria-label="${l}">${CMP[s] ? `<b class="mono">${esc(CMP[s])}</b><span class="mute small">click to replace</span>` : `<b>${ic("up")} Drop backup</b><span class="mute small mono">${HINT}</span>`}</div></div>`;
   const d = (CMP.res && CMP.res.diff) || [], T = {added: "ok", deleted: "bad", changed: "warn", moved: "n"};
   const cnt = (k, v) => d.filter(x => x[k] === v).length, kinds = [...new Set(d.map(x => x.kind))].sort();
   const rows = d.filter(x => (!CMP.kind || x.kind === CMP.kind) && (!CMP.st || x.status === CMP.st));
@@ -1482,22 +1490,22 @@ function sanitizeView() {
   const o = SAN.opts, r = SAN.res;
   later(() => wireSanDrop());
   const ck = (k, l, d) => `<label style="display:flex;gap:9px;align-items:flex-start;margin:7px 0;cursor:pointer"><input type="checkbox" ${o[k] ? "checked" : ""} onchange="SAN.opts.${k}=this.checked;store('sanOpts',SAN.opts)" style="margin-top:3px"><span><b>${l}</b><br><span class="mute small">${d}</span></span></label>`;
-  return `<div class="row" style="margin-bottom:6px"><h1 style="margin:0">Sanitize a configuration</h1><span class="tag n">FortiGate &middot; Cisco ASA &middot; Sophos</span></div>
+  return `<div class="row" style="margin-bottom:6px"><h1 style="margin:0">Sanitize a configuration</h1><span class="tag n">${Object.values(VL).join(" &middot; ")}</span></div>
   <p class="mute small lead">Original untouched &middot; nothing stored &middot; copy downloads to this PC</p>
   <div class="grid2"><div class="card"><h3>1 &middot; The file</h3>
     <div class="drop ${SAN.file ? "loaded" : ""}" id="dsan" tabindex="0" role="button" aria-label="Choose the file to sanitize">
-     ${SAN.file ? `<b>${esc(SAN.file.name)}</b><span class="mute small">${(SAN.file.size / 1024).toFixed(0)} KB &middot; click to choose another</span>` : `<b>${ic("up")} Drop a config here</b><span class="mute small">FortiGate backup (.conf), Cisco ASA running-config (.txt / .cfg), Sophos export (.tar or Entities.xml)</span>`}</div>
+     ${SAN.file ? `<b>${esc(SAN.file.name)}</b><span class="mute small">${(SAN.file.size / 1024).toFixed(0)} KB &middot; click to choose another</span>` : `<b>${ic("up")} Drop a config here</b><span class="mute small">${HINT}</span>`}</div>
     <h3 style="margin-top:10px">2 &middot; Customer words</h3>
     <textarea id="sanw" rows="3" style="width:100%" placeholder="Customer name, site codes, domain words... one per line or comma separated" oninput="SAN.opts.words=this.value;store('sanOpts',SAN.opts)">${esc(o.words)}</textarea>
     <p class="mute small" style="margin:3px 0 0">&rarr; CUSTOMER (any case)</p></div>
    <div class="card"><h3>3 &middot; What to replace</h3>
-    <div class="help" style="margin-bottom:4px">Always removed: passwords/hashes, PSKs, certs/keys, SNMP communities, RADIUS/TACACS/routing keys</div>
+    <div class="help" style="margin-bottom:4px">Always removed: passwords/hashes, PSKs, certs/keys, SNMP communities, RADIUS/TACACS/routing keys; PAN-OS &lt;key&gt;/phash, Huawei cipher values, SonicWall .exp secrets (re-encoded)</div>
     ${ck("pub", "Scramble public IPs", "consistent; subnets stay subnets")}
     ${ck("priv", "Scramble private IPs", "10.x / 172.16-31.x / 192.168.x keep their range")}
     ${ck("names", "Replace hostname, users, e-mails, serials", "")}
     ${ck("comments", "Replace comments / descriptions", "")}
     <button class="pri" style="width:100%;margin-top:8px" ${SAN.file ? "" : "disabled"} onclick="runSanitize()">${ic("shield")} Make a safe copy</button></div></div>
-  ${r ? `<div class="card"><div class="row"><h2 style="margin:0">Safe copy ready</h2><span class="tag ok">${esc(r.vendor === "asa" ? "Cisco ASA" : r.vendor === "sophos" ? "Sophos Firewall" : "FortiGate")}</span><span class="sp"></span>
+  ${r ? `<div class="card"><div class="row"><h2 style="margin:0">Safe copy ready</h2><span class="tag ok">${esc(VL[r.vendor] || r.vendor)}</span><span class="sp"></span>
      <button class="pri" onclick="saveSan()">${ic("dl")} Download ${esc(r.name)}</button></div>
     <div class="kpis" style="margin:12px 0">${[["secrets", "secrets removed"], ["certificates", "certificates / keys removed"], ["ips", "IP addresses scrambled"], ["names", "names replaced"], ["emails", "e-mail addresses"], ["comments", "comments replaced"], ["words", "customer words"], ["serials", "serial numbers"]]
       .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${r.stats[k] || 0}</b><span>${l}</span></div>`).join("")}</div>
@@ -1506,7 +1514,7 @@ function sanitizeView() {
 }
 function wireSanDrop() {
   const d = $("#dsan"); if (!d) return;
-  const pick = () => { const p = $("#pick"); p.value = ""; p.accept = ".conf,.txt,.cfg,.xml,.tar"; p.onchange = () => { if (p.files[0]) { SAN.file = p.files[0]; SAN.res = null; render(); } p.accept = ".conf,.txt,.cfg"; }; p.click(); };
+  const pick = () => { const p = $("#pick"); p.value = ""; p.accept = ACCEPT; p.onchange = () => { if (p.files[0]) { SAN.file = p.files[0]; SAN.res = null; render(); } p.accept = ".conf,.txt,.cfg"; }; p.click(); };
   d.onclick = pick; d.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } };
   d.ondragover = e => { e.preventDefault(); d.classList.add("over"); }; d.ondragleave = () => d.classList.remove("over");
   d.ondrop = e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) { SAN.file = f; SAN.res = null; render(); } };

@@ -181,7 +181,13 @@ CAVEAT = ("Findings come from the configuration alone. A rule can look redundant
           "intent. Check hit counts before deleting.")
 HOWTO = {"fortigate": "Run <span class=mono>diagnose debug config-error-log read</span> right after loading, before any reboot.",
          "sophos": "Check Log Viewer &gt; Admin for import errors right after the import.",
-         "asa": "Check <span class=mono>show running-config</span> and test flows with <span class=mono>packet-tracer</span>."}
+         "asa": "Check <span class=mono>show running-config</span> and test flows with <span class=mono>packet-tracer</span>.",
+         "paloalto": "Paste in configure mode after <span class=mono>set cli scripting-mode on</span>, then "
+                     "<span class=mono>validate full</span> and <span class=mono>commit</span>.",
+         "huawei": "Paste in <span class=mono>system-view</span>, check <span class=mono>display current-configuration</span>, "
+                   "then <span class=mono>save</span>: nothing survives a reboot before that.",
+         "sonicwall": "Remove the <span class=mono>#</span> review lines, paste in <span class=mono>configure</span> mode and "
+                      "<span class=mono>commit</span> each part; build VPN policies by hand."}
 
 
 def csv_text(head, rows):
@@ -246,7 +252,7 @@ def checklist(tgt, c):
     sec = [r for r in c.get("vpns") or [] if r["status"] not in ("present in file", "entered")] + (c.get("secrets") or [])
     if sec:
         items.append(f"Re-enter {len(sec)} secrets (table 'Secrets to re-enter').")
-    if tgt == "sophos" and c.get("ifmap"):
+    if (tgt == "sophos" or (c.get("options") or {}).get("iface_disabled")) and c.get("ifmap"):   # writers that honour it
         items.append("Interfaces were imported switched off: enable them one by one: " +
                      e(", ".join(sorted({v.get("port", "") for v in c["ifmap"].values() if v.get("port")}))) + ".")
     dis = [r["name"] for r in c.get("ledger") or [] if r["kind"] == "rule" and r["status"] == "disabled"]

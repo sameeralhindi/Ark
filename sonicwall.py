@@ -663,21 +663,28 @@ def _read_cli(m, text):
             elif cmd == "service-group" and len(t) > 1:
                 mem = [x[1] for _, x in sub if len(x) > 1 and x[0] in ("service-object", "service-group")]
                 m["svc_groups"].append({"name": t[1], "members": mem, "comment": ""})
-            elif cmd == "access-rule" and len(t) > 1 and t[1] == "ipv4":
+            elif cmd == "access-rule" and len(t) > 1 and t[1] != "ipv6":       # 'ipv4' is left out in SonicOS 6.5
                 rule_n += 1
-                _cli_rule(m, t, sub, ln, rule_n)
-            elif cmd == "nat-policy" and len(t) > 1 and t[1] == "ipv4":
+                _cli_rule(m, t if t[1] == "ipv4" else t[:1] + ["ipv4"] + t[1:], sub, ln, rule_n)
+            elif cmd == "nat-policy" and len(t) > 1 and t[1] != "ipv6":
                 nat_n += 1
-                _cli_nat(m, t, sub, nat_n)
-            elif cmd == "route-policy" and len(t) > 1 and t[1] == "ipv4":
-                o = _kw(t, 2, {})
-                for _, x in sub:
-                    _kw(x, 0, o)
-                val = lambda k: (lambda kv: "" if kv[0] in (None, "any", "default") or not isinstance(kv[1], str)
-                                 else kv[1])(o.get(k, (None, None)))
-                _route(m, o.get("name") or f"route-{ln}", val("source"), val("destination"), val("service"), val("gateway"),
-                       o.get("interface", ""), o.get("distance") or o.get("metric", ""), o.get("comment", ""))
-            elif cmd == "vpn" or (cmd == "policy" and "site-to-site" in t):
+                _cli_nat(m, t if t[1] == "ipv4" else t[:1] + ["ipv4"] + t[1:], sub, nat_n)
+            elif cmd == "route-policy" and len(t) > 1 and t[1] == "ipv4" or cmd == "routing" and \
+                    any(x[0] == "policy" for _, x in sub):
+                specs = [(ln, t[2:], [x for _, x in sub])] if cmd == "route-policy" else \
+                    [(k, x[2 if x[1:2] == ["ipv4"] else 1:], []) for k, x in sub if x[0] == "policy"]   # 6.5: routing / policy
+                for k, x in sub if cmd == "routing" else []:
+                    if x[0] != "policy":
+                        model.unparsed(m, k, " ".join(x), "routing: only route policies are read")
+                for k, head, more in specs:
+                    o = _kw(head, 0, {})
+                    for x in more:
+                        _kw(x, 0, o)
+                    val = lambda key: (lambda kv: "" if kv[0] in (None, "any", "default") or not isinstance(kv[1], str)
+                                       else kv[1])(o.get(key, (None, None)))
+                    _route(m, o.get("name") or f"route-{k}", val("source"), val("destination"), val("service"), val("gateway"),
+                           o.get("interface", ""), o.get("distance") or o.get("metric", ""), o.get("comment", ""))
+            elif cmd == "vpn" or (cmd == "policy" and ("site-to-site" in t or "tunnel-interface" in t)):
                 _cli_vpn(m, t, sub)
             elif cmd in ("administration", "firewall-name"):
                 pass
@@ -689,6 +696,12 @@ def _read_cli(m, text):
             model.unparsed(m, ln, " ".join(t), f"could not be read ({type(e).__name__})")
     if other:
         note(m, "info", "file", "CLI sections not converted: " + ", ".join(f"{k} ({v})" for k, v in sorted(other.items())) + ".")
+    for v in m["vpns"]:                                  # 'bound-to zone WAN': the zone's first interface in the file
+        z = v.pop("_zone", "")
+        if z:
+            v["interface"] = next((i["name"] for i in m["interfaces"] if i["zone"] == z), "")
+            v["comment"] = "; ".join(x for x in (v["comment"], f"bound to zone {z}" + (
+                "" if v["interface"] else " (no interface of that zone in the file)")) if x)
     have = _have(m)
     for r in m["rules"]:
         _rule_refs(m, r, r.pop("_why", []), {}, have)
@@ -853,10 +866,12 @@ def _cli_vpn(m, t, sub):
     lines = [t] + [x for _, x in sub]
     cur = None
     for x in lines:
-        if "site-to-site" in x:
-            n = x[x.index("site-to-site") + 1] if x.index("site-to-site") + 1 < len(x) else "vpn"
-            cur = {"name": n, "interface": "", "peer": "", "ike": 1, "p1": [], "p2": [], "dh": [], "local": [],
-                   "remote": [], "psk": False, "comment": "", "_p": {}}
+        kind = next((k for k in ("site-to-site", "tunnel-interface") if k in x), None)
+        if kind:                                         # tunnel-interface: route-based, its networks are any/any
+            n = x[x.index(kind) + 1] if x.index(kind) + 1 < len(x) else "vpn"
+            net = [] if kind == "site-to-site" else ["0.0.0.0/0"]
+            cur = {"name": n, "interface": "", "peer": "", "ike": 1, "p1": [], "p2": [], "dh": [], "local": list(net),
+                   "remote": list(net), "psk": False, "comment": "", "_p": {}}
             m["vpns"].append(cur)
         elif cur is None:
             continue
@@ -870,7 +885,7 @@ def _cli_vpn(m, t, sub):
             nm_ = x[-1] if x[-2] in ("name", "group") else ""
             cur["local" if x[1] == "local" else "remote"] = _nets(m, nm_)
         elif x[0] == "bound-to" and len(x) > 2:
-            cur["interface"] = x[2]
+            cur["interface" if x[1] != "zone" else "_zone"] = x[2]
         elif x == ["no", "enable"]:
             cur["comment"] = "disabled on the source"
     for v in m["vpns"]:
@@ -1096,7 +1111,8 @@ class _Writer:
         for r in self.rows.get(lk, []):
             if r["status"] not in ("converted", "skipped"):
                 warn = r["status"] in ("changed", "partial") or r["reason"] == "disabled in the source"
-                out.append(f"# {'Warning' if warn else 'Error'}: " + _txt(f"{lk[0]} {lk[1]}: {r['reason']}", 1000))
+                msg = re.sub(r"[\"\\?\x00-\x1f\x7f]", " ", f"{lk[0]} {lk[1]}: {r['reason']}")   # '#' kept: '#Port2' is a name
+                out.append(f"# {'Warning' if warn else 'Error'}: " + re.sub(r"\s+", " ", msg).strip()[:1000])
         return list(dict.fromkeys(out))
 
     def header(self, stats, err, warn):
@@ -1257,6 +1273,9 @@ class _Writer:
         """Zone for an address object: its own SonicOS zone when that exists on the target, else the zone of the mapped
         interface whose network holds it, else WAN for public and LAN for private addresses."""
         z = a.get("zone") or ""
+        moved = {self.zone_of[i["name"]] for i in self.m["interfaces"] if z and i.get("zone") == z and i["name"] in self.zone_of}
+        if len(moved) == 1:                              # the source zone's ports went to one target zone (renamed in the map)
+            return moved.pop()
         if z in BUILTIN_ZONES or z in self.new_zones:
             return z
         net = model.network_of(a)
@@ -1662,6 +1681,10 @@ class _Writer:
                      "disabled in the source", target=nm)
             if "IP\"" in line:
                 self.add(lk, "changed", "uses the SonicOS built-in address object '<port> IP' for the interface address")
+            if n.get("trans_port") and not (pr or n.get("orig_port")):
+                self.say("warn", "nat", f"{tag}: its port translation to {n['trans_port']} was left out: SonicOS "
+                         "translates a port only together with one original TCP/UDP service.", lk, "partial",
+                         "Set the service and translated service by hand.")
             if kind in ("dnat", "static"):
                 ref = self.aref(n["orig_dst"]) if n["orig_dst"] not in ("interface", ANY) else None
                 if ref and ref not in self.used_dst:

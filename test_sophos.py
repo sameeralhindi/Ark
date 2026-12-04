@@ -4,6 +4,12 @@ when asa.py / fortigate_ir.py and the files are present."""
 import glob, io, os, re, sys, tarfile, unittest
 import xml.etree.ElementTree as ET
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
 sys.path.insert(0, HERE)
 import model, sophos
 from model import ANY
@@ -86,10 +92,10 @@ class TestTables(unittest.TestCase):
 # =====================================================================================================================
 class TestRead(unittest.TestCase):
     def test_every_fixture_reads_and_validates(self):
-        files = sorted(glob.glob(os.path.join(FIX, "*.xml")))
-        self.assertEqual(len(files), 5)
+        files = fixture_files("sophos", "*.xml")
+        self.assertGreaterEqual(len(files), 9)
         for f in files:
-            m = sophos.read(fixture(os.path.basename(f)), f)
+            m = sophos.read(fixture(os.path.relpath(f, FIX)), f)
             self.assertFalse([n for n in m["notes"] if n["area"] == "file"], f)
             self.assertEqual(model.validate(m), [], f)
             self.assertEqual(m["vendor"], "sophos")
@@ -799,7 +805,7 @@ class TestEndToEnd(unittest.TestCase):
         return m, out, xml
 
     def test_sophos_round_trip(self):
-        for f in sorted(glob.glob(os.path.join(FIX, "*.xml"))):
+        for f in fixture_files("sophos", "*.xml"):
             m, out, xml = self.run_file(f, "sophos")
             back = sophos.read(xml)
             self.assertEqual(model.validate(back), [], f)
@@ -807,10 +813,10 @@ class TestEndToEnd(unittest.TestCase):
     def test_other_vendor_fixtures(self):
         import migrate
         done = 0
-        for vendor, pat in (("asa", "asa/*"), ("fortigate", "fortigate/*")):
+        for vendor in ("asa", "fortigate"):
             if migrate.module(vendor) is None:
                 continue
-            for f in sorted(glob.glob(os.path.join(HERE, "fixtures", pat))):
+            for f in fixture_files(vendor):
                 with self.subTest(f=f):
                     self.run_file(f, vendor)
                     done += 1
@@ -1048,6 +1054,19 @@ class ReviewFixes(unittest.TestCase):
         r = migrate.run(fortigate_ir.read(FGT_REVIEW), "sophos", REVIEW_MAP, {}, decisions={"7": "skip"})
         led = {(x["kind"], x["name"]): x for x in r["ledger"]}
         self.assertEqual(led[("service", "SCTP1")]["reason"], "not referenced: only used by rule 7, which is not carried")
+
+
+class SweepFindings(unittest.TestCase):
+    def test_unmapped_tunnel_interface_uses_the_vpn_zone(self):
+        import fortigate_ir
+        with open(os.path.join(HERE, "fixtures", "fortigate", "extra", "lab-enterprise-hq-full.conf"), encoding="utf-8") as f:
+            m = fortigate_ir.read(f.read())
+        rid = next(r["id"] for r in m["rules"] if r["src_if"] == ["ssl.root"])
+        ifmap = {i["name"]: {"port": f"Port{k}", "zone": "LAN"} for k, i in enumerate(
+            [i for i in m["interfaces"] if i["kind"] == "physical"], 1)}
+        out, xml = write(m, ifmap)
+        self.assertTrue([n for n in out["notes"] if "tunnel interface ssl.root use the Sophos VPN zone" in n["msg"]])
+        self.assertFalse([x for x in out["ledger"] if x["kind"] == "rule" and x["name"] == str(rid) and "ssl.root" in x["reason"]])
 
 
 if __name__ == "__main__":

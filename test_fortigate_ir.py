@@ -5,6 +5,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fgt, model, fortigate_ir as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fixture_files(vendor, pat="*"):
+    """Fixture files of one vendor, extra/ included (folders and .md notes left out)."""
+    return sorted(f for f in glob.glob(os.path.join(HERE, "fixtures", vendor, "**", pat), recursive=True)
+                  if os.path.isfile(f) and not f.endswith(".md"))
+
 FIX = os.path.join(HERE, "fixtures", "fortigate")
 SAMPLES = glob.glob(os.path.join(HERE, "samples", "*.conf"))
 
@@ -76,7 +83,7 @@ def renumber(text):
 # ---- reading ----------------------------------------------------------------------------------------------
 class ReadFixtures(unittest.TestCase):
     def test_every_fixture_reads_clean(self):
-        for f in sorted(glob.glob(os.path.join(FIX, "*.conf"))):
+        for f in fixture_files("fortigate", "*.conf"):
             with open(f, encoding="utf-8") as fh:
                 t = fh.read()
             self.assertTrue(F.detect(t), f)
@@ -336,7 +343,7 @@ end
 
     def test_detect(self):
         self.assertTrue(F.detect(self.HEAD))
-        for f in glob.glob(os.path.join(HERE, "fixtures", "asa", "*")) + glob.glob(os.path.join(HERE, "fixtures", "sophos", "*")):
+        for f in fixture_files("asa") + fixture_files("sophos"):
             with open(f, encoding="utf-8", errors="replace") as fh:
                 self.assertFalse(F.detect(fh.read()), f)
 
@@ -350,8 +357,8 @@ def mk(**kw):
 
 class WriteFixtures(unittest.TestCase):
     def test_closed_world_every_fixture(self):
-        for f in sorted(glob.glob(os.path.join(FIX, "*.conf"))):
-            m = load(os.path.basename(f))
+        for f in fixture_files("fortigate", "*.conf"):
+            m = load(os.path.relpath(f, FIX))
             ifmap = ident(m, skip=())
             out = F.write(m, {"ifmap": ifmap})
             self.assertEqual(out["files"][0]["kind"], "script")
@@ -1056,6 +1063,57 @@ class ReviewFixes2(unittest.TestCase):
         self.assertIn('edit "NEWHOST1"', r["files"][0]["content"])
         self.assertFalse(re.search(r"^# (Error|Warning):", r["files"][0]["content"], re.M))
         self.assertEqual({x["status"] for x in r["ledger"] if x["kind"] == "interface"}, {"skipped"})
+
+
+class SweepFindings(unittest.TestCase):
+    """Real-world sweep (fixtures/fortigate/extra)."""
+    def test_port_zero_and_single_host_range(self):
+        m = load(os.path.join("extra", "fwf60d-old-full.conf"))
+        s = {x["name"]: x for x in m["services"]}
+        self.assertEqual((s["DHCP"]["proto"], s["DHCP"]["dst"]), ("udp", [[67, 68]]))     # 'tcp-portrange 0': no TCP half
+        self.assertFalse({"DHCP-tcp", "DHCP6-tcp", "IKE-tcp", "ALL_UDP-tcp", "QUAKE-tcp", "RAUDIO-tcp"} & set(s))
+        self.assertFalse([x for x in m["services"] if [0, 0] in x["dst"]])
+        n = {x["name"]: x for x in m["nat"]}
+        self.assertEqual(n["VIP-ADparaRedtrust"]["trans_dst"], "10.120.1.10")             # mappedip "a-a" is one host
+
+    def test_phase1_interface_is_a_tunnel_interface(self):
+        m = load(os.path.join("extra", "lab-htl-fav1.conf"))                  # no 'system interface' entry for it
+        t = {i["name"]: i for i in m["interfaces"] if i["kind"] == "tunnel"}
+        self.assertEqual(t["RAS_for_Praun"]["parent"], "Dorf_VPN_GW_LB")
+        r = next(x for x in m["rules"] if x["name"] == "VPN_RAS_for_Praun_remote")
+        self.assertEqual((r["src_if"], r["enabled"], r.get("disabled_why")), (["RAS_for_Praun"], True, None))
+
+    def test_edit_0_entries_each_get_an_id(self):
+        route = """    edit 0
+        set dst 10.{k}.0.0 255.255.0.0
+        set gateway 10.0.0.9
+        set device port1
+    next
+"""
+        pol = """    edit 0
+        set name p{k}
+        set srcintf port1
+        set dstintf port1
+        set srcaddr all
+        set dstaddr all
+        set action accept
+        set schedule always
+        set service ALL
+    next
+"""
+        conf = """config system interface
+    edit port1
+        set ip 10.0.0.1 255.255.255.0
+    next
+end
+config router static
+""" + route.format(k=1) + route.format(k=2) + "end\nconfig firewall policy\n" + pol.format(k=1) + pol.format(k=2) + "end\n"
+        m = F.read(conf)
+        self.assertEqual([(r["id"], r["name"]) for r in m["rules"]], [("0", "p1"), ("1", "p2")])
+        self.assertEqual(len(m["routes"]), 2)
+        m = load("fgt74-vigil-demo.conf")
+        back = F.read(F.write(m, {"ifmap": ident(m)})["files"][0]["content"])     # Ark's own script reads back whole
+        self.assertEqual(len(back["rules"]), len(m["rules"]))
 
 
 @unittest.skipUnless(SAMPLES, "real samples not present")

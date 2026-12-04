@@ -1,7 +1,7 @@
 <p align="center"><img src="logo-readme.png" width="110" alt="Ark logo"></p>
 
 <h1 align="center">Ark</h1>
-<p align="center"><b>Firewall migration tool</b> &middot; FortiGate &harr; Sophos Firewall &middot; FortiGate &rarr; FortiGate (new model) &middot; Cisco ASA coming next</p>
+<p align="center"><b>Firewall migration tool</b> &middot; FortiGate &middot; Sophos Firewall &middot; Cisco ASA &middot; Palo Alto PAN-OS &middot; Huawei USG &middot; SonicWall, any direction &middot; FortiGate &rarr; FortiGate (new model)</p>
 
 Ark moves a firewall configuration to a new box: a newer FortiGate model, or across vendors between FortiGate and Sophos Firewall. It reads the old backup, lets you map interfaces to the new box, rewrites every rule, NAT, route and object that uses them, and gives you files to import or paste, with a review of everything that could not be carried exactly.
 
@@ -13,18 +13,18 @@ It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold 
 
 | Area | What Ark does |
 |---|---|
-| **Read** | FortiGate backups (`.conf`, any 6.x/7.x), Sophos Firewall exports (`.tar` or `Entities.xml`). Vendor is detected automatically. |
+| **Read** | FortiGate backups (`.conf`, any 6.x/7.x), Sophos Firewall exports (`.tar` or `Entities.xml`), Cisco ASA running-config, PAN-OS XML / `set` / brace output, Huawei USG `display current-configuration` (`.cfg` / `vrpcfg.zip`), SonicWall settings `.exp` or E-CLI text. Vendor is detected automatically. |
 | **Summary** | Interfaces, zones, SD-WAN, routes, DHCP, policies in match order, IPsec / SSL VPN, addresses, services, groups, VIPs, IP pools, security profiles, users, admins. Search, sort, right-click "where used", Excel export. |
 | **Support matrix** | Before converting: what carries over for this pair (supported / partial / manual / not supported) and how much of each is in *your* file. |
 | **Interface mapping** | Old interface &rarr; new port, Sophos zone or FortiGate zone. Every reference follows in one pass (swaps are safe). Management-port lock, auto-create zones, import/export mapping, hard checks before you continue. |
 | **Clean-up** | Duplicate object finder and merge (with undo), unreferenced objects, rule analysis: shadowed, redundant, disabled, expired, overlapping. |
 | **Options** | Carry over by section, discard unreferenced objects, keep rule names, interfaces imported off, NAT linked/safe, first policy id, fallback port. |
 | **Review gate** | Every "action required" item must be accepted or marked fixed before export (or export anyway, recorded in the report). Nothing is dropped silently: every object has a ledger row (converted / changed / partial / disabled / manual / unsupported / skipped). |
-| **Output** | FortiGate &rarr; FortiGate: full restorable config (file A / file B) + clean CLI scripts. Cross-vendor: Sophos import `.tar`, or FortiGate CLI as numbered section files with a load-order README. Rules that cannot be expressed are written **disabled**, tagged `name_#id` with the reason; `# Error:` / `# Warning:` marks sit right above the object they concern. |
+| **Output** | FortiGate &rarr; FortiGate: full restorable config (file A / file B) + clean CLI scripts. Cross-vendor: Sophos import `.tar`, or CLI as numbered section files with a load-order README (FortiGate, ASA, PAN-OS `set` commands, Huawei VRP, SonicWall E-CLI). Rules that cannot be expressed are written **disabled**, tagged `name_#id` with the reason; `# Error:` / `# Warning:` marks sit right above the object they concern. |
 | **VPN keys** | Worksheet for pre-shared keys (they cannot be carried encrypted). Typed keys go into the output only, never to disk or the report. |
 | **Compare** | Two backups of the same box: added / deleted / changed / moved, and export only the delta. |
 | **Reports** | Pre- and post-migration reports, `report.json`, ledger CSVs, rule-analysis Excel, and "download everything" as one zip. |
-| **Sanitize** | Safe copy of any FortiGate, Sophos or Cisco ASA config to share: secrets removed, IPs scrambled consistently, names, comments and your customer words replaced. |
+| **Sanitize** | Safe copy of any config Ark reads (all six vendors; SonicWall `.exp` is decoded, cleaned and re-encoded) to share: secrets removed, IPs scrambled consistently, names, comments and your customer words replaced. |
 
 ## Screens
 
@@ -65,6 +65,5 @@ Real customer backups go in `samples\` (ignored by git); tests use them when pre
 - Encrypted secrets: FortiGate &rarr; FortiGate copies them unchanged (they load when private-data-encryption is off). Across vendors they cannot be carried: re-enter them (the VPN key worksheet helps).
 - Security profiles, IPsec on Sophos, HA, dynamic routing and admin accounts are listed for manual work, not converted.
 - Multi-VDOM FortiGate backups convert through files A/B; CLI scripts cover single-VDOM.
-- Cisco ASA is built and tested but switched off until the next release.
 
 Created by Sameer Alhindi. Not affiliated with Fortinet, Sophos or Cisco; product names are trademarks of their owners.

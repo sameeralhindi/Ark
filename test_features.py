@@ -9,6 +9,17 @@ import analyze, migrate, model, names, support
 FIX = lambda *p: os.path.join(HERE, "fixtures", *p)
 
 
+def raw(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def fixtures(vendor, extra=True):
+    """Config files of one vendor's fixture folder (READMEs and source notes left out); extra: sub-folders too."""
+    return sorted(f for f in glob.glob(FIX(vendor, "**", "*") if extra else FIX(vendor, "*"), recursive=extra)
+                  if os.path.isfile(f) and not f.lower().endswith(".md"))
+
+
 def small():
     m = model.empty("fortigate", hostname="T")
     m["interfaces"] = [model.iface("port1", ip="10.0.0.1/24"), model.iface("port2", ip="192.0.2.1/24")]
@@ -176,31 +187,153 @@ class Support(unittest.TestCase):
         self.assertTrue(rows and all(r["count"] is None for r in rows))
         with self.assertRaises(ValueError):
             support.rows("asa", "bogus")
-        self.assertEqual(len(support.PAIRS), 9)
+        self.assertEqual(len(support.PAIRS), 36)                                   # every pair of the 6 vendors, X -> X too
+        self.assertEqual(set(support.PAIRS), {(s, t) for s in migrate.VENDORS for t in migrate.VENDORS})
+        self.assertEqual(set(support.VENDORS), set(migrate.VENDORS))
+        st = lambda s, t, f: next(x[1] for x in support.SUPPORT[(s, t)] if x[0] == f)
+        self.assertEqual(st("huawei", "sonicwall", "IPsec site-to-site"), support.M)          # SonicWall writes no IPsec
+        self.assertEqual(st("sonicwall", "paloalto", "Aggregates"), support.N)               # SonicWall reads no LAG
+        self.assertEqual(st("paloalto", "huawei", "Schedules"), support.M)                   # Huawei disables those rules
+        for (s, t), tab in support.SUPPORT.items():                                # a pair is never better than its reader
+            if (s, t) not in support._HAND:
+                for f, status, _ in tab:
+                    self.assertLessEqual(support._RANK[support._RD[f][support.VENDORS.index(s)][0]], support._RANK[status],
+                                         (s, t, f)) if (s, t, f) not in support._OVR else None
         c = support.asa_counts("router ospf 1\nntp server 192.0.2.1\ncrypto dynamic-map DYN 10 set ikev1 transform-set T\n"
                                "crypto dynamic-map DYN 10 set pfs\naaa-server R (inside) host 10.0.0.9\n")
         self.assertEqual((c["Dynamic routing (OSPF/BGP)"], c["NTP"], c["Dial-up VPN"], c["LDAP/RADIUS servers"], c["SNMP"]), (1, 1, 1, 1, 0))
 
     def test_supported_rows_are_backed_by_fixtures(self):
         """Every Supported cross-vendor row with a writer stat must be written from at least one fixture."""
-        files = {v: [(f, open(f, "rb").read()) for f in glob.glob(FIX(v, "*"))] for v in ("fortigate", "sophos", "asa")}
+        files = {v: [(f, raw(f)) for f in fixtures(v, extra=False)] for v in migrate.VENDORS}
         syn = FIX("sophos", "sfos-synthetic-full.xml")                         # same file, rule pointed at its group
-        files["sophos"].append((syn, open(syn, "rb").read().replace(b"<DestinationNetworks><Network>web-srv<",
+        files["sophos"].append((syn, raw(syn).replace(b"<DestinationNetworks><Network>web-srv<",
                                                                     b"<DestinationNetworks><Network>dmz-hosts<")))
         for src, tgt in [p for p in support.PAIRS if p != ("fortigate", "fortigate")]:
             stats = []
             for f, data in files[src]:
-                m = migrate.read(src, data if src == "sophos" else data.decode("utf-8", "replace"), f)
+                m = migrate.read(src, data if src in migrate.BYTES_IN else data.decode("utf-8", "replace"), f)
                 ports = [i["name"] for i in m["interfaces"] if i["kind"] == "physical"]
-                ifmap = {k: v for k, v in migrate.default_ifmap(m, tgt, ports).items()}
-                for i in m["interfaces"]:
-                    ifmap.setdefault(i["name"], {"port": i["name"], "zone": migrate.guess_zone(i)})
-                    ifmap[i["name"]]["port"] = ifmap[i["name"]]["port"] or i["name"]
+                if tgt in ("fortigate", "sophos", "asa"):                    # these writers take any port name
+                    ifmap = {k: v for k, v in migrate.default_ifmap(m, tgt, ports).items()}
+                    for i in m["interfaces"]:
+                        ifmap.setdefault(i["name"], {"port": i["name"], "zone": migrate.guess_zone(i)})
+                        ifmap[i["name"]]["port"] = ifmap[i["name"]]["port"] or i["name"]
+                else:                                                          # the new box's own port names
+                    ifmap = migrate.default_ifmap(m, tgt, [], suggest=True)
                 stats.append(migrate.run(m, tgt, ifmap, {"discard_unref": False})["stats"])
             for feat, status, _ in support.SUPPORT[(src, tgt)]:
                 key = support.STAT.get(feat, {}).get(tgt)
                 if status == support.S and key:
                     self.assertTrue(any(s.get(key) for s in stats), f"{src}->{tgt} {feat}: no fixture writes {key}")
+
+
+class Vendors(unittest.TestCase):
+    """PAN-OS, Huawei and SonicWall hooked into migrate (detect, ports, zones) and the shared 'objects unticked' rule."""
+    def test_detect_every_fixture(self):
+        import importlib, sanitize
+        for v in migrate.VENDORS:
+            files = fixtures(v)
+            self.assertTrue(files, v)
+            for f in files:
+                data = raw(f)
+                self.assertEqual(migrate.detect(data), v, f)                        # no vendor takes another's file
+                claim = [w for w in migrate.VENDORS if importlib.import_module(migrate.VENDORS[w][0]).detect(data)]
+                self.assertEqual(claim, [v], f)
+                self.assertEqual(sanitize.detect(data.decode("utf-8", "replace")), v, f)
+        self.assertEqual(migrate.detect("#\n sysname R1\n#\ninterface GigabitEthernet0/0/1\n ip address 10.0.0.1 24\n"), "")
+        self.assertEqual(migrate.detect(b"PK\x03\x04not a zip"), "")
+
+    def test_huawei_zip(self):
+        cfg = raw(FIX("huawei", "usg6650-synthetic-full.cfg"))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("vrpcfg.cfg", cfg)
+        self.assertEqual(migrate.detect(buf.getvalue()), "huawei")
+        self.assertIn("huawei", migrate.BYTES_IN)
+        a, b = migrate.read("huawei", buf.getvalue(), "z"), migrate.read("huawei", cfg, "c")
+        self.assertEqual((len(a["rules"]), len(a["addresses"])), (len(b["rules"]), len(b["addresses"])))
+        import sanitize
+        self.assertEqual(sanitize.cfg_from_zip(buf.getvalue()), cfg)
+
+    def test_suggested_ports(self):
+        m = model.empty("fortigate")
+        m["interfaces"] = [model.iface("port1", ip="10.0.0.1/24"), model.iface("mgmt", ip="192.168.1.99/24"),
+                           model.iface("wan1", ip="203.0.113.2/30", role="wan"), model.iface("dmz", ip="172.16.0.1/24"),
+                           model.iface("port9"), model.iface("port9.20", kind="vlan", vlan=20, parent="port9", ip="10.20.0.1/24"),
+                           model.iface("unused")]
+        want = {"sophos": ("Port2", "Port1"), "asa": ("GigabitEthernet0/0", "GigabitEthernet0/1"),
+                "paloalto": ("ethernet1/1", "ethernet1/2"), "huawei": ("GigabitEthernet1/0/0", "GigabitEthernet1/0/1"),
+                "sonicwall": ("X1", "X0")}
+        for tgt, (wan, lan) in want.items():
+            d = migrate.default_ifmap(m, tgt, migrate.DEFAULT_PORTS[tgt], suggest=True)
+            self.assertEqual((d["wan1"]["port"], d["port1"]["port"]), (wan, lan), tgt)
+            self.assertNotIn(d["dmz"]["port"], ("", wan, lan))                     # the others: next free ports in order
+            self.assertEqual(d["port9.20"]["port"], d["port9"]["port"] + ".20", tgt)   # VLAN follows its parent
+            self.assertEqual(d["mgmt"]["port"], "", tgt)                           # the UI maps mgmt to mgmt itself
+            self.assertNotIn("unused", d)
+            ports = [r["port"] for r in d.values() if r["port"]]
+            self.assertEqual(len(ports), len(set(ports)), tgt)
+            self.assertFalse(any(migrate.MGMT.match(p) for p in ports), tgt)
+        self.assertEqual(migrate.default_ifmap(m, "asa", [], suggest=True)["wan1"]["nameif"], "outside")
+        m["interfaces"].append(model.iface("port9.x", kind="vlan", parent="port9", ip="10.21.0.1/24"))   # untagged: no ".None"
+        self.assertEqual(migrate.default_ifmap(m, "sonicwall", [], suggest=True)["port9.x"]["port"], "")
+        self.assertEqual(migrate.default_ifmap(m, "paloalto", [])["wan1"]["port"], "")   # a loaded backup: same names only
+
+    def test_zones_for_targets(self):
+        hw = migrate.read("huawei", raw(FIX("huawei", "usg6650-synthetic-full.cfg")), "h")
+        z = {r["name"]: r["zone"] for r in migrate.interface_rows(hw)}
+        self.assertEqual(z["GigabitEthernet1/0/0"], "untrust")
+        sw = migrate.default_ifmap(hw, "sonicwall", migrate.DEFAULT_PORTS["sonicwall"], suggest=True)
+        self.assertEqual((sw["GigabitEthernet1/0/0"]["zone"], sw["GigabitEthernet1/0/0"]["port"]), ("WAN", "X1"))
+        self.assertEqual(migrate.default_ifmap(hw, "huawei", [])["GigabitEthernet1/0/0"]["zone"], "untrust")   # kept
+        pan = migrate.read("paloalto", raw(FIX("paloalto", "panos-synthetic-11.1.xml")), "p")
+        pz = {r["name"]: r["zone"] for r in migrate.interface_rows(pan)}
+        d = migrate.default_ifmap(pan, "paloalto", [])
+        self.assertTrue(all(d[n]["zone"] == pz[n] for n in d if pz.get(n)))      # PAN-OS keeps the zone names
+        self.assertEqual(migrate.default_ifmap(pan, "huawei", [])["ethernet1/1"]["zone"], "untrust")
+        self.assertEqual(migrate.default_ifmap(pan, "sophos", [])["ethernet1/1"]["zone"], "WAN")
+        self.assertEqual(migrate.ZONES["huawei"][0], "trust")
+
+    def test_objects_unticked_disable_rules_in_every_writer(self):
+        m = small()
+        m["services"][1]["dst"] = [[443, 443]]                                       # small() keeps one malformed range
+        m["rules"].append(model.rule(11, src_if=["port1"], dst_if=["port2"], action="accept"))   # any/any: stays on
+        before = copy.deepcopy(m)
+        for tgt in migrate.VENDORS:
+            ports = migrate.DEFAULT_PORTS[tgt]
+            ifmap = {"port1": {"port": ports[1], "zone": migrate.ZONES.get(tgt, ["LAN"])[0]},
+                     "port2": {"port": ports[2], "zone": migrate.ZONES.get(tgt, ["", "WAN"])[1]}}
+            keys, secs = migrate.live("fortigate", tgt, engine=False)
+            self.assertIn("objects", secs, tgt)
+            r = migrate.run(m, tgt, ifmap, {"skip_sections": ["objects"], "discard_unref": False})
+            led = {(x["kind"], x["name"]): x for x in r["ledger"]}
+            for rule in m["rules"]:
+                row = led[("rule", str(rule["id"]))]
+                uses = [x for x in rule["src"] + rule["dst"] + rule["services"] if x != "any"]
+                if uses and rule["enabled"]:
+                    self.assertEqual(row["status"], "disabled", (tgt, rule["id"]))
+                    self.assertTrue(row["reason"].startswith(migrate.SKIP_OBJ), (tgt, row))
+            self.assertNotEqual(led[("rule", "11")]["status"], "disabled", tgt)
+            self.assertTrue(any("objects unticked" in n["msg"] for n in r["notes"]), tgt)
+            self.assertFalse(any("features this target cannot express" in n["msg"] for n in r["notes"]), tgt)
+            for o in m["addresses"]:
+                self.assertIn(led[("address", o["name"])]["status"], ("skipped", "changed"), (tgt, o["name"]))
+        self.assertEqual(m, before)                                                # the source model is untouched
+        pm = migrate.prepare(m, migrate.options("fortigate", "paloalto", {"skip_sections": ["objects"]}, engine=False))
+        self.assertFalse([x for x in pm["rules"] if x["enabled"] and (x["dst"] != ["any"] or x["services"] != ["any"])])
+        out = migrate.run(m, "paloalto", {"port1": {"port": "ethernet1/2"}, "port2": {"port": "ethernet1/1"}},
+                          {"skip_sections": ["objects"]})["files"][0]["content"]
+        self.assertNotIn("set address h1 ", out)
+        self.assertRegex(out, r"rules \S+ disabled yes")
+
+    def test_report_howto(self):
+        import report
+        c = {"meta": {"src_vendor": "fortigate"}, "options": {"iface_disabled": True}, "ifmap": {"port1": {"port": "ethernet1/1"}}}
+        for tgt, word in (("paloalto", "commit"), ("huawei", "save"), ("sonicwall", "commit")):
+            items = report.checklist(tgt, c)
+            self.assertTrue(any(word in x for x in items), tgt)
+            self.assertTrue(any("switched off" in x for x in items), tgt)
 
 
 class Ledger(unittest.TestCase):
@@ -442,6 +575,36 @@ class Endpoints(unittest.TestCase):
 
     def setUp(self):
         self.ok("POST", "/api/clear", {})
+
+    def test_new_vendor_flow(self):
+        self.assertEqual(self.load("source", FIX("huawei", "usg6650-synthetic-full.cfg"))["vendor"], "huawei")
+        for v in ("paloalto", "huawei", "sonicwall"):
+            self.ok("POST", "/api/target-vendor", {"vendor": v})
+            info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+            self.assertEqual(info["zones"], migrate.ZONES[v])
+            ports = [r["port"] for r in info["default"].values() if r["port"]]   # no backup: the vendor's own port names
+            self.assertTrue(ports and len(ports) == len(set(ports)), v)
+            self.assertTrue({p.split(".")[0] for p in ports} <= {p["name"] for p in info["target"]["ports"]}, v)
+            self.assertTrue(any(r["count"] for r in json.loads(self.ok("GET", f"/api/support?src=huawei&tgt={v}"))["rows"]))
+            mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "opts": {}}))
+            self.assertTrue(mig["files"] and mig["ledger"], v)
+        self.assertIn("commit", self.ok("GET", "/api/download/report.html?kind=post").decode())   # SonicWall load steps
+        for name in ("a.cfg", "b.cfg"):
+            j = json.loads(self.ok("POST", "/api/compare", raw(FIX("huawei", "usg6650-synthetic-full.cfg")), raw=True,
+                                   headers={"X-Name": name, "X-Slot": name[0]}))
+        self.assertEqual(j["diff"], [])
+        j = json.loads(self.ok("POST", "/api/sanitize", raw(FIX("sonicwall", "ark-synthetic-sonicos7.exp")), raw=True,
+                               headers={"X-Name": "fw.exp"}))
+        self.assertEqual((j["vendor"], j["name"]), ("sonicwall", "fw (sanitized).exp"))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("vrpcfg.cfg", raw(FIX("huawei", "usg6600-ipsec-huaweicloud.cfg")))
+        j = json.loads(self.ok("POST", "/api/sanitize", buf.getvalue(), raw=True, headers={"X-Name": "vrpcfg.zip"}))
+        self.assertEqual((j["vendor"], j["name"]), ("huawei", "vrpcfg (sanitized).cfg"))
+        self.assertNotIn("PLACEHOLDER-NOT-A-REAL-KEY", j["text"])
+        st, out = self.call("POST", "/api/source", b"hello", raw=True, headers={"X-Name": "x.txt"})
+        self.assertEqual(st, 400)
+        self.assertIn(b"SonicWall", out)
 
     def test_cross_vendor_flow(self):
         src = (glob.glob(os.path.join(HERE, "samples", "Backup-*.conf")) or [FIX("fortigate", "fgt72-hq-vdom.conf")])[0]
