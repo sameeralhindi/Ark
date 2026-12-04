@@ -1,54 +1,70 @@
-<p align="center"><img src="logo-readme.png" width="96" alt=""></p>
+<p align="center"><img src="logo-readme.png" width="110" alt="Ark logo"></p>
 
-# Ark
+<h1 align="center">Ark</h1>
+<p align="center"><b>Firewall migration tool</b> &middot; FortiGate &harr; Sophos Firewall &middot; FortiGate &rarr; FortiGate (new model) &middot; Cisco ASA coming next</p>
 
-**Firewall migration tool.** (formerly Rewire) Moves a FortiGate backup to a new model (for example FortiGate 100E on FortiOS 7.0 to FortiGate 121G on 7.4) without FortiConverter.
+Ark moves a firewall configuration to a new box: a newer FortiGate model, or across vendors between FortiGate and Sophos Firewall. It reads the old backup, lets you map interfaces to the new box, rewrites every rule, NAT, route and object that uses them, and gives you files to import or paste, with a review of everything that could not be carried exactly.
 
-Runs on one Windows PC as `Ark.exe` (its own window and a tray icon). Backups hold passwords and keys, so Ark listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
+It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold passwords and keys, so Ark listens on `127.0.0.1` only, keeps files in memory, and never saves or sends them anywhere.
 
-## What it does
+![Home: source, target and the support matrix](docs/screenshots/01-home.png)
 
-1. **Summary of the old box.** Interfaces, zones, SD-WAN, static and policy routes, DHCP, firewall policies (in match order), IPsec and SSL VPN, addresses, services, groups, VIPs, IP pools, security profiles, users, admins and certificates. Every table can be searched, sorted, copied and exported to Excel. Right-click shows where an object is used.
-2. **Port mapping.** Each old physical port gets a new port (same names are filled in, unused ports can be left out). Every reference moves with it in one pass, so swaps are safe: policies, zones, SD-WAN members, static and policy routes, DHCP servers, VIPs, IP pools, IPsec, SSL VPN, HA heartbeat, VLAN parents, aggregates, hardware switches, NTP, DNS, syslog, dashboards and about 150 more fields. Only fields that hold interface names are touched (field list in `refs.py`), so an address object called `lan` or `set role lan` never changes.
-3. **Review.** Must-fix, check and note items: policies or routes that would lose their only port, ports placed in the new box's built-in switch, lock-out risks (admin access, trusted hosts), secrets, firmware changes, plus a list of every changed line.
-4. **Export.**
-   - **File A**: the full config for the new model. The header keeps the old FortiOS version, so the new box converts the syntax while it loads it, as it does on a firmware upgrade.
-   - **File B**: the same config already rewritten for the new box's FortiOS version.
-   - **CLI scripts**: section by section, in paste order, without `uuid` lines and without anything the new box already has. A "Prepare" section runs first and frees ports from the factory switch.
-   - **Migration report** (HTML, printable) and the Excel summary.
+## Features
 
-Hardware-only sections (`system npu`, `physical-switch`, `storage`, `log disk setting`) always come from the new box's own backup, and the new port's speed, media type and SNMP index win over the old port's.
+| Area | What Ark does |
+|---|---|
+| **Read** | FortiGate backups (`.conf`, any 6.x/7.x), Sophos Firewall exports (`.tar` or `Entities.xml`). Vendor is detected automatically. |
+| **Summary** | Interfaces, zones, SD-WAN, routes, DHCP, policies in match order, IPsec / SSL VPN, addresses, services, groups, VIPs, IP pools, security profiles, users, admins. Search, sort, right-click "where used", Excel export. |
+| **Support matrix** | Before converting: what carries over for this pair (supported / partial / manual / not supported) and how much of each is in *your* file. |
+| **Interface mapping** | Old interface &rarr; new port, Sophos zone or FortiGate zone. Every reference follows in one pass (swaps are safe). Management-port lock, auto-create zones, import/export mapping, hard checks before you continue. |
+| **Clean-up** | Duplicate object finder and merge (with undo), unreferenced objects, rule analysis: shadowed, redundant, disabled, expired, overlapping. |
+| **Options** | Carry over by section, discard unreferenced objects, keep rule names, interfaces imported off, NAT linked/safe, first policy id, fallback port. |
+| **Review gate** | Every "action required" item must be accepted or marked fixed before export (or export anyway, recorded in the report). Nothing is dropped silently: every object has a ledger row (converted / changed / partial / disabled / manual / unsupported / skipped). |
+| **Output** | FortiGate &rarr; FortiGate: full restorable config (file A / file B) + clean CLI scripts. Cross-vendor: Sophos import `.tar`, or FortiGate CLI as numbered section files with a load-order README. Rules that cannot be expressed are written **disabled**, tagged `name_#id` with the reason; `# Error:` / `# Warning:` marks sit right above the object they concern. |
+| **VPN keys** | Worksheet for pre-shared keys (they cannot be carried encrypted). Typed keys go into the output only, never to disk or the report. |
+| **Compare** | Two backups of the same box: added / deleted / changed / moved, and export only the delta. |
+| **Reports** | Pre- and post-migration reports, `report.json`, ledger CSVs, rule-analysis Excel, and "download everything" as one zip. |
+| **Sanitize** | Safe copy of any FortiGate, Sophos or Cisco ASA config to share: secrets removed, IPs scrambled consistently, names, comments and your customer words replaced. |
 
-FortiOS changes handled between versions include the `timezone` index becoming a name (7.4.2), `ssh-*-algo` moving to `system ssh-config` (7.4.4), `dlp-sensor` becoming `dlp-profile` (7.2), `log-invalid-packet` becoming `extended-log`, HA `upgrade-mode`, and SSL VPN tunnel mode removal (7.6.3). Any other `set` line that Fortinet's own schema says the new firmware dropped is removed and reported (`schema/fortios_schema.json`, generated from Fortinet's Ansible collection by `tools/make_schema.py`).
+## Screens
 
-## Sanitize (share a config safely)
+| | |
+|---|---|
+| ![Summary](docs/screenshots/02-summary.png) **Summary** of the old box | ![Policies](docs/screenshots/03-policies.png) **Policies** in match order |
+| ![Map](docs/screenshots/05-map.png) **Map interfaces** to ports and zones, with options | ![Review](docs/screenshots/06-review.png) **Review gate**, VPN keys and the ledger |
+| ![Rule analysis](docs/screenshots/07-rule-analysis.png) **Rule analysis** (shadowed, redundant...) | ![Export](docs/screenshots/08-export.png) **Export** files, reports and checklist |
+| ![Interfaces](docs/screenshots/04-interfaces.png) **Interfaces**, VLANs, zones and where each is used | ![Sanitize](docs/screenshots/09-sanitize.png) **Sanitize** a config before sharing |
 
-The shield button makes a copy of a FortiGate, Cisco ASA or Sophos config that is safe to send: passwords, hashes, pre-shared keys, certificates, keys and SNMP communities removed; IP addresses scrambled consistently (subnets stay subnets, private stays private, so the copy still converts the same way); hostname, user names, e-mails, serials, comments and any customer words you type replaced. Nothing is stored; the copy is only downloaded.
+Dark mode:
+
+![Dark mode](docs/screenshots/10-dark.png)
+
+Screenshots use public test configurations only (`fixtures/`), never customer data.
 
 ## Use
 
-1. On the old FortiGate: System > Configuration > Backup (unencrypted). Drop the file on the left.
-2. Back up the new FortiGate once (factory default or your baseline) and drop that file on the right.
-3. Map the ports, read the review, export.
-4. Restore file A (or paste the CLI sections). Then run `diagnose debug config-error-log read` **before any other reboot**: it lists every line the box rejected.
+1. **Source:** drop the old box's backup (FortiGate: System > Configuration > Backup, unencrypted; Sophos: Backup & firmware > Import export > Export).
+2. **Target:** pick the vendor. Optionally drop a backup of the new box for its real port names (needed for a full FortiGate &rarr; FortiGate config).
+3. **Map** interfaces, set options, **Review** and resolve, **Export**.
+4. **Load:** FortiGate: restore file A or paste the sections in order, then `diagnose debug config-error-log read` before any reboot. Sophos: Import the `.tar`; interfaces arrive switched off, enable them after review.
 
 ## Build and test
 
 ```
-python test_ark.py
+python test_ark.py & python test_features.py & python test_sophos.py & python test_fortigate_ir.py
 build.bat
 ```
 
-`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs the tests and writes `dist\Ark.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py` and open http://localhost:8920.
+`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs every test suite and writes `dist\Ark.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py 8929`, then http://localhost:8929. README screenshots: load a fixture, then `node tools/shots.mjs http://localhost:8929`.
 
-Real customer backups go in `samples\` (ignored by git); the tests use them when they are present.
+Real customer backups go in `samples\` (ignored by git); tests use them when present.
 
 ## Limits
 
-- A converted config is not supported by Fortinet. Test it on the new box before it goes into service.
-- Encrypted secrets are copied unchanged. They load on another FortiGate when private-data-encryption is off; test an admin login before moving cables.
-- Multi-VDOM backups are converted, but check each VDOM afterwards; the CLI script output covers single-VDOM backups.
-- Time zone names other than Riyadh (index 38) are best matches; Ark asks you to check them.
-- Fortinet to Sophos is planned next.
+- A converted config is not supported by Fortinet or Sophos. Test it on the new box before it goes into service.
+- Encrypted secrets: FortiGate &rarr; FortiGate copies them unchanged (they load when private-data-encryption is off). Across vendors they cannot be carried: re-enter them (the VPN key worksheet helps).
+- Security profiles, IPsec on Sophos, HA, dynamic routing and admin accounts are listed for manual work, not converted.
+- Multi-VDOM FortiGate backups convert through files A/B; CLI scripts cover single-VDOM.
+- Cisco ASA is built and tested but switched off until the next release.
 
-Created by Sameer Alhindi. Not affiliated with Fortinet; FortiGate and FortiOS are trademarks of Fortinet, Inc.
+Created by Sameer Alhindi. Not affiliated with Fortinet, Sophos or Cisco; product names are trademarks of their owners.
