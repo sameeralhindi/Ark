@@ -1142,7 +1142,7 @@ class TestIPsec(unittest.TestCase):
         self.assertEqual([e.findtext("Configuration/Name") for e in els(xml, "VPNIPSecConnection")], ["VPN_DC"])
         p = els(xml, "VPNProfile")[0]                                               # IKEv2 GCM: PRF as authentication
         self.assertEqual([p.findtext(f"Phase{k}/{w}Algorithm1") for k in (1, 2) for w in ("Encryption", "Authentication")],
-                         ["AES256GCM16", "SHA2_384", "AES256GCM16", ""])
+                         ["AES256GCM16", "SHA2_384", "AES256GCM16", "SHA2_256"])     # phase 2: API-mandatory, unused
         self.assertEqual((p.findtext("Phase1/SupportedDHGroups/DHGroup"), p.findtext("Phase2/PFSGroup")),
                          ("20(ecp384)", "20(ecp384)"))
 

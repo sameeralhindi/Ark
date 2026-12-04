@@ -16,12 +16,12 @@ Sophos-Migration-Utility-CLI templates (note 06/10), Avanet KB https://www.avane
 |---|---|---|
 | Phase 1/2 encryption | DES 3DES AES128 AES192 AES256 AES128GCM16 AES256GCM16 (max 3 pairs) | API enum; Avanet: 3 pairs per phase |
 | Authentication | MD5 SHA1 SHA2_256 SHA2_384 SHA2_512 | API enum |
-| GCM | phase 1 only with IKEv2, its PRF as authentication; phase 2 with empty authentication (note "check the profile") | Avanet: SFOS uses no hash with AES-GCM; API lists the field as mandatory (conflict, open) |
+| GCM | phase 1 only with IKEv2, its PRF as authentication; phase 2 with `SHA2_256` (ledger reason says it is unused) | API (v21, fetched 2026-12-05): Phase2 `AuthenticationAlgorithm1` mandatory, "Only 'MD5', 'SHA1', 'SHA2_256', 'SHA2_384', 'SHA2_512' are allowed" (no empty/None); Avanet: AES-GCM entries take no separate hash, so the value is not used. Was empty until 2026-12-05 (a likely 501). |
 | Aggressive mode | one pair per phase | Avanet |
 | DH / PFS | `14(DH2048)` style list; PFS a group or `None` (never `SameAsPhase1`: the API spells it two ways) | API enum |
 | Key life | 120-86400 s, clamped (noted); defaults 28800 / 3600 | API |
 | Connection | `SiteToSite`, `PresharedKey` (5-64 chars), `ActionOnVPNRestart RespondOnly`, `LocalSubnet` / `RemoteNetwork/Network` = IPHost names, name `[A-Za-z][A-Za-z0-9_]*` max 100 | API |
-| Status | `Inactive` | Sophos's own import tool writes Active/Inactive; the API page shows `Active/Deactive` (conflict, note 10; lab test open) |
+| Status | `Inactive` (kept) | API sample shows `<Status>Active/Deactive</Status>`, but Status is not in its parameter table; Sophos's own Migration Utility, which writes the same Entities.xml import Ark writes, uses `Inactive` (note 10). The tool's spelling is the better evidence for an import; lab test still open |
 | Key | typed on Review, else `CHANGE_ME_<hex>` with an Error mark, ledger partial | |
 
 Routes whose destination lies in a written tunnel's remote networks are not written (Sophos routes them itself).
@@ -36,7 +36,7 @@ https://www.sonicwall.com/support/knowledge-base/key-exchange-dh-groups-supporte
 
 | Item | Written | Evidence |
 |---|---|---|
-| Block | `gateway primary`, `auth-method shared-secret` / `shared-secret K` / `exit`, `network local|remote any|name X|group G`, `proposal ike exchange ikev2|main|aggressive`, `proposal ike encryption/authentication/dh-group/lifetime`, `proposal ipsec protocol esp/encryption/authentication/lifetime`, `no proposal ipsec perfect-forward-secrecy`, `bound-to interface X1`, `enable` / `no enable` | 7 E-CLI guide example + KB |
+| Block | `gateway primary`, `auth-method shared-secret` / `shared-secret K` / `exit`, `network local|remote any|name X|group G`, `proposal ike exchange ikev2|main|aggressive`, `proposal ike encryption/authentication/dh-group/lifetime`, `proposal ipsec protocol esp/encryption/authentication/lifetime`, `no proposal ipsec perfect-forward-secrecy`, `bound-to zone <zone of the WAN port>`, `enable` / `no enable` | 7 E-CLI guide example + KB |
 | One proposal per phase | first one SonicOS takes; others noted | GUI has one proposal per phase |
 | IKE encryption | des, triple-des, aes-128/192/256 (no GCM in IKE) | 7.1 guide; community tech tip: GCM is phase 2 only |
 | IPsec encryption | the same plus aes-gcm16-128/256 (no authentication line) | 7.1 guide (AESGCM16-128/192/256) |
@@ -46,8 +46,17 @@ https://www.sonicwall.com/support/knowledge-base/key-exchange-dh-groups-supporte
 
 Rules on a written tunnel's interface go to zone VPN; routes into a written tunnel are not written.
 
+`bound-to`: every policy-based site-to-site example binds to a zone: fixtures/sonicwall/sonicos7-cli-doc-examples.txt
+line 108 (SonicOS 7 E-CLI guide), KB 170505778475339 (fixtures/sonicwall/extra/kb-s2s-vpn-ikev2.txt lines 21, 38) and
+KB "How to Create a Site to Site VPN Policy using Certificates from the CLI"
+https://www.sonicwall.com/support/knowledge-base/how-to-create-a-site-to-site-vpn-policy-using-certificates-from-the-command-line-interface-cli/kA1VN0000000HVW0A2
+(`bound-to zone WAN`). `bound-to interface X1` appears only in the tunnel-interface (route-based) KB. Ark wrote the
+interface form until 2026-12-05; it now writes the zone of the mapped WAN port (WAN when unknown).
+
 ## Unverified (no SonicOS 7 CLI reference text was readable here; the PDF exceeds the fetch limit)
 - SHA-2 keywords: Ark writes `sha-256/-384/-512` (the 7 guide example spells `sha-1`; the 5.9 KB spells `sha256`).
 - `proposal ipsec perfect-forward-secrecy dh-group N` (only the `no` form is in the guide example).
 - `aes-gcm16-128|256` keyword spelling.
-- Sophos `Status Inactive` vs `Deactive`, empty phase-2 authentication with GCM: test on a lab unit.
+- Sophos `Status Inactive` vs `Deactive`, and phase-2 `AES*GCM16` + `SHA2_256` being accepted: test on a lab unit.
+- No SonicOS 7 CLI reference page confirms `bound-to zone` for 7.x itself (the examples are the 7 E-CLI guide and
+  KBs written for 5.9/6.x).

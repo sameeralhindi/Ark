@@ -652,7 +652,7 @@ class TestIPsec(unittest.TestCase):
         self.assertIn("typed key holds a space", msgs(out["notes"], "warn"))
         agg = txt.split("vpn policy site-to-site agg\n")[1].split("\n    exit\n")[0] + "\n    exit\n"
         for s in ("no enable", "proposal ike exchange aggressive", "proposal ike dh-group 14", "proposal ike lifetime 28800",
-                  'network remote group "agg remote"', "bound-to interface X1"):
+                  'network remote group "agg remote"', "bound-to zone WAN"):
             self.assertIn("    " + s + "\n", agg)
         self.assertRegex(txt, r"vpn policy site-to-site off\n    no enable\n")
         self.assertEqual(out["vpn_keys"], ["off"])

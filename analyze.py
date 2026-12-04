@@ -668,7 +668,9 @@ def rule_diff(src_model, out, ifmap=None, tgt_vendor=""):
     """Per source rule: the source's fields vs what the writer emitted, for a before/after table.
     out: the migrate.run() result (its ledger and renames); ifmap: the map that run used (None: interfaces as in the
     source); tgt_vendor: zone-based targets show the zone, ASA the nameif, others the port. 'after' is rebuilt from the
-    ledger, renames and ifmap, not read back from the files; None when the rule was not written.
+    ledger, renames and ifmap, not read back from the files; None when the rule was not written. after["also"]: further
+    names when one rule was written as several (FortiGate policy + its _nat policy). A source zone shows only its mapped
+    members (the writers drop the others), or "<zone> (not mapped)" when none is.
     -> [{"id", "before": {RULE_DIFF}, "after": {RULE_DIFF} | None, "changed": [fields], "status", "reason", "todo"}]"""
     import migrate                                       # lazy: migrate imports this module
     led = {x["name"]: x for x in out.get("ledger") or [] if x["kind"] == "rule"}
@@ -693,10 +695,11 @@ def rule_diff(src_model, out, ifmap=None, tgt_vendor=""):
             if x == ANY:
                 v = [ANY]
             elif x in zones and x not in ifm:            # a source zone: kept on FortiGate, its members' mapping elsewhere
-                v = [(rn.get("zone") or {}).get(x, x)] if tgt_vendor == "fortigate" else [port(y) for y in zones[x]]
+                mapped = [port(y) for y in zones[x] if (ifm.get(y) or {}).get("port")]   # writers drop unmapped members
+                v = [(rn.get("zone") or {}).get(x, x)] if tgt_vendor == "fortigate" else mapped or [f"{x} (not mapped)"]
             else:
                 v = [port(x)]
-            res += [y for y in v if y not in res]
+            res += [y for y in dict.fromkeys(v) if y not in res]
         return res
 
     rows = []
@@ -708,7 +711,8 @@ def rule_diff(src_model, out, ifmap=None, tgt_vendor=""):
                   "enabled": r.get("enabled", True)}
         after = None
         if lr and lr["status"] not in NOT_WRITTEN:
-            after = {"name": lr.get("target") or (rn.get("rule") or {}).get(r.get("name"), r.get("name") or ""),
+            names = (lr.get("target") or (rn.get("rule") or {}).get(r.get("name"), r.get("name") or "")).split(", ")
+            after = {"name": names[0], "also": names[1:],    # one rule written as several (FortiGate: policy + _nat)
                      "src_if": ifs(r["src_if"]), "dst_if": ifs(r["dst_if"]), "src": [addr(x) for x in r["src"]],
                      "dst": [addr(x) for x in r["dst"]], "services": [svc(x) for x in r["services"]],
                      "action": r["action"], "enabled": lr["status"] != "disabled" and r.get("enabled", True)}

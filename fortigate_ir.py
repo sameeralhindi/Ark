@@ -4,7 +4,8 @@ read(data, name="", opts=None) -> Model. One VDOM: opts["vdom"], else the first 
                  are noted, one ledger row each); m["vdom"] = the VDOM read (multi-VDOM backups only).
 vdoms(text)    -> [VDOM names] of a multi-VDOM backup in file order ([] for a single-VDOM file).
 parse_hitcounts(text) -> {policy id: hits} from 'diagnose firewall iprope show 100004 <ids>' (6.x one-line and
-                 7.x multi-line output), the GUI policy list CSV export or the REST monitor JSON (docs/research/hitcounts.md).
+                 7.x multi-line output), the GUI policy list CSV export or the REST monitor JSON (docs/research/hitcounts.md);
+                 parse_hitcounts(text, vdom) keeps only that VDOM's counts and refuses mixed VDOMs.
 write(m, opts) -> one CLI script to paste on a FortiOS 7.x unit (single VDOM).
 How FortiGate objects land in the model (see also model.py):
   VIP      -> an address named like the VIP holding the external IP (policies keep it as dst) plus a Nat whose orig_dst
@@ -772,7 +773,7 @@ def _note_left_out(m, T, S):
 HIT_ID, HIT_COL = ("id", "policy id", "policyid", "policy_id"), ("hit count", "hits", "hit_count", "hitcount")
 
 
-def parse_hitcounts(text):
+def parse_hitcounts(text, vdom=None):
     """FortiGate policy hit counts -> {policy id (str, as rule ids): hits}. Takes:
     'diagnose firewall iprope show 100004 <id> [<id> ...]': 6.x 'idx=2 pkts/bytes=... hit count:663' on one line, 7.x
       'idx:2' / 'pkts:...' / 'hit count:822 (per-day counts)' on separate lines (the hit count line is left out when it
@@ -780,52 +781,74 @@ def parse_hitcounts(text):
       on the echoed command line) are skipped;
     REST monitor JSON (/api/v2/monitor/firewall/policy: "results": [{"policyid", "hit_count", ...}]);
     GUI list export (Policy & Objects > Firewall Policy > Export > CSV) with an ID and a Hit Count column.
-    A policy with no count (an empty CSV cell) is left out, never read as 0."""
+    A policy with no count (an empty CSV cell) is left out, never read as 0.
+    vdom: the VDOM the rules come from. Policy ids repeat across VDOMs, so JSON objects (and CSV rows) that name
+    another VDOM ("vdom" key, as 'vdom=*' answers) are left out. ValueError when only other VDOMs are in the paste, or
+    when one policy id comes with two different counts (a paste of several VDOMs that names none): another VDOM's 0
+    must never stand for this one's."""
     if isinstance(text, bytes):
         text = text.decode("utf-8-sig", "replace")
-    t, out = str(text or "").lstrip("\ufeff").strip(), {}
+    t, got = str(text or "").lstrip("\ufeff").strip(), []       # [(vdom or "", policy id, hits)]
     if t[:1] in ("{", "["):
-        def walk(x):
+        def walk(x, vd):
             if isinstance(x, dict):
+                vd = x["vdom"] if isinstance(x.get("vdom"), str) else vd
                 if "policyid" in x and type(x.get("hit_count")) is int:
-                    out[str(x["policyid"])] = x["hit_count"]
+                    got.append((vd, str(x["policyid"]), x["hit_count"]))
                 for v in x.values():
-                    walk(v)
+                    walk(v, vd)
             elif isinstance(x, list):
                 for v in x:
-                    walk(v)
+                    walk(v, vd)
         try:
-            walk(json.loads(t))
-            return out
+            walk(json.loads(t), "")
         except ValueError:
-            pass
-    if re.search(r"\bidx[=:]\s*\d", t):
-        grp, cur = 100004, None
+            got = []
+    elif re.search(r"\bidx[=:]\s*\d", t):
+        grp, blk = 100004, None
         for mm in re.finditer(r"iprope show\s+(\d+)|\bidx[=:]\s*(\d+)|\bpkts[/:]|hit count:\s*(\d+)", t):
             if mm[1] is not None:
-                grp, cur = int(mm[1]), None
+                grp, blk = int(mm[1]), None
             elif mm[2] is not None:
-                cur = mm[2] if grp == 100004 else None
-            elif cur is None:
+                blk = None
+                if grp == 100004:
+                    blk = ["", mm[2], None]
+                    got.append(blk)
+            elif blk is None:
                 continue
             elif mm[3] is None:
-                out.setdefault(cur, 0)
+                blk[2] = 0 if blk[2] is None else blk[2]
             else:
-                out[cur] = int(mm[3])
-        return out
-    rows = list(csv.reader(io.StringIO(t)))
-    for i, row in enumerate(rows):
-        h = [c.strip().lower() for c in row]
-        ic = next((h.index(k) for k in HIT_ID if k in h), None)
-        hc = next((h.index(k) for k in HIT_COL if k in h), None)
-        if ic is None or hc is None:
-            continue
-        for r in rows[i + 1:]:
-            if len(r) > max(ic, hc):
-                pid, hits = r[ic].strip(), re.sub(r"[,\s]", "", r[hc])
-                if pid.isdigit() and hits.isdigit():
-                    out[pid] = int(hits)
-        break
+                blk[2] = int(mm[3])
+        got = [tuple(b) for b in got if b[2] is not None]
+    else:
+        rows = list(csv.reader(io.StringIO(t)))
+        for i, row in enumerate(rows):
+            h = [c.strip().lower() for c in row]
+            ic = next((h.index(k) for k in HIT_ID if k in h), None)
+            hc = next((h.index(k) for k in HIT_COL if k in h), None)
+            vc = next((h.index(k) for k in ("vdom", "virtual domain") if k in h), None)
+            if ic is None or hc is None:
+                continue
+            for r in rows[i + 1:]:
+                if len(r) > max(ic, hc):
+                    pid, hits = r[ic].strip(), re.sub(r"[,\s]", "", r[hc])
+                    if pid.isdigit() and hits.isdigit():
+                        got.append((r[vc].strip() if vc is not None and len(r) > vc else "", pid, int(hits)))
+            break
+    vds = {vd for vd, _, _ in got if vd}
+    if vdom is not None:
+        mine = [x for x in got if x[0] in ("", vdom)]
+        if got and not mine:
+            raise ValueError(f"The pasted hit counts are for VDOM {', '.join(sorted(vds))}, not {vdom}: paste the "
+                             f"counts of VDOM {vdom}.")
+        got = mine
+    out = {}
+    for vd, pid, n in got:
+        if out.setdefault(pid, n) != n:
+            raise ValueError(f"Policy {pid} has two different hit counts in the paste" +
+                             (f" (VDOMs {', '.join(sorted(vds))})" if len(vds) > 1 else " (several VDOMs?)") +
+                             ": paste the counts of one VDOM.")
     return out
 
 # ---- write ----------------------------------------------------------------------------------------------

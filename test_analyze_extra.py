@@ -107,7 +107,7 @@ class RuleDiff(unittest.TestCase):
         d = {x["id"]: x for x in analyze.rule_diff(diff_model(), OUT, IFMAP, "sophos")}
         a = d["1"]["after"]
         self.assertEqual((a["name"], a["src_if"], a["dst_if"], a["src"], a["dst"], a["services"]),
-                         ("web_1", ["LAN", "port3 (not mapped)"], ["WAN"], ["h1_2"], ["g1x"], ["s1_2"]))
+                         ("web_1", ["LAN"], ["WAN"], ["h1_2"], ["g1x"], ["s1_2"]))    # port3: no port, not written
         self.assertEqual(d["1"]["before"]["src"], ["h1"])
         self.assertEqual(d["1"]["changed"], ["name", "src_if", "dst_if", "src", "dst", "services"])
         self.assertEqual((d["2"]["after"], d["2"]["status"], d["2"]["changed"]), (None, "skipped", []))
@@ -118,10 +118,20 @@ class RuleDiff(unittest.TestCase):
         fgt = {x["id"]: x for x in analyze.rule_diff(diff_model(), OUT, IFMAP, "fortigate")}["1"]["after"]
         self.assertEqual((fgt["src_if"], fgt["dst_if"]), (["inside"], ["Port2"]))       # FortiGate keeps the zone
         asa = {x["id"]: x for x in analyze.rule_diff(diff_model(), OUT, IFMAP, "asa")}["1"]["after"]
-        self.assertEqual((asa["src_if"], asa["dst_if"]), (["inside", "port3 (not mapped)"], ["outside"]))
+        self.assertEqual((asa["src_if"], asa["dst_if"]), (["inside"], ["outside"]))
         raw = analyze.rule_diff(diff_model(), OUT)[0]["after"]
         self.assertEqual((raw["src_if"], raw["dst_if"]), (["inside"], ["port2"]))
         self.assertEqual(analyze.rule_diff(diff_model(), {})[0]["after"], None)          # no ledger row: not written
+
+    def test_zone_members_once_and_split_names(self):
+        both = dict(IFMAP, port3={"port": "Port3", "zone": "LAN"})                   # two members, one zone
+        a = analyze.rule_diff(diff_model(), OUT, both, "sophos")[0]["after"]
+        self.assertEqual(a["src_if"], ["LAN"])
+        none = dict(IFMAP, port1={"port": "", "zone": "LAN"})                        # no member mapped
+        self.assertEqual(analyze.rule_diff(diff_model(), OUT, none, "sophos")[0]["after"]["src_if"], ["inside (not mapped)"])
+        out = dict(OUT, ledger=[dict(OUT["ledger"][0], target="web_nat, web_1")])    # one rule, two FortiGate policies
+        a = analyze.rule_diff(diff_model(), out, IFMAP, "fortigate")[0]["after"]
+        self.assertEqual((a["name"], a["also"]), ("web_nat", ["web_1"]))
 
     def test_real_run(self):
         f = os.path.join(HERE, "fixtures", "sophos", "sfos-synthetic-full.xml")

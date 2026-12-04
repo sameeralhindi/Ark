@@ -1410,7 +1410,8 @@ class _Writer:
                  f"    proposal ipsec encryption {e2}"] + ([f"    proposal ipsec authentication {a2}"] if a2 else []) + \
                 [f"    proposal ipsec perfect-forward-secrecy dh-group {pfs}" if pfs else
                  "    no proposal ipsec perfect-forward-secrecy", f"    proposal ipsec lifetime {life[1]}",
-                 f"    bound-to interface {port}", "    exit"]
+                 # SonicOS E-CLI guide and KB site-to-site examples bind to the WAN port's zone, not to the port
+                 f"    bound-to zone {_q(self.zone_of.get(v.get('interface')) or 'WAN')}", "    exit"]
             if not key:
                 part.insert(0, "RANDOM shared secret written and the policy left disabled: enter the peer's key, then enable it")
             self.put("vpn", lines, lk, name)

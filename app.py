@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, batch, convert, errors, report, sanitize, migrate, model, support
 
 APP = "Ark"
-VERSION = "2026.12.05.01"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.05.02"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
@@ -369,7 +369,8 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("Hit counts are for a Cisco ASA, FortiGate or Palo Alto source.")
             m, aces = source_model(), {}
             mod = migrate.module(v)
-            got = mod.parse_hitcounts(decode(data), aces) if v == "asa" else mod.parse_hitcounts(decode(data))
+            got = mod.parse_hitcounts(decode(data), aces) if v == "asa" else \
+                mod.parse_hitcounts(decode(data), m.get("vdom") or "root") if v == "fortigate" else mod.parse_hitcounts(decode(data))
             if not got:
                 raise ValueError(f"No hit counts found: paste {HITS[v][0]}.")
             if not {hit_key(v, r) for r in m["rules"]} & set(got):   # another device: keep the counts loaded before
@@ -381,6 +382,8 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(data or b"{}")
             if not isinstance(body, dict) or not isinstance(body.get("text"), str) or not body["text"].strip():
                 raise ValueError("text: paste what the new firewall printed when the output was loaded.")
+            if len(body["text"]) > 2_000_000:              # parse runs under the lock: keep one paste bounded
+                raise ValueError("The pasted text is over 2 MB: paste the part with the errors.")
             v = str(body.get("vendor") or STATE["tgt_vendor"])
             if v not in errors.VENDORS:
                 raise ValueError("vendor must be one of " + ", ".join(errors.VENDORS) + ".")
@@ -400,8 +403,10 @@ class H(BaseHTTPRequestHandler):
             files = [(str(f.get("name") or "file")[:200], base64.b64decode(f["data"], validate=True)) for f in fs]
             z = batch.run(files, str(body.get("target") or ""), body.get("ifmap") or None, body.get("opts") or {})
             STATE["batch"] = z
-            rows = list(csv.DictReader(io.StringIO(zipfile.ZipFile(io.BytesIO(z)).read("summary.csv").decode("utf-8"))))
-            return self.send({"summary": rows, "size": len(z), "url": "/api/download/batch.zip"})
+            zf = zipfile.ZipFile(io.BytesIO(z))
+            rows = list(csv.DictReader(io.StringIO(zf.read("summary.csv").decode("utf-8"))))
+            unused = zf.read(batch.UNUSED).decode("utf-8").splitlines()[1:] if batch.UNUSED in zf.namelist() else []
+            return self.send({"summary": rows, "size": len(z), "url": "/api/download/batch.zip", "unused_map": unused})
         if u.path == "/api/merge-suggestions":        # rules that could be one (info only; nothing is merged)
             items, info = analyze.merge_suggestions(source_model(), budget=10)
             return self.send({"items": items, **info})
@@ -515,7 +520,8 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/clear":
             STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
                          tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
-                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None)
+                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None,
+                         batch=None)
             return self.send({"ok": True})
         if u.path == "/api/convert":
             if STATE["src"] is None or STATE["tgt"] is None:

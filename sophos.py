@@ -164,7 +164,8 @@ def _rng(s):
 
 def _vpn_prop(x, phase, ike):
     """A model proposal -> (Sophos encryption, authentication) or None when Sophos cannot take it. GCM: phase 1 only with
-    IKEv2 and its PRF as authentication; phase 2 without authentication (AEAD)."""
+    IKEv2 and its PRF as authentication; phase 2 with SHA2_256: the API makes AuthenticationAlgorithm mandatory (MD5,
+    SHA1, SHA2_*), and AES-GCM carries its own integrity, so the value is not used (the reader drops it again)."""
     p = fortigate_ir._prop(x, phase)
     if not p:
         return None
@@ -173,7 +174,7 @@ def _vpn_prop(x, phase, ike):
     gcm = "GCM" in (e or "")
     if not e or gcm and phase == 1 and (ike == 1 or not a) or not gcm and not a:
         return None
-    return e, "" if gcm and phase == 2 else a
+    return e, "SHA2_256" if gcm and phase == 2 else a
 
 
 def _vpn_nets(m, sel):
@@ -1526,8 +1527,9 @@ class _Writer:
                 if len(got) > top:
                     chg.append(f"phase {k}: Sophos takes {top} proposal(s)" + (" in aggressive mode" if top == 1 else "") +
                                f", {len(got) - top} left out")
-                if k == 2 and any(not a for _, a in got[:top]):
-                    chg.append("phase 2 AES-GCM written without an authentication algorithm (AEAD); check the profile")
+                if k == 2 and any("GCM" in e for e, _ in got[:top]):
+                    chg.append("phase 2 AES-GCM written with authentication SHA2_256, which Sophos's API requires and "
+                               "AES-GCM does not use")
                 ph.append(got[:top])
             dh = list(dict.fromkeys(int(g.group()) for g in (re.match(r"\d+", str(x).replace("group", ""))
                                                              for x in v.get("dh") or []) if g))

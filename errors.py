@@ -13,7 +13,8 @@ Err = {level: error|warning|info|unmatched, raw: the box's lines ("\\n"-joined),
        reason, fix, mark: Ark's own Error/Warning mark(s) right above that object ("" if none)}
 A console echo is matched to the output in paste order (so the n-th 'edit 0' or 'quit' is the right one); errors attach
 to the command echoed before them. Lines that are neither a known error, an echo of the output nor known progress text
-are kept as level "unmatched" (never dropped). Pre-shared keys, passwords and ENC blobs are masked in raw and command.
+are kept as level "unmatched" (never dropped). Pre-shared keys, passwords, hashes and ENC blobs are masked in every
+field, also where the box repeats the value ('before 'X'').
 Formats and sources: docs/research/device-errors.md.
 """
 import html, re
@@ -47,12 +48,15 @@ NOISE = re.compile(r"(?i)^([-=.*\s]+|\[edit[^\]]*\]|commit job \d+.*|validation 
                    r"cryptochecksum.*|\[ok\]|building configuration.*|\d+ bytes copied.*|enter system view.*|"
                    r".*continue\? ?\[y/n\].*|now saving.*|save the configuration successfully.*|"
                    r"%?\s*(applying changes|changes (made|committed|applied)|no changes).*|<\?xml.*|"
-                   r"(</?[\w:]+[^>]*>\s*)+)$")
+                   r"(</?[\w:]+(?:\s[^>]*)?/?>\s*)+)$")       # \s: no backtracking between name and attributes
 CARET = re.compile(r"^\s*\^\s*$")
 LEVEL = re.compile(r"(?i)^\W*(warning|info)\b")
 FGT_LOG = re.compile(r'^(?:>>>\s*)?(?P<cmd>"?[\w-]+"(?:\s*"[^"]*")*)\s*@\s*(?P<path>[^\s:]*):\s*(?P<msg>.*\S)')
-MASK = re.compile(r"(?i)\b(psksecret|pre-shared-key(?: (?:key|cipher|simple))?|password|passwd|shared-secret|secret)"
-                  r"(\s+)((?:ENC\s+)?(?:\"[^\"]*\"|\S+))|\bENC\s+\S+|<(PSK|Password|PreSharedKey|Secret)>[^<]*")
+# keyword, optional type token ('password 7 X', 'pre-shared-key cipher X', 'psksecret ENC X'), then the secret itself;
+# also the quoted config-error-log form '"psksecret" "X"'
+MASK = re.compile(r'(?i)\b(psksecret|pre-shared-key|password|passwd|passphrase|shared-secret|secret|phash|psk)("?\s+"?)'
+                  r'((?:(?:[05789]|cipher|simple|irreversible-cipher|encrypted|hex|key|ENC)"?\s+"?)?)("[^"]*"|[^\s"]+)'
+                  r'|\bENC\s+\S+|<(PSK|Password|PreSharedKey|Secret)>[^<]*')
 MARK = re.compile(r"^\s*(?:#|!|<!--)\s*(?:Ark:\s*)?(Error|Warning):\s*(.*?)\s*(?:-->)?\s*$", re.I)
 GONE = re.compile(r"not written|not converted|not created|cannot be written|could not be written|left out", re.I)
 OTHER = re.compile(r"(Address|Service|VIP|Route|Zone|IPsec|NAT|Rule|Interface|Schedule|Policy)\b")
@@ -171,8 +175,30 @@ def _ind(s):
 
 
 def _mask(s):
-    return MASK.sub(lambda m: f"{m.group(1)}{m.group(2)}***" if m.group(1) else
-                    ("ENC ***" if m.group(0)[:3].upper() == "ENC" else f"<{m.group(4)}>***"), s)
+    return MASK.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}***" if m.group(1) else
+                    ("ENC ***" if m.group(0)[:3].upper() == "ENC" else f"<{m.group(5)}>***"), s)
+
+
+def _secrets(*lines):
+    """The secret values in these command lines, so the box's echo of one ('before 'X'', '"X"') is masked too."""
+    out = set()
+    for s in lines:
+        for m in MASK.finditer(s or ""):
+            v = m.group(4) if m.group(1) else m.group(0)[3:] if m.group(0)[:3].upper() == "ENC" else m.group(0).split(">", 1)[1]
+            v = v.strip().strip('"')
+            if len(v) >= 3:
+                out.add(v)
+    return out
+
+
+def _clean(err, sec):
+    """Masks every text field of an Err: keyword forms, then each secret value wherever the box repeated it."""
+    for k in ("raw", "command", "name", "reason", "fix", "mark"):
+        s = _mask(err[k])
+        for x in sorted(sec, key=len, reverse=True):
+            s = s.replace(x, "***")
+        err[k] = s
+    return err
 
 
 def _comment(s):
@@ -182,21 +208,43 @@ def _comment(s):
 class _Index:
     """The output files, line by line, and where each command line sits (for paste-order matching)."""
 
-    def __init__(self, files):
+    def __init__(self, files, vendor=""):
         files = sorted((f for f in files or () if isinstance(f.get("content"), str)),   # numbered parts before the
                        key=lambda f: not re.match(r"\d", f.get("name", "")))           # combined file: both map to parts
         self.files = [(f.get("name", ""), f["content"].splitlines()) for f in files]
-        self.by, self.cur = {}, (0, -1)
+        self.by, self.own, self.cur = {}, {}, (0, -1)
         for fi, (_, lines) in enumerate(self.files):
+            stack = []                                   # (indent, name) of the objects this line sits in
             for li, s in enumerate(lines):
-                if s.strip() and not _comment(s):
-                    self.by.setdefault(_norm(s), []).append((fi, li))
+                if not s.strip() or _comment(s):
+                    continue
+                k = _norm(s)
+                self.by.setdefault(k, []).append((fi, li))
+                if vendor not in ("fortigate", "huawei"):
+                    continue
+                ind, closes = _ind(s), k in ("next", "quit", "exit")
+                own = stack[-1][1] if closes and stack and stack[-1][0] == ind else None   # 'next' ends its 'edit X'
+                while stack and stack[-1][0] >= ind:
+                    stack.pop()
+                n = _owner(vendor, s.strip())
+                if n:
+                    stack.append((ind, n))
+                own = own or (stack[-1][1] if stack else None)
+                if own:
+                    self.own.setdefault((k, own), []).append((fi, li))
 
-    def find(self, cmd):
-        """(file index, line index) of this command: the next one after the last match in that file, else the first."""
-        hits = self.by.get(_norm(cmd))
+    def find(self, cmd, ctx=""):
+        """(file index, line index) of this command: the next one after the last match in that file, else the first.
+        ctx: the box's prompt context ('FGT (LAN) #' -> LAN, '[USG-policy-security-rule-R1]'): when it names the object
+        a line sits in, only that object's copies of the line are candidates."""
+        k = _norm(cmd)
+        hits = self.by.get(k)
         if not hits:
             return None
+        if ctx and len(hits) > 1:                        # Huawei: the name is the prompt's tail after a '-'
+            near = next((self.own[(k, c)] for c in [ctx] + [ctx[i + 1:] for i, x in enumerate(ctx) if x == "-"]
+                         if (k, c) in self.own), None)
+            hits = near or hits
         fi, li = self.cur
         self.cur = next((h for h in hits if h[0] == fi and h[1] > li), None) or \
             next((h for h in hits if h[0] == fi), None) or hits[0]
@@ -211,6 +259,18 @@ class _Index:
                 if n == k or n.startswith(k + " "):
                     return fi, li
         return None
+
+
+def _owner(vendor, s):
+    """The object name a line opens (FortiGate 'edit X', Huawei 'rule name X' / 'ip address-set X ...'), else None."""
+    if vendor == "fortigate":
+        t = _toks(s)
+        return t[1] if t[:1] == ["edit"] and len(t) > 1 else None
+    for rx, _ in HEAD["huawei"]:
+        m = rx.match(s)
+        if m and m.groupdict().get("n"):
+            return _unq(m.group("n"))
+    return None
 
 
 def _chain(lines, i):
@@ -262,6 +322,9 @@ def _obj(vendor, lines, i):
     if vendor == "fortigate":
         cfg = next(((j, x) for j, x in reversed(chain) if x.strip().startswith("config ")), None)
         ed = next(((j, x) for j, x in chain if x.strip().startswith("edit ")), None)
+        if s == "next":                                  # 'next' closes the 'edit' at its own indent
+            ed = next(((j, lines[j]) for j in range(i - 1, -1, -1) if _ind(lines[j]) == _ind(lines[i])
+                       and lines[j].strip().startswith("edit ")), None)
         kind = FGT_KIND.get(" ".join(_toks(cfg[1])[1:]), "other") if cfg else "other"
         name = (_toks(ed[1]) + [""])[1] if ed else ""
         if ed and name.isdigit():                        # 'edit 0': the policy's name or the route's dst says which
@@ -436,7 +499,9 @@ def _cli(vendor, text, ix):
         pm = PROMPT[vendor].fullmatch(s)
         if (pm and pm.group(1).strip()) or (not pm and _norm(t) in ix.by) or _comment(t):
             cmd = pm.group(1) if pm else t
-            cur, pend, caret = {"cmd": cmd, "echo": s, "hit": None if _comment(cmd) else ix.find(cmd)}, None, None
+            ctx = re.search(r"[\[(<]([^\])>]*)[\])>][^\[(<]*$", s[:pm.start(1)]) if pm else None
+            cur, pend, caret = {"cmd": cmd, "echo": s, "hit": None if _comment(cmd) else
+                                ix.find(cmd, ctx.group(1).strip() if ctx else "")}, None, None
             continue
         if pm:                                           # a bare prompt
             continue
@@ -467,18 +532,22 @@ SOPHOS_CODE = [(201, 215, "Operation partially successful."), (500, 500, "Operat
                (529, 529, "Invalid XML request for entity/entities."),
                (530, 530, "API Version not supported for specific entity."),
                (599, 599, "Not having privilege to add/modify configuration.")]
-STATUS = re.compile(r'<(?P<tag>\w+)\b[^>]*>\s*<Status\b[^>]*?code="(?P<code>\d+)"[^>]*>(?P<msg>.*?)</Status>', re.S)
+STATUS = re.compile(r'<(?P<tag>\w+)\b[^>]*>\s*<Status\b[^>]*?code="(?P<code>\d+)"[^>]*>(?P<msg>[^<]*)</Status>')
+LOGIN = re.compile(r"(?i)<Login>\s*<status>([^<]*)</status>\s*</Login>")      # [^<]: linear on any paste
 
 
 def _sophos(text, ix):
     """API/import response: <Entity><Status code="..">..</Status></Entity> per entity, in request order."""
-    recs, seen, tops = [], {}, {}
+    recs, seen, tops, names_ = [], {}, {}, {}
     for fi, (_, lines) in enumerate(ix.files):
         for li, s in enumerate(lines):
             m = re.match(r"  <(\w+)[\s>/]", s)
             if m:
                 tops.setdefault(m.group(1), []).append((fi, li))
-    login = re.search(r"(?is)<Login>\s*<status>(.*?)</status>", text)
+            m = re.search(r"<Name>([^<]*)</Name>", s)
+            if m:
+                names_.setdefault(m.group(1), (fi, li))
+    login = LOGIN.search(text)
     if login and "fail" in login.group(1).lower():
         recs.append({"level": "error", "lines": [login.group(0)]})
     for m in STATUS.finditer(text):
@@ -491,7 +560,7 @@ def _sophos(text, ix):
         recs.append({"level": "warning" if 200 < code < 300 else "error", "lines": [" ".join(m.group(0).split())],
                      "msg": f"{m.group('msg').strip()} ({doc})", "cmd": f"<{tag}> #{n}",
                      "hit": hits[n - 1] if n <= len(hits) else None})
-    rest = STATUS.sub("", re.sub(r"(?is)<Login>.*?</Login>", "", text))
+    rest = STATUS.sub("", LOGIN.sub("", text))
     for t in (x.strip() for x in rest.splitlines()):
         if not t or NOISE.match(t):
             continue
@@ -499,8 +568,7 @@ def _sophos(text, ix):
             recs.append({"level": "unmatched", "lines": [t]})
             continue
         q = re.search(r"""['"]([^'"]+)['"]""", t)        # an import log line naming the entity
-        hit = q and next(((fi, li) for fi, (_, lines) in enumerate(ix.files) for li, s in enumerate(lines)
-                          if f"<Name>{html.escape(q.group(1), False)}</Name>" in s), None)
+        hit = q and names_.get(html.escape(q.group(1), False))
         lv = LEVEL.match(t)
         recs.append({"level": lv.group(1).lower() if lv else "error", "lines": [t], "hit": hit or None})
     return recs
@@ -511,7 +579,7 @@ def parse(vendor, text, files=(), ledger=()):
         raise ValueError(f"unknown vendor {vendor!r}")
     if isinstance(text, bytes):
         text = text.decode("utf-8", "replace")
-    ix = _Index(files)
+    ix = _Index(files, vendor)
     recs = _sophos(text or "", ix) if vendor == "sophos" else _cli(vendor, text or "", ix)
     out = []                                             # one Err per refused line: the box's lines about it joined
     for r in recs:
@@ -522,4 +590,5 @@ def parse(vendor, text, files=(), ledger=()):
             continue
         out.append(dict(r, lines=list(r["lines"])))
     led = {k: x for x in ledger or () for k in (x.get("target"), x.get("name")) if k}
-    return [_finish(vendor, ix, r, led) for r in out]
+    return [_clean(_finish(vendor, ix, r, led), _secrets(r.get("cmd"), r.get("hit") and ix.files[r["hit"][0]][1][r["hit"][1]]))
+            for r in out]

@@ -378,7 +378,7 @@ function devCard(s, src) {
   return `<div class="dev"><span>Model</span><b>${esc(s.model)}</b><span>FortiOS</span><span class="num" style="color:inherit">${esc(s.version)} (build ${esc(s.build)})</span>
    <span>Hostname</span><b>${esc(s.hostname)}</b><span>File</span><span style="color:inherit;overflow-wrap:anywhere">${esc(s.file)}</span>
    <span>Contents</span><span style="color:inherit">${c.policies} policies, ${c.addresses} addresses, ${c.services} services, ${c.routes} routes, ${c.vips} VIPs, ${c.ipsec} IPsec tunnels${c.sslvpn ? ", SSL VPN" : ""}</span>${scopeRow()}</div>
-   ${s.multivdom ? `<div class="help warn" style="margin:8px 0 0">This backup has VDOMs. The summary shows them together; check each VDOM after converting.</div>` : ""}
+   ${s.multivdom ? `<div class="help warn" style="margin:8px 0 0">This backup has VDOMs. The summary shows them together; conversion to another vendor, analysis and hit counts use the VDOM above.</div>` : ""}
    ${s.encrypted_backup ? `<div class="help bad" style="margin:8px 0 0">private-data-encryption is on: the new box needs the same key before it can read the passwords in this file.</div>` : ""}
    ${s.masked ? `<div class="help bad" style="margin:8px 0 0">This backup was saved with passwords masked. Passwords must be typed again on the new box.</div>` : ""}`;
 }
@@ -524,7 +524,7 @@ function sPolicies() {
       {k: "action", l: "Action", f: r => r.action === "accept" ? `<span class="tag ok">ACCEPT</span>` : `<span class="tag bad">${esc(r.action.toUpperCase())}</span>`}, findCol(),
       {k: "nat", l: "NAT", f: r => r.nat === "enable" ? "NAT" + (r.pool ? ` <span class="chip">${esc(r.pool)}</span>` : "") : ""},
       {k: "users", l: "Users", f: r => chips(r.users)}, {k: "profiles", l: "Security profiles", f: prof, sort: r => Object.values(r.profiles).join(" ")},
-      {k: "log", l: "Log"}, ...hitCol(r => hitMap()[r.id]), {k: "status", l: "Status", f: r => r.status === "disable" ? `<span class="tag n">disabled</span>` : `<span class="tag ok">on</span>`}],
+      {k: "log", l: "Log"}, ...(S.scope && S.scope.vdoms ? [] : hitCol(r => hitMap()[r.id])), {k: "status", l: "Status", f: r => r.status === "disable" ? `<span class="tag n">disabled</span>` : `<span class="tag ok">on</span>`}],
       ruleOnly(s.policies), {off: r => r.status === "disable", menu: "policy", rule: r => r.id})
     + (s.shaping_policies.length ? `<h2 style="margin-top:16px">Traffic shaping policies</h2>` + table("shp", [{k: "id", l: "ID", cls: "num"}, {k: "name", l: "Name"}, {k: "srcintf", l: "From", cls: "mono"}, {k: "dstintf", l: "To", cls: "mono"}, {k: "service", l: "Service"}, {k: "shaper", l: "Shaper"}, {k: "reverse", l: "Reverse shaper"}], s.shaping_policies) : "")
     + (s.local_in.length ? `<h2 style="margin-top:16px">Local-in policies</h2>` + table("lip", [{k: "id", l: "ID", cls: "num"}, {k: "intf", l: "Interface", cls: "mono"}, {k: "src", l: "Source"}, {k: "dst", l: "Destination"}, {k: "service", l: "Service"}, {k: "action", l: "Action"}], s.local_in) : "");
@@ -873,7 +873,7 @@ async function ruleDiff(id) {   // before / after of one rule (last cross-vendor
     if (!d) return toast(`Rule ${id} is not in the source`, true);
     const F = ["name", "src_if", "dst_if", "src", "dst", "services", "action", "enabled"], a = d.after;
     dialog(`<h2>Rule ${esc(id)}: before / after</h2><div class="row small" style="margin-bottom:6px"><span class="tag ${STC[d.status] || "n"}">${esc(d.status || "no ledger row")}</span><span class="mute">${esc(d.reason || "")}</span></div>
-     <table class="t" style="min-width:min(640px,80vw)"><thead><tr><th></th><th>${esc(VL[S.srcVendor])}</th><th>${esc(VL[S.tgtVendor])}</th></tr></thead><tbody>${F.map(f => `<tr><td>${f}${d.changed.includes(f) ? ` <span class="tag warn">changed</span>` : ""}</td><td class="mono">${esc(sv(d.before[f]))}</td><td class="mono">${a ? esc(sv(a[f])) : f === "name" ? "<i>not written</i>" : ""}</td></tr>`).join("")}</tbody></table>
+     <table class="t"><thead><tr><th></th><th>${esc(VL[S.srcVendor])}</th><th>${esc(VL[S.tgtVendor])}</th></tr></thead><tbody>${F.map(f => `<tr><td>${f}${d.changed.includes(f) ? ` <span class="tag warn">changed</span>` : ""}</td><td class="mono">${esc(sv(d.before[f]))}</td><td class="mono">${a ? esc(sv(a[f])) + (f === "name" && (a.also || []).length ? ` <span class="mute">+ ${esc(a.also.join(", "))}</span>` : "") : f === "name" ? "<i>not written</i>" : ""}</td></tr>`).join("")}</tbody></table>
      ${d.todo ? `<p class="small"><b>To do:</b> ${esc(d.todo)}</p>` : ""}`);
   } catch (e) { toast(e.message, true); }
 }
@@ -1256,8 +1256,8 @@ function batchView() {
     ${cb("keep_names", "Keep rule names", "Rule names unchanged")}
     ${cb("users", "Carry users & groups", "Names only: secrets never carry")}
     <div class="row" style="margin-top:8px"><span class="sp"></span><button class="pri" ${B.files.length && B.tgt ? "" : "disabled"} onclick="runBatch()">Convert ${B.files.length || ""} &rarr; ${esc(VL[B.tgt] || "...")}</button></div></div></div>
-  ${B.res ? `<div class="row" style="margin:12px 0 6px"><h2 style="margin:0">Summary</h2><span class="tag n">${B.res.summary.length} files</span><span class="mute small">rules per ledger status</span><span class="sp"></span><button class="pri" onclick="fetchUrl(B.res.url)">${ic("dl")} Download zip (${kb(B.res.size)})</button></div>`
-    + table("bats", Object.keys(B.res.summary[0] || {}).map(k => ({k, l: k, cls: k === "file" ? "mono" : k === "errors" ? "" : "num",
+  ${B.res ? `<div class="row" style="margin:12px 0 6px"><h2 style="margin:0">Summary</h2><span class="tag n">${B.res.summary.length} files</span><span class="mute small">rules per ledger status</span>${(B.res.unused_map || []).length ? `<span class="tag warn" title="${esc(B.res.unused_map.join("\n"))}">map lines unused: ${esc(B.res.unused_map.slice(0, 5).join(", "))}${B.res.unused_map.length > 5 ? " ..." : ""}</span>` : ""}<span class="sp"></span><button class="pri" onclick="fetchUrl(B.res.url)">${ic("dl")} Download zip (${kb(B.res.size)})</button></div>`
+    + table("bats", Object.keys(B.res.summary[0] || {}).map(k => ({k, l: k, cls: k === "file" ? "mono" : k === "errors" ? "" : k === "notes" ? "small" : "num",
         f: k === "errors" ? r => /^failed/.test(r.errors) ? `<span class="tag bad">failed</span> <span class="small">${esc(r.errors.replace(/^failed:\s*/, ""))}</span>` : esc(r.errors) : undefined})), B.res.summary, {off: r => /^failed/.test(r.errors)}) : ""}`;
 }
 function batPick() { const p = document.createElement("input"); p.type = "file"; p.multiple = true; p.accept = ACCEPT; p.onchange = () => batAdd(p.files); p.click(); }

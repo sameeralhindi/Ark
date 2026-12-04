@@ -17,11 +17,16 @@ It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold 
 | **Summary** | Interfaces, zones, SD-WAN, routes, DHCP, policies in match order, IPsec / SSL VPN, addresses, services, groups, VIPs, IP pools, security profiles, users, admins. Search, sort, right-click "where used", Excel export. |
 | **Support matrix** | Before converting: what carries over for this pair (supported / partial / manual / not supported) and how much of each is in *your* file. |
 | **Interface mapping** | Old interface &rarr; new port, Sophos zone or FortiGate zone. Every reference follows in one pass (swaps are safe). Management-port lock, auto-create zones, import/export mapping, hard checks before you continue. |
-| **Clean-up** | Duplicate object finder and merge (with undo), unreferenced objects, rule analysis: shadowed, redundant, disabled, expired, overlapping. |
+| **Clean-up** | Duplicate object finder and merge (with undo), unreferenced objects, rule analysis: shadowed, redundant, disabled, expired, overlapping, never hit; merge suggestions (info only); before / after per rule (right-click a rule). |
+| **Hit counts** | Paste the old box's counters (ASA `show access-list`, FortiGate `diagnose firewall iprope show 100004` / REST JSON / policy CSV, PAN-OS `show rule-hit-count`): Hits column and never-hit rules. |
+| **VDOMs / contexts** | Multi-VDOM FortiGate: pick the VDOM to convert on Home. ASA system config: contexts listed (load each context's own config). |
 | **Options** | Carry over by section, discard unreferenced objects, keep rule names, interfaces imported off, NAT linked/safe, first policy id, fallback port. |
 | **Review gate** | Every "action required" item must be accepted or marked fixed before export (or export anyway, recorded in the report). Nothing is dropped silently: every object has a ledger row (converted / changed / partial / disabled / manual / unsupported / skipped). |
 | **Output** | FortiGate &rarr; FortiGate: full restorable config (file A / file B) + clean CLI scripts. Cross-vendor: Sophos import `.tar`, or CLI as numbered section files with a load-order README (FortiGate, ASA, PAN-OS `set` commands, Huawei VRP, SonicWall E-CLI). Rules that cannot be expressed are written **disabled**, tagged `name_#id` with the reason; `# Error:` / `# Warning:` marks sit right above the object they concern. |
-| **VPN keys** | Worksheet for pre-shared keys (they cannot be carried encrypted). Typed keys go into the output only, never to disk or the report. |
+| **VPN keys** | Worksheet for pre-shared keys (they cannot be carried encrypted). Typed keys go into the output only, never to disk or the report. Site-to-site IPsec is written for every target (Sophos: policy-based, imported inactive; SonicWall: VPN policy, RANDOM key and disabled when none is typed). |
+| **Device errors** | Export page: paste what the new box printed on load (console, `config-error-log`, commit/validate, Sophos import log); each error is tied to the output file and line, the object, its ledger row and a fix. Shown in the post report. |
+| **Batch** | Many configs to one vendor in one go (optional `ark-ifmap.txt`): one zip with each file's outputs and reports plus `summary.csv`. Also `python batch.py <target> <files...>`. |
+| **Guide** | Printable technician guide (`?` in the header, per-step `?` links): export and load per vendor, review statuses, limits, checklist. |
 | **Compare** | Two backups of the same box: added / deleted / changed / moved, and export only the delta. |
 | **Reports** | Pre- and post-migration reports, `report.json`, ledger CSVs, rule-analysis Excel, and "download everything" as one zip. |
 | **Sanitize** | Safe copy of any config Ark reads (all six vendors; SonicWall `.exp` is decoded, cleaned and re-encoded) to share: secrets removed, IPs scrambled consistently, names, comments and your customer words replaced. |
@@ -34,6 +39,8 @@ It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold 
 | ![Map](docs/screenshots/05-map.png) **Map interfaces** to ports and zones, with options | ![Review](docs/screenshots/06-review.png) **Review gate**, VPN keys and the ledger |
 | ![Rule analysis](docs/screenshots/07-rule-analysis.png) **Rule analysis** (shadowed, redundant...) | ![Export](docs/screenshots/08-export.png) **Export** files, reports and checklist |
 | ![Interfaces](docs/screenshots/04-interfaces.png) **Interfaces**, VLANs, zones and where each is used | ![Sanitize](docs/screenshots/09-sanitize.png) **Sanitize** a config before sharing |
+
+| ![Batch](docs/screenshots/11-batch.png) **Batch**: many configs to one vendor | ![Guide](docs/screenshots/12-guide.png) **Built-in guide** per vendor |
 
 Dark mode:
 
@@ -51,11 +58,11 @@ Screenshots use public test configurations only (`fixtures/`), never customer da
 ## Build and test
 
 ```
-python test_ark.py & python test_features.py & python test_sophos.py & python test_fortigate_ir.py
+for %t in (test_*.py) do python %t
 build.bat
 ```
 
-`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs every test suite and writes `dist\Ark.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py 8929`, then http://localhost:8929. README screenshots: load a fixture, then `node tools/shots.mjs http://localhost:8929`.
+`build.bat` installs PyInstaller, Pillow, pystray and openpyxl, runs every test suite and writes `dist\Ark.exe`. Bump `VERSION` in `app.py` first. Development server: `python app.py 8929`, then http://localhost:8929. README screenshots: load a fixture, then `node tools/shots.mjs http://localhost:8929`. Guide: edit `docs/guide.md`, then `python tools/mkguide.py`.
 
 Real customer backups go in `samples\` (ignored by git); tests use them when present.
 
@@ -63,7 +70,7 @@ Real customer backups go in `samples\` (ignored by git); tests use them when pre
 
 - A converted config is not supported by Fortinet or Sophos. Test it on the new box before it goes into service.
 - Encrypted secrets: FortiGate &rarr; FortiGate copies them unchanged (they load when private-data-encryption is off). Across vendors they cannot be carried: re-enter them (the VPN key worksheet helps).
-- Security profiles, IPsec on Sophos, HA, dynamic routing and admin accounts are listed for manual work, not converted.
-- Multi-VDOM FortiGate backups convert through files A/B; CLI scripts cover single-VDOM.
+- Security profiles, dial-up and any/any route-based VPNs, HA, dynamic routing and admin accounts are listed for manual work, not converted.
+- Multi-VDOM FortiGate backups: FortiGate &rarr; FortiGate converts every VDOM through files A/B (CLI scripts cover single-VDOM); to another vendor, one VDOM at a time.
 
 Created by Sameer Alhindi. Not affiliated with Fortinet, Sophos or Cisco; product names are trademarks of their owners.

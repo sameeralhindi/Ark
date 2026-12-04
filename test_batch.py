@@ -64,6 +64,20 @@ class Batch(unittest.TestCase):
         for bad in ("../../evil", "..\\x", "a/b", "c:d", ".hidden", "", "\x00x"):
             s = batch.safe(bad)
             self.assertTrue(s and "/" not in s and "\\" not in s and ":" not in s and not s.startswith("."), repr(s))
+        self.assertEqual([batch.safe(x) for x in ("CON", "nul", "com1.cfg", "Lpt9", "a.cfg ", "fw. ", "...", "console")],
+                         ["_CON", "_nul", "_com1.cfg", "_Lpt9", "a.cfg", "fw", "_", "console"])
+
+    def test_summary_says_what_rule_counts_hide(self):
+        """A 3-VDOM backup with no map: VDOMs not read and unmapped interfaces are in 'notes'; unused map lines in
+        map-unused.txt."""
+        zf, rows = unzip(batch.run([FIX("fortigate", "fgt72-hq-vdom.conf"), HW], "sophos", "nowhere0 -> Port9\n"))
+        n = rows[0]["notes"]
+        self.assertIn("not read: VDOM root, VDOM DMZ", n)
+        self.assertRegex(n, r"\d+ interface\(s\) not mapped \(rules on them disabled\): ")
+        self.assertIn("map-unused.txt", zf.namelist())
+        self.assertIn("nowhere0", zf.read("map-unused.txt").decode("utf-8"))
+        zf, _ = unzip(batch.run([HW], "sophos", "GigabitEthernet1/0/1 -> Port2\n"))
+        self.assertNotIn("map-unused.txt", zf.namelist())
 
     def test_cli(self):
         with tempfile.TemporaryDirectory() as t:

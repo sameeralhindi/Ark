@@ -389,6 +389,49 @@ class General(unittest.TestCase):
                                    "Error: The address set does not exist.\n", out["files"], out["ledger"])[0]
         self.assertEqual((e["file"], e["line"], e["kind"], e["name"]), (part["name"], i + 1, "rule", rule))
         self.assertIn("does not exist", e["reason"])
+        # a line two rules share: the prompt's rule name picks the second copy, not the first
+        seen = {}
+        for j, s in enumerate(lines):
+            if s.startswith(" rule name "):
+                cur = s.split()[-1]
+            elif s.startswith("  ") and s.strip() not in ("action permit", "action deny"):
+                seen.setdefault(s.strip(), []).append((j, cur))
+        k, ((_, r1), (j2, r2)) = next((k, v[:2]) for k, v in seen.items() if len(v) > 1 and v[0][1] != v[1][1])
+        e = errors.parse("huawei", f"[USG-policy-security-rule-{r2}] {k}\nError: failed.\n", out["files"])[0]
+        self.assertEqual((e["line"], e["name"]), (j2 + 1, r2))
+
+    def test_prompt_context_picks_the_object(self):
+        e = ONE(errors.parse("fortigate", "FGT (APP) # set subnet 10.0.0.1 255.255.255.255\nCommand fail. Return code -651\n"
+                                          "FGT (APP) # next\nCommand fail. Return code -61\n", FGT))
+        self.assertEqual([(x["file"], x["line"], x["name"]) for x in e],
+                         [("04-firewall-address.txt", 7, "APP"), ("04-firewall-address.txt", 8, "APP")])
+        e = ONE(errors.parse("fortigate", "FGT (address) # set subnet 10.0.0.1 255.255.255.255\nCommand fail. Return code "
+                                          "-651\n", FGT))[0]           # no object in the prompt: the first copy
+        self.assertEqual((e["line"], e["name"]), (4, "WEB"))
+
+    def test_secrets_masked_everywhere(self):
+        cases = [("fortigate", "FGT (x) # set psksecret SuperSecret123\nvalue parse error before 'SuperSecret123'\n"
+                               "Command fail. Return code -651\n", "SuperSecret123"),
+                 ("fortigate", '>>> "set" "psksecret" "SuperSecret123" @ root.vpn.ipsec.phase1-interface.x:command parse '
+                               'error (error -61)\n', "SuperSecret123"),
+                 ("asa", "asa(config)# username admin password 7 0822455D0A16\nERROR: bad\n", "0822455D0A16"),
+                 ("asa", "asa(config-tunnel-ipsec)# ikev1 pre-shared-key 0 MySecretKey1\nERROR: bad 'MySecretKey1'\n",
+                  "MySecretKey1"),
+                 ("asa", "asa(config)# enable password 8 $8$abcDEF encrypted\nERROR: bad\n", "$8$abcDEF"),
+                 ("huawei", "[USG-aaa] local-user admin password irreversible-cipher $1a$xyz\nError: bad\n", "$1a$xyz"),
+                 ("paloalto", "admin@PA# set mgt-config users admin phash $1$abc\nInvalid syntax.\n", "$1$abc"),
+                 ("sonicwall", "config(C0)# vpn psk MyKey99\n% Error bad\n", "MyKey99"),
+                 ("sonicwall", "config(C0)# shared-secret Abc12345\n% Error: 'Abc12345' invalid\n", "Abc12345")]
+        for v, text, secret in cases:
+            for e in errors.parse(v, text):
+                self.assertFalse([k for k in KEYS - {"line"} if secret in str(e[k])], (v, e))
+
+    def test_sophos_answer_is_linear(self):
+        import time
+        t = time.time()
+        errors.parse("sophos", '<Status code="500">' * 20000)
+        errors.parse("sophos", "<IPHost>" * 20000 + "<Login><status>x" * 2000)
+        self.assertLess(time.time() - t, 3)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,8 @@ const SHOTS = [
   ["07-rule-analysis", "#review", "rtab('rules')"],
   ["08-export", "#review", "for (let i = 0; i < 40 && !S.mig; i++) await new Promise(r => setTimeout(r, 150)); gateItems().filter(i => i.b === 'action').forEach(i => S.resolved[i.key] = {choice: 'accept', note: ''}); S.force = true; go('export'); await new Promise(r => setTimeout(r, 800)); render()"],
   ["09-sanitize", "#sanitize", `SAN.file = new File(['#config-version=FG60F-7.2.8-FW-build1639-240313:opmode=0:vdom=0:user=admin\\nconfig system global\\n    set hostname "ACME-HQ-FW"\\nend\\nconfig system interface\\n    edit "wan1"\\n        set ip 203.0.113.10 255.255.255.248\\n        set description "Fibre link"\\n    next\\nend\\nconfig user local\\n    edit "jsmith"\\n        set passwd ENC SH2abc\\n    next\\nend\\n'], 'acme-hq.conf'); SAN.opts.words = 'ACME'; await runSanitize()`],
+  ["11-batch", "#batch", ""],
+  ["12-guide", "guide", ""],
   ["10-dark", "#map", "const j = await (await fetch('/api/session')).json(); if (j.mig_req) { S.ifmap = j.mig_req.ifmap; } if (!S.minfo) await loadMapInfo(); S.ifmap = j.mig_req ? j.mig_req.ifmap : S.ifmap; render(); applyTheme('dark')"],
 ];
 

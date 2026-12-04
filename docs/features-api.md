@@ -140,7 +140,7 @@ Writers return the ledger in `write()` output as `"ledger"` (rows for what they 
   already ends in `_<id>`; `keep_names` keeps the source name. Description `Ark from <host> <vendor> rule <id>: <comment>`; a rule
   Ark disables: `Ark: written disabled: <reason> [from <host> <vendor> rule <id>]: <comment>` (max 255, reference never cut).
 - F5: nothing is dropped. Unmapped side (zone Any), objects not written or unticked (a list with nothing left is Any), schedule,
-  users, negated any, groups missing members: the rule is written `Disable`, ledger `disabled`. IPsec stays `manual` (never written).
+  users, negated any, groups missing members: the rule is written `Disable`, ledger `disabled`. IPsec: see "Integration of Dec 5" (written since then).
 - `nat_mode` `linked` (default): a rule that names the server port of a port-changing forward gets `<rule>_fwd` right after it
   (public address + public port, Accept). Ark never adds a rule for a DNAT no source rule allowed. `safe`: no added rules, an info
   note, the per-forward warning stays.
@@ -314,3 +314,65 @@ ledger rows; names via `names.fit("asa", ...)`; rules that cannot be expressed w
   `tunnel-group X` `manual`). `analyze.deletions_text(dels, vendor, host, changed=())` lists changed rules of a delta
   (their old copy stays on the target). Sophos writer: the zone-merge shadow check stops after `TIME_BUDGET/3` s (info
   note). `migrate.prepare` and the emitted-name scan are linear (20,000 ACEs: seconds, not minutes).
+
+## Integration of Dec 5 (2026-12-05) - device errors, VPN writers, VDOMs, hit counts, guide, batch, rule extras
+
+All POST bodies are JSON unless marked raw (header `X-Ark: 1` as always). Errors: 400 `{"error"}`.
+
+| Method + path | Body | Returns |
+|---|---|---|
+| POST `/api/errors` | `{"vendor"?: fortigate\|paloalto\|asa\|sophos\|huawei\|sonicwall (default: target vendor), "text": pasted box output}` | `{"vendor", "errors": [Err + "ref"], "matched": n with a file line, "unmatched": n level unmatched}`. Matched against the current run's files (cross-vendor: `mig.files`; FGT->FGT: file A, file B, CLI) and ledger. 400 before a run, empty/non-string text, unknown vendor. |
+| POST `/api/vdom` | `{"vdom": name}` | FortiGate source only: the model path (cross-vendor run, analysis, hit counts, rule diff) reads that VDOM; run, merges, hit counts and review are cleared. `{"vendor", "vdoms", "vdom", "msummary"?}` (`msummary` only when the source is on the model path, i.e. not `#config-version` + convert.load). 400: not FortiGate, VDOM not in the file. FGT->FGT engine (both backups) is unchanged: files A/B copy every VDOM. |
+| POST `/api/hitcounts` (raw text) | ASA `show access-list`; FortiGate `diagnose firewall iprope show 100004 <ids>` (6.x/7.x), REST monitor JSON or policy list CSV; PAN-OS `show rule-hit-count ... security rules all` table or XML API answer | dispatch by source vendor (`<module>.parse_hitcounts`). Rule key: ASA (acl, line), FortiGate policy id (= rule id), PAN-OS rule name. Same answer as before: `{"matched", "unmatched": pasted counts no rule has, "rules": {rule id: hits}, "mismatched": [ASA ids]}`; 400 for other vendors, nothing parsed, or no pasted count for a rule of this file (earlier counts kept). |
+| POST `/api/batch` | `{"target": vendor, "files": [{"name", "data": base64}] (1-200), "ifmap"?: ark-ifmap.txt text, "opts"?: {Options}}` | runs `batch.run`; keeps the zip in memory (last one only). `{"summary": [summary.csv rows as {file, vendor, rules, converted, changed, disabled, manual, skipped, errors, notes}], "size", "url": "/api/download/batch.zip", "unused_map": [map lines no file used]}`. 400: no files, bad base64, unknown target, bad options or map line. A file that fails is a summary row `errors: "failed: ..."`. |
+| GET `/api/download/batch.zip` | - | the last batch zip (`<file>/<outputs>`, `<file>/report.html`, `<file>/report.json`, `summary.csv`); 400 before a batch |
+| POST `/api/merge-suggestions` | `{}` | `{"items": [{"rules": [ids], "field": src\|dst\|services, "at": id, "merged": Rule, "why"}], "limited": bool}` from `analyze.merge_suggestions` (10 s budget). Info only: nothing is merged. |
+| POST `/api/rule-diff` | `{"ids"?: [rule ids]}` (all rules when omitted) | `{"rules": [{"id", "before": {name, src_if, dst_if, src, dst, services, action, enabled}, "after": same or null, "changed": [fields], "status", "reason", "todo"}]}` from `analyze.rule_diff(source model, last run, its ifmap, target vendor)`. 400 without a cross-vendor run (FGT->FGT has none) or `ids` not a list. |
+| GET `/guide` (also `/guide.html`) | - | the bundled technician guide (`guide.html`, from `docs/guide.md` by `python tools/mkguide.py`); sections `id="s1"`..`s8"` |
+
+Shapes added to existing answers (no shape above changed):
+- `Err` (errors.py) = `{level: error|warning|info|unmatched, raw, line: int|null, file, command, kind, name, reason, fix, mark}`;
+  `/api/errors` adds `ref: {kind, name, status} | null` = the ledger row it concerns (by target name, then source name; kind
+  first, any kind next). Keys, passwords and ENC blobs are masked by errors.py.
+- `/api/source` and `/api/session`: `vdoms: [names], vdom: the VDOM read` for a multi-VDOM FortiGate backup (absent for
+  single-VDOM); `contexts: [names]` for an ASA system-context config (each context is a ledger row `manual`; nothing to pick:
+  load each context's own config). `/api/session` also returns `hits: {rule id: count}` once a source model is read.
+- Post report (`report.html?kind=post`, FGT->FGT report too): section "Errors from the device (n matched, m unmatched)" with
+  Level, File:line, Command, Object, Reason, Fix, while the run that `/api/errors` used is the current one (a new run or a new
+  source drops it). `report.json`: `"errors": [Err]` (same condition, else `[]`).
+- `analyze` finding `never_hit` reads "0 hits in the pasted hit counts (counters reset on reboot or clear)" for every vendor.
+- `migrate.read("fortigate", data, name, opts)` passes `opts["vdom"]` to `fortigate_ir.read`.
+- Support matrix "IPsec site-to-site": Sophos target Partial "policy-based site-to-site, imported inactive; key typed on
+  Review, else placeholder (any/any route-based by hand)"; SonicWall target Partial "site-to-site VPN policy, one proposal
+  per phase; key typed on Review, else RANDOM and disabled (any remote / route-based by hand)". The VPN key worksheet on
+  Review applies to every target; the writer's `vpn_keys` list says which typed keys are in the output.
+
+UI (index.html):
+- Home: VDOM select in the source card (multi-VDOM FortiGate; calls `/api/vdom`); ASA contexts listed. "Batch" card -> page
+  `#batch`: drop many files, target vendor, optional ark-ifmap.txt, options discard_unref / iface_disabled / keep_names /
+  users (`skip_sections`), Convert -> `/api/batch`, summary table, zip downloaded (button to download again).
+- Header `?` opens `/guide`; the active step in the step bar has a `?` link to its guide section (Files s3, Summary s2,
+  Map s2, Review s5, Export s4).
+- Hit counts button for ASA, FortiGate and PAN-OS sources (Summary rules / policies, Review rule analysis); Hits column and
+  `never_hit`. FortiGate multi-VDOM: no Hits column in the all-VDOM policy table (ids repeat across VDOMs); the analysis has it.
+- Export (both paths): "Device errors" card: paste or file, vendor (default target), Match -> table Sev, File:line, Command
+  (raw on hover), Object (link to its Review row, else the rule in Summary), Reason, Fix (+ Ark's mark).
+- Review > Rule analysis: "Merge suggestions" (info only) and a before/after button per finding; right-click any rule row
+  (Summary rules/policies, Review tables, device errors) -> "Before / after" (cross-vendor run only).
+
+## Review fixes of Dec 5 (2026-12-05)
+- `errors.parse`: secrets masked in every Err text field (keyword + optional type token `0|5|7|8|9|cipher|simple|
+  irreversible-cipher|encrypted|hex|key|ENC`, plus `phash`, `psk`, `passphrase`; a secret value from the refused command is
+  masked wherever the box repeats it). A prompt naming the object (FortiGate `(NAME)`, Huawei `...-NAME]`) picks which copy
+  of a repeated line was refused. Sophos answers parse in linear time. `/api/errors`: 400 for text over 2 MB.
+- `fortigate_ir.parse_hitcounts(text, vdom=None)`: with `vdom`, JSON objects / CSV rows naming another VDOM are dropped;
+  ValueError when only other VDOMs are present, or when one policy id has two different counts. `/api/hitcounts` passes
+  the model's VDOM (`root` for a single-VDOM file).
+- `batch`: summary.csv gains a last column `notes` (VDOMs/contexts not read, interfaces with no port, other manual or
+  unsupported items); the zip holds `map-unused.txt` when map lines named no interface of any file, and `/api/batch`
+  returns them as `"unused_map": [names]`. Zip folder names avoid Windows device names (`_CON`) and trailing dots/spaces.
+  `/api/clear` also drops the batch zip.
+- `analyze.rule_diff`: `after.name` is the first written name, `after.also` the others (one rule written as several
+  FortiGate policies); a source zone shows each mapped member once, and `"<zone> (not mapped)"` only when none is mapped.
+- SonicWall target: site-to-site policies are `bound-to zone <zone of the WAN port>` (was `bound-to interface X1`).
+  Sophos target: phase-2 AES-GCM gets `AuthenticationAlgorithm1 SHA2_256` (API-mandatory; GCM does not use it).

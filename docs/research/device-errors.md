@@ -62,3 +62,14 @@ object, a cause and a fix. Formats below are the ones the parser and `test_error
   [KB: SonicOS API error codes](https://www.sonicwall.com/support/knowledge-base/list-of-error-codes-for-sonicos-api-calls/241224060101190),
   [API: status representation](https://www.sonicwall.com/support/technical-documentation/docs/sonicos-7-0-0-0-api/Content/SonicOS_API_Guide/About_SonicOS_API/status-and-error-representation.htm)
 - Assumed: `% <message>` right under the echoed line for each refused command (only community posts show it).
+
+## Fixes of 2026-12-05
+- Masking: keyword + optional type token (`password 7 X`, `pre-shared-key 0 X`, `enable password 8 X`,
+  `password irreversible-cipher X`, `psksecret ENC X`, `pre-shared-key hex X`) and `phash`/`psk`/`passphrase`; the
+  secret values found in the refused command are also masked wherever the box repeats them (`value parse error before
+  'X'`, the quoted config-error-log form) in raw, reason, fix, name and mark.
+- Prompt context: when an echoed line exists in several objects, the prompt's object picks the copy: FortiGate
+  `FGT (NAME) #` (the `edit NAME` the line sits in), Huawei `[sysname-policy-security-rule-NAME]` (the object whose name
+  ends the prompt after a `-`). No context (ASA, PAN-OS, SonicWall prompts) keeps the paste-order rule.
+- Sophos answers are scanned in linear time (status text `[^<]*`, one Login pattern, a name index for import lines);
+  the generic XML-noise pattern no longer backtracks; /api/errors refuses a paste over 2 MB.

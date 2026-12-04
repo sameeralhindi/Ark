@@ -59,3 +59,10 @@ NAT live only in each context's own config (`changeto context <name>`, `show run
 15. Cisco ASA 7.2 configuration guide, "Adding and Managing Security Contexts" - cisco.com/en/US/docs/security/asa/asa72/configuration/guide/mngcntxt.html
 16. Cisco ASA 8.3 configuration guide, "Configuring Multiple Context Mode" - cisco.com/en/US/docs/security/asa/asa83/configuration/guide/contexts.html
 17. Cisco TechNote 200353 "ASA Multi-Context Mode Remote Access" - cisco.com/c/en/us/support/docs/security/asa-5500-x-series-firewalls/200353-ASA-Multi-Context-Mode-Remote-Access-A.html
+
+## VDOMs (2026-12-05)
+Policy ids repeat across VDOMs. A REST answer for `vdom=*` is a list of per-VDOM answers, each with a `vdom` key; Ark
+keeps only the objects of the VDOM the model reads (`m["vdom"]`, else `root`), refuses a paste that holds only other
+VDOMs, and refuses any paste (CLI, JSON or CSV) where one policy id has two different counts, since the CLI and the
+GUI export do not say which VDOM a block came from. Before this, the last entry won, so another VDOM's 0 could mark a
+live rule as never hit.

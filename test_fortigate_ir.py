@@ -1261,6 +1261,19 @@ class VdomsAndHitCounts(unittest.TestCase):
         m = load("fgt72-hq-vdom.conf")                       # keys are the reader's rule ids
         self.assertTrue(set(F.parse_hitcounts(IPROPE_7X)) <= {r["id"] for r in m["rules"]})
 
+    def test_hitcounts_vdoms_never_mix(self):
+        multi = json.dumps([{"vdom": "OFFICE", "results": [{"policyid": 1, "hit_count": 7}]},
+                            {"vdom": "root", "results": [{"policyid": 1, "hit_count": 0}, {"policyid": 2, "hit_count": 3}]}])
+        self.assertEqual(F.parse_hitcounts(multi, "OFFICE"), {"1": 7})
+        self.assertEqual(F.parse_hitcounts(multi, "root"), {"1": 0, "2": 3})
+        self.assertRaisesRegex(ValueError, "VDOMs OFFICE, root", F.parse_hitcounts, multi)       # no VDOM given: refused
+        self.assertRaisesRegex(ValueError, "not DMZ", F.parse_hitcounts, multi, "DMZ")
+        two = IPROPE_6X + IPROPE_6X.replace("hit count:663", "hit count:0")                    # two VDOMs, none named
+        self.assertRaisesRegex(ValueError, "Policy 2 has two", F.parse_hitcounts, two, "root")
+        self.assertEqual(F.parse_hitcounts(IPROPE_6X * 2, "root"), {"2": 663, "5": 1})       # the same paste twice
+        csv_ = "ID,VDOM,Hit Count\n1,OFFICE,7\n1,root,0\n"
+        self.assertEqual(F.parse_hitcounts(csv_, "OFFICE"), {"1": 7})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

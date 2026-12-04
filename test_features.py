@@ -860,6 +860,17 @@ class Endpoints(unittest.TestCase):
         st, _ = self.call("POST", "/api/hitcounts", json.dumps({"results": [{"policyid": 9999, "hit_count": 1}]}).encode(), raw=True)
         self.assertEqual(st, 400)                                                   # no rule of this file: counts kept
         self.assertEqual(self.app.STATE["src_model"]["rules"][1]["hits"], 0)
+        # 'vdom=*' answer: policy 1 of VDOM root (0 hits) must not overwrite OFFICE's 7
+        multi = json.dumps([{"vdom": "OFFICE", "results": [{"policyid": int(ids[0]), "hit_count": 7}]},
+                            {"vdom": "root", "results": [{"policyid": int(ids[0]), "hit_count": 0}]}])
+        h = json.loads(self.ok("POST", "/api/hitcounts", multi.encode(), raw=True))
+        self.assertEqual((h["matched"], h["rules"][ids[0]]), (1, 7))
+        an = json.loads(self.ok("POST", "/api/analyze", {}))
+        self.assertNotIn(ids[0], [f["rule"] for f in an["rules"] if f["type"] == "never_hit"])
+        st, out = self.call("POST", "/api/hitcounts", json.dumps({"vdom": "root", "results": [
+            {"policyid": int(ids[0]), "hit_count": 0}]}).encode(), raw=True)
+        self.assertEqual(st, 400)                                                   # only another VDOM: refused
+        self.assertIn(b"VDOM root, not OFFICE", out)
         from test_asa import ASA_SYSTEM
         j = json.loads(self.ok("POST", "/api/source", ASA_SYSTEM.encode(), raw=True, headers={"X-Name": "system.cfg"}))
         self.assertTrue(j["contexts"] and "vdoms" not in j)
@@ -900,7 +911,7 @@ class Endpoints(unittest.TestCase):
         self.assertEqual((j["matched"], j["unmatched"]), (1, 1))
         row = next(x for x in mig["ledger"] if x["kind"] == "rule" and rule in (x["name"], x.get("target")))
         self.assertEqual(e["ref"], {"kind": "rule", "name": row["name"], "status": row["status"]})
-        for bad in ({"text": ""}, {"text": 5}, {"text": "x", "vendor": "cisco"}, [1]):
+        for bad in ({"text": ""}, {"text": 5}, {"text": "x", "vendor": "cisco"}, [1], {"text": "x" * 2_000_001}):
             st, _ = self.call("POST", "/api/errors", bad)
             self.assertEqual(st, 400, bad)
         rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
@@ -918,8 +929,14 @@ class Endpoints(unittest.TestCase):
         self.assertEqual([r["file"] for r in j["summary"]], ["dc.cfg", "dc.cfg", "x.txt"])
         self.assertEqual(j["summary"][0]["vendor"], "asa")
         self.assertTrue(j["summary"][2]["errors"].startswith("failed"))
+        self.assertEqual(j["unused_map"], [])
         z = zipfile.ZipFile(io.BytesIO(self.ok("GET", "/api/download/batch.zip")))
         self.assertTrue({"summary.csv", "dc/report.html", "dc_2/report.json"} <= set(z.namelist()))
+        j = json.loads(self.ok("POST", "/api/batch", {"target": "sophos", "files": files[:1], "ifmap": "nope0 -> Port9\n"}))
+        self.assertEqual(j["unused_map"], ["nope0"])
+        self.ok("POST", "/api/clear", {})                                          # clear forgets the batch zip too
+        st, _ = self.call("GET", "/api/download/batch.zip")
+        self.assertNotEqual(st, 200)
         for bad in ({"target": "sophos", "files": []}, {"target": "nope", "files": files[:1]},
                     {"target": "sophos", "files": [{"name": "a", "data": "!!"}]}, {"target": "sophos", "files": files[:1], "ifmap": 3},
                     {"target": "sophos", "files": files[:1], "opts": {"bogus": 1}}):
