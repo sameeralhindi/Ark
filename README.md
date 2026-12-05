@@ -44,8 +44,8 @@ It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold 
 | ![Map](docs/screenshots/05-map.png) **Map interfaces** to ports and zones, with options | ![Review](docs/screenshots/06-review.png) **Review gate**, VPN keys and the ledger |
 | ![Rule analysis](docs/screenshots/07-rule-analysis.png) **Rule analysis** (shadowed, redundant...) | ![Export](docs/screenshots/08-export.png) **Export** files, reports and checklist |
 | ![Interfaces](docs/screenshots/04-interfaces.png) **Interfaces**, VLANs, zones and where each is used | ![Sanitize](docs/screenshots/09-sanitize.png) **Sanitize** a config before sharing |
-
 | ![Batch](docs/screenshots/11-batch.png) **Batch**: many configs to one vendor | ![Guide](docs/screenshots/12-guide.png) **Built-in guide** per vendor |
+| ![Equivalence](docs/screenshots/13-equivalence.png) **Equivalence check**: sampled flows, source vs output | |
 
 Dark mode:
 

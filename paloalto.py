@@ -2171,10 +2171,14 @@ class _Writer:
             src_t = v["name"] if self.by_if.get(v["name"], {}).get("kind") == "tunnel" else None
             tun = self.if_port.get(src_t) if str(self.if_port.get(src_t, "")).startswith("tunnel.") else None
             lines = []
-            if not tun:                                  # the tunnel interface was not mapped: Ark makes one, zone VPN
+            if not tun:                                  # the tunnel interface was not mapped: Ark makes one
                 tun = next(f"tunnel.{k}" for k in range(1, 10000) if f"tunnel.{k}" not in used)
                 lines.append(f"set network interface tunnel units {tun} comment {_q(_txt(f'Ark: IPsec {g}', 1023))}")
-                zone = self.zone_name("VPN")
+                # its source zone, else a zone of its own (as a mapped interface): one shared VPN zone would let a rule
+                # for one tunnel match traffic of every other tunnel
+                src_zone = (self.by_if[src_t].get("zone") or next((z["name"] for z in self.m["zones"]
+                            if src_t in z["interfaces"]), "") or src_t) if src_t else ""
+                zone = self.zone_name(src_zone or "VPN")
                 self.zmem.setdefault(zone, []).append(tun)
                 self.if_port[src_t or v["name"]], self.if_zone[src_t or v["name"]] = tun, zone
                 if src_t:

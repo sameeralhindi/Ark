@@ -590,6 +590,20 @@ class TestCross(unittest.TestCase):
             self.assertIn(("ospf", f"area {a['id']}"), led, label)
         return out, back
 
+    def test_unmapped_tunnels_keep_their_zones(self):
+        """An IPsec tunnel Ark creates goes to its source zone (else its own), never one shared VPN zone: a rule
+        OVERLAY -> OVERLAY must not also allow traffic of tunnel VPN-DC (found by the equivalence check)."""
+        import migrate, batch
+        m = migrate.read("fortigate", slurp(os.path.join(HERE, "fixtures", "fortigate", "fgt72-hq-vdom.conf")), "x",
+                         {"vdom": "OFFICE"})
+        ifmap = batch.ifmap_for(m, "paloalto", {})
+        r = migrate.run(m, "paloalto", ifmap, {})
+        text = r["files"][0]["content"]
+        self.assertRegex(text, r"set zone OVERLAY network layer3 \[ tunnel\.1 tunnel\.2 \]")
+        self.assertRegex(text, r"set zone VPN-DC network layer3 tunnel\.3")
+        q = migrate.equivalence(m, "paloalto", r["files"], ifmap, 2000)
+        self.assertFalse([d for d in q["differences"] if d["after"]["rule"].startswith("Filiali-tra-loro")])
+
     def test_paloalto_round_trip_every_fixture(self):
         for f in fixture_files("paloalto"):
             if f.endswith(("README.md",)):
