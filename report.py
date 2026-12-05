@@ -343,6 +343,21 @@ def sections(c):
                    [(x["level"], f"{x['file']}:{x['line']}" if x.get("line") else "", x["command"] or x["raw"],
                      " ".join(y for y in (x["kind"], x["name"]) if y), x["reason"],
                      " ".join(y for y in (x["fix"], x["mark"] and f"Ark mark: {x['mark']}") if y)) for x in er], (1, 2, 3)))
+    q = c.get("equivalence")
+    if q:                                                # Review > Equivalence (simulate.equivalence on the re-read output)
+        out.append(f"<h2>Equivalence check ({q['checked']} flows checked, {len(q['differences'])} differences)</h2>"
+                   f"<p><i>{e(q.get('label') or 'sampled, not exhaustive')}</i>: flows built from the rules' own addresses "
+                   "and ports, decided first-match on the source rules and on Ark's output read back.</p>"
+                   + _tbl(("Flow", "Interfaces", "Before (rule)", "Before", "After (rule)", "After"),
+                          [(flow_text(x["flow"]), f"{x['flow'].get('src_if') or 'any'} -> {x['flow'].get('dst_if') or 'any'}",
+                            x["before"]["rule"], x["before"]["action"], x["after"]["rule"], x["after"]["action"])
+                           for x in q["differences"]], (0, 1, 2, 4))
+                   + ("<p>Not simulated:</p><ul>" + "".join(f"<li>{e(t)}</li>" for t in q.get("skipped") or []) + "</ul>"
+                      if q.get("skipped") else ""))
+    cap = [x for x in c.get("capacity") or [] if x.get("level") in ("error", "warn", "info")]
+    if cap:
+        out.append("<h2>Capacity of the new box</h2>" + _tbl(("Item", "In the source", "Limit", "Level", "Where the limit comes from"),
+                   [(x["item"], x["count"], x["limit"] or "", x["level"], x.get("note") or "") for x in cap]))
     if c.get("unparsed"):
         out.append("<h2>Unparsed lines</h2>" + _tbl(("Line", "Text", "Why"),
                    [(r.get("line"), r.get("text"), r.get("why")) for r in c["unparsed"]], (1,)))
@@ -361,6 +376,12 @@ def sections(c):
                    [(d["kind"], d["key"], d["status"], "; ".join(f"{f['field']}: {f['was']} -> {f['now']}" for f in d["fields"]))
                     for d in c["diff"]], (1,)))
     return "".join(out)
+
+
+def flow_text(f):
+    """One simulated flow as 'src -> dst proto/port'."""
+    port = f.get("port")
+    return f"{f.get('src')} -> {f.get('dst')} {f.get('proto')}" + (f"/{port}" if port not in (None, "") else "")
 
 
 def mig_html(c):
@@ -410,4 +431,5 @@ def report_json(c):
                        "decisions": [{"rule": k, "action": v} for k, v in (c.get("decisions") or {}).items()],
                        "hits": c.get("hits") or {},
                        "review": c.get("review") or {"items": [], "forced": False},
-                       "vpns": c.get("vpns") or [], "errors": c.get("errors") or []}, indent=1)
+                       "vpns": c.get("vpns") or [], "errors": c.get("errors") or [],
+                       "equivalence": c.get("equivalence"), "capacity": c.get("capacity") or []}, indent=1)

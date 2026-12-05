@@ -376,3 +376,76 @@ UI (index.html):
   FortiGate policies); a source zone shows each mapped member once, and `"<zone> (not mapped)"` only when none is mapped.
 - SonicWall target: site-to-site policies are `bound-to zone <zone of the WAN port>` (was `bound-to interface X1`).
   Sophos target: phase-2 AES-GCM gets `AuthenticationAlgorithm1 SHA2_256` (API-mandatory; GCM does not use it).
+
+## IPv6, dynamic routing and trust features (2026-12-05)
+
+### IPv6 in the model (every reader and writer)
+- Addresses keep their types (host / subnet / range / fqdn / geo); an IPv6 value is simply an IPv6 literal (`2001:db8::1`, `2001:db8::/64`, `2001:db8::1-2001:db8::9`). `model.family(addr) -> 4 | 6 | 0` (0 = fqdn/geo/any) is the one helper everyone uses (add it to model.py if missing; append only).
+- Groups may mix families only where the vendor allows; writers split per family where the target needs it (e.g. Sophos IPFamily, FortiGate addrgrp6, SonicWall IPv6 objects) and record `changed` in the ledger.
+- Rules: `src`/`dst` may hold IPv6 objects; a rule with both families is fine in the model. Writers emit per-family rules where the target requires it (`<name>_v6`), else one rule.
+- Interfaces: new optional key `ip6` ("2001:db8::1/64" or ""). Routes: `dst`/`gateway` may be IPv6. NAT66/NPTv6/NAT64: note only.
+- Remove the "IPv6 not supported" drops; anything still impossible becomes a note + ledger row.
+
+### Dynamic routing in the model
+`m["bgp"] = {asn, router_id, neighbors: [{ip, remote_as, description, update_source, shutdown, ebgp_multihop}], networks: [cidr], redistribute: ["connected"|"static"|"ospf"]}` or None.
+`m["ospf"] = {router_id, areas: [{id, networks: [cidr], interfaces: [ifname]}], passive: [ifname], redistribute: [...]}` or None.
+Passwords/keys are never read. Readers fill what they can (notes for route-maps, prefix-lists, communities, VRFs); writers emit a basic BGP/OSPF section (with interface names mapped via ifmap), ledger rows `converted`/`partial`, and notes for what is left out. Route-maps/policies: note only.
+
+### Trust features (new modules, then app)
+- `simulate.py`: `equivalence(src_model, out_model, samples=5000) -> {"checked": n, "differences": [{flow: {src, dst, proto, port, src_if, dst_if}, before: {rule, action}, after: {rule, action}}], "skipped": [...]}`. First-match evaluation on each side; flows sampled from rule addresses/services (first/last address of each object, each port range edge); interfaces mapped with the ifmap. `out_model` = the target reader's read() of Ark's own output. Labelled "sampled, not exhaustive".
+- `limits.py`: `LIMITS[vendor][model_pattern] = {policies, addresses, addr_groups, services, vips, ipsec_tunnels, routes, ...}` from official datasheets / maximum-values tables (cite in docs/research/limits.md); `check(m, vendor, model_name) -> [{item, count, limit, level}]`; unknown model -> vendor defaults with an "unknown model" note.
+- `project.py`: `save(state_dict, password=None) -> bytes` and `load(bytes, password=None) -> state_dict`; encrypted with Windows DPAPI (ctypes CryptProtectData, user scope) plus optional password entropy; header `ARKPROJ1`; contains the source/target file bytes, ifmap, options, decisions, resolved items, merges, hit counts, extra routes, renames - never typed VPN keys. Opening on another Windows user/PC fails with a clear message.
+- Bulk rename (`names.py` append): `bulk_rename(m, kind, mode, a, b) -> {old: new}` with modes prefix / suffix / replace / regex / upper / lower; rewrites every reference (reuse analyze's reference rewrite), validates limits via `fit`, undo-able like merges.
+
+#### Trust modules as built (2026-12-05) - additions only, nothing above changed meaning
+- `simulate.equivalence(src_model, out_model, samples=5000, ifmap=None)`: `ifmap` is the map migrate.run() used (None = interfaces kept their names). Result also has `"label": "sampled, not exhaustive"`; `before`/`after` also carry `"id"` (rule id, "" for the implicit deny `"(implicit deny)"`). `skipped` is a list of plain sentences (unmapped interfaces, NAT not simulated, users/schedules taken as matching, App-IDs evaluated by services, FQDN/geo flows matched by name only). Flows are in source terms (source interface names).
+- `limits.check(m, vendor, model_name="") -> [{item, count, limit, level, note}]`: `note` (where the limit comes from) added; `level` is `error` (over a published limit of that model) / `warn` (>= 90 %, or over a vendor default) / `ok` / `info`. An unknown model (or a vendor that publishes none: Sophos, Huawei) gives a first row `{item: "model", count: 0, limit: 0, level: "info", note: "unknown model ..."}`. Items: policies, addresses, addr_groups, services, svc_groups, nat_rules, ipsec_tunnels, routes, zones, vlans, vlans_tunnels (only those the vendor publishes per model are checked). `limits.lookup(vendor, model_name) -> (pattern, row)`.
+- `project.save(state, password=None) -> bytes` / `project.load(data, password=None) -> state`: file = `ARKPROJ1` + flag (`P` password / `-`) + 16-byte salt + DPAPI blob; bytes survive at any depth; every `vpn_keys` key is dropped at any depth. Errors are `ValueError` with the message to show (password needed / wrong password / other Windows user or PC / not an Ark project / damaged).
+- `names.bulk_rename(m, kind, mode, a="", b="", vendor=None, only=None, history=None) -> {old: new}`: kind address / addr_group / service / svc_group / rule; `only` limits it to those names; built-in names and VIPs are never renamed; `vendor` (default m["vendor"]) picks the `fit` rules; with `history` (analyze's merge history list) one entry `{"snapshot", "merged": [], "renamed": {kind, mode, map}}` is pushed, so `analyze.undo(m, history)` reverts it. m["renames"][kind] and ledger rows follow the new names. Raises ValueError for an unknown kind/mode, empty text, or a bad regex.
+
+#### Integration in the app (2026-12-05) - endpoints and shapes added; nothing above changed meaning
+
+| Method + path | Body | Returns |
+|---|---|---|
+| POST `/api/equivalence` | `{}` | `simulate.equivalence` of the source model vs the target reader's `read()` of the current output (`migrate.equivalence`; cross-vendor: the run's first file and its ifmap; FGT->FGT: file B and the port map; a FortiGate output is read in the source model's VDOM) plus `"target": vendor`. Kept for the post report while that run is current. 400 before a run. |
+| POST `/api/capacity` | `{"model": str (<= 60, no control characters)}` | `{"vendor", "model", "rows": limits.check(source model, target vendor, model)}`; the name is kept (`/api/session` `tgt_model_name`) until the target changes. 400 without a target vendor or a bad name. |
+| POST `/api/rename` | `{"kind": address\|addr_group\|service\|svc_group\|rule, "mode": prefix\|suffix\|replace\|regex\|upper\|lower, "a", "b", "only"?: [names], "preview"?: bool}` | preview: `{"map": {old: new}, "applied": false}` (worked on a copy). Apply: `names.bulk_rename` on the source model with the merge history (target vendor's `fit` rules) -> `{"map", "applied": true, "history": analyze.merged, "renames": [{kind, mode, map}], "last_op": "rename"\|"merge"\|"", "msummary": model summary or null (FortiGate backup summary)}`; the run is dropped. 400 bad kind/mode/regex/text, FGT->FGT engine. |
+| POST `/api/rename/undo` | `{}` | undoes the last history entry when it is a rename (same answer, `map` = new -> old); 400 when the last entry is a merge or there is none. |
+| POST `/api/project/save` | `{"password"?: str (<= 200), "ui"?: {...}}` | the `.arkproj` file (`application/octet-stream`, `<hostname>.arkproj`) from `project.save`. Holds: both files' bytes and names, VDOM, ASA reader options (extra routes), merges and renames as the requests that made them, hit counts per rule id, the target model name, and the page's `ui` keys `ifmap, opts, decisions, resolved, autoZones, map, host, header, tmodel, dupKeep` (anything else, e.g. typed VPN keys, is dropped). 400 before a source is loaded. |
+| POST `/api/project/open` | `{"data": base64 of the .arkproj, "password"?: str}` | state rebuilt (files read again, merges / renames / hit counts applied again; no run) -> `{"ui": {...}, "session": <same as GET /api/session>}`. 400 with `project.load`'s message: password needed, wrong password, other Windows user or PC, not an Ark project / damaged, newer layout. |
+
+Shapes added to existing answers:
+- `/api/migrate` and `/api/convert` take optional `"model"` (target model name; omitted = keep the last) and return `"capacity": [limits rows]`. Rows at `error` add an error note `{level: "error", area: "capacity", kind: "capacity", name: item, msg, fix}` (Review: action required, Fix here = Map); `warn` rows add an `info` note. No model name: no notes.
+- `/api/session`: `tgt_model_name`, `renames_done: [{kind, mode, map}]`, `last_op`; FortiGate backup `summary.routing = {bgp, ospf, routes6} | null` (from the model reader). `msummary` is sent for any source read on the model path (FortiGate too). Model summary `rows[]` (and `/api/mapinfo` `rows`) gain `ip6`; `migrate.used_interfaces` counts interfaces with `ip6`, BGP update-sources and OSPF area / passive interfaces.
+- History entries made by `/api/rename` carry `"req"` (the request), so an ASA re-read (`/api/routes`, reader options) and a project open replay merges and renames in order (`app.replay`).
+- Support matrix: the row "Dynamic routing (OSPF/BGP)" is replaced by "IPv6", "BGP" and "OSPF" (last three rows of every pair). FGT->FGT: Supported (copied). Every other pair, the hand-written ones too: reader row combined with writer row; Sophos source BGP/OSPF is Manual (the export has no routing entity). Counts from the model: IPv6 = IPv6 address objects + interfaces with `ip6` + IPv6 routes; BGP = neighbors (1 if BGP has none); OSPF = areas. `support.asa_counts` / `fgt_counts` no longer count dynamic routing.
+- Post report and `report.json`: "Equivalence check (n flows checked, m differences)" with the label, a table Flow / Interfaces / Before (rule) / Before / After (rule) / After and the not-simulated list (`"equivalence"`: the `/api/equivalence` answer or null); "Capacity of the new box" (`"capacity"`: limits rows; pre report too once a model is set).
+- `batch`: summary.csv gains a last column `differences` ("n of m sampled flows", 1000 flows per file; empty when the check could not run) and each file's report has the equivalence section.
+
+UI (index.html): header "Project" menu (Save project... with an optional password; Open project... asks for the password only when the file has one, then goes to Map: convert again to review). Summary: FortiGate Routing tab adds IPv6 static routes and BGP / OSPF tables; model summaries rename "Routes" to "Routing" (static routes + BGP / OSPF), show an IPv6 column on Interfaces and an IPv6 / BGP / OSPF line on Overview. Addresses / Services tabs (not FGT->FGT): "Rename..." dialog (kind, mode, text, Preview old -> new, Apply) and "Undo rename"; the FortiGate summary tags renamed objects "-> new". Map pages: "New box model" field (prefilled from the target backup's model) with fits / near / over-limit tags; support panel line "Capacity of X". Review: tab "Equivalence" (runs on open; checked, differences, label, table; Run again).
+- Optional model keys the readers / writers already use (additions, documented here): OSPF area `"type"` (`normal|stub|nssa`;
+  PAN-OS and SonicWall readers set it, Sophos / SonicWall writers use it) and `bgp["lost"]` / `ospf["lost"]` (ASA reader: what
+  was left out, so the ledger row is `partial`). Ledger rows for routing are `("bgp", "AS <asn>")`, `("bgp", "neighbor <ip>")`,
+  `("ospf", "OSPF")`, `("ospf", "area <id>")` in the FortiGate, ASA, Sophos, PAN-OS and SonicWall writers; the Huawei module
+  names them by AS number / router ID (not unified yet).
+
+#### Review fixes (2026-12-05) - additions only, nothing above changed meaning
+- OSPF area `"type"` (`stub|nssa`) is now also read by the FortiGate (`set type`), ASA (`area N stub|nssa`) and Huawei
+  (area view `stub` / `nssa`) readers and written by the FortiGate, ASA and Huawei writers (all six vendors carry it).
+- `bgp["lost"]` / `ospf["lost"]` (str) are set by the FortiGate, ASA, Huawei and SonicWall readers. A redistribution with
+  a filter (route-map / route-policy) is no longer put in `redistribute` (written unfiltered it would advertise every route
+  of that kind): it goes to `lost`. `migrate.run` makes the writer's process rows (`bgp` / `ospf` rows that are not
+  `neighbor ...` / `area ...`) `partial` with "left out by the reader: ..." when `lost` is set.
+- A BGP section in which no neighbor is written is `partial` ("peers with nobody") on every writer.
+- `migrate.default_ifmap`: a used source loopback gets a new loopback port where the target has them (FortiGate: same
+  name; PAN-OS `loopback.N`; Huawei `LoopBackN`; ASA `LoopbackN`) and no zone of its own (unless the source gave one).
+  Sophos and SonicWall have none: the interface row says so.
+- `migrate.equivalence`: an ASA output whose interfaces were written `shutdown` (option) is read as if they were up, and
+  `skipped` says so; an empty output raises "The output is empty ..." instead of "convert first".
+  `simulate` also samples four interior addresses per object (first+1, last-1, the two middle ones).
+- App: `/api/merge/undo` is refused (400) when the last history entry is a rename; FortiGate to FortiGate capacity counts
+  every VDOM of the backup; project `ui.opts` keeps `migrate.OPTION_KEYS` only (save and open); a project that fails to read
+  leaves the loaded session as it was; FortiGate headers with a two-part version (`5.02`, `7.04`) are accepted.
+- Accepted exception: `/api/session` / `/api/convert` `result.cli` (FortiGate to FortiGate) is the paste-ready CLI and keeps
+  the backup's ENC values and certificate keys, as the file B download does; it only goes to the local page. Reports,
+  ledger, report.json, the zip and project files hold none.

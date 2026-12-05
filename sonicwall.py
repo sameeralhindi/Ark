@@ -22,6 +22,14 @@ How SonicOS objects land in the model:
               on Review, else a RANDOM one and the policy left disabled (Error mark). Support row "IPsec site-to-site",
               SonicWall as target: Partial - "site-to-site VPN policy, one proposal per phase; key typed on Review, else
               RANDOM and disabled (any remote / route-based by hand)".
+  IPv6        address-object/-group ipv6, access-rule ipv6, 'interface ipv6 X0' (ip6 + its gateway = the ::/0 route) and
+              route-policy ipv6 are read and written; a group holding both families is split (<name>_v6), a rule with both
+              families becomes an IPv4 and an IPv6 rule (<name>_v6). nat-policy ipv6 (NAT66/NAT64): note + ledger only.
+              .exp: IPv6 objects and rules only (interface/route keys are not documented).
+  BGP / OSPF  SonicOS Advanced Routing (ZebOS): 'routing' / 'mode advanced' / 'bgp' | 'ospf' opens the ZebOS shell; Ark
+              reads and writes router bgp (AS, router ID, neighbors, IPv4 + IPv6 networks, redistribute) and router ospf
+              (OSPFv2: router ID, network/area, stub/nssa, passive, redistribute). Passwords and keys are never read;
+              route-maps, prefix-lists, communities, VRFs, OSPFv3, RIP: notes.
 Sources, syntax tables and open questions: docs/research/sonicwall.md, docs/research/ipsec-sophos-sonicwall.md.
 """
 import base64, binascii, ipaddress, re, secrets, shlex, sys, urllib.parse
@@ -45,6 +53,17 @@ ICMP = {0: "echo-reply", 3: "destination-unreachable", 4: "source-quench", 5: "r
         18: "address-mask-reply", 30: "traceroute", 31: "datagram-error", 32: "mobile-host-redirect",
         35: "mobile-registration-request", 36: "mobile-registration-reply", 37: "domain-name", 38: "domain-name-reply"}
 ICMP_BY_NAME = {v: k for k, v in ICMP.items()}
+# SonicOS 7 'service-object NAME icmpv6 <sub-type>' names (E-CLI guide) by ICMPv6 type number (IANA); spelling as SonicOS
+ICMP6 = {1: "destination-unreachable", 2: "packet-too-big", 3: "time-exceeded", 4: "parameter-problem", 128: "echo-request",
+         129: "echo-reply", 130: "multicast-listener-query", 131: "multicast-listener-report", 132: "multicast-listener-done",
+         133: "router-solicitation", 134: "router-advertisement", 135: "neighbour-solicitation",
+         136: "neighbour-advertisement", 137: "redirect", 138: "router-renumbering", 139: "node-query",
+         140: "node-response", 141: "inverse-nd-solicitation", 142: "inverse-nd-advertisement",
+         143: "v2-multicast-listerner-report", 144: "home-discover-request", 145: "home-discover-reply",
+         146: "mobile-prefix-solicitation", 147: "mobile-prefix-advertisement", 148: "certification-path-solicitation",
+         149: "certification-path-advertisement", 151: "multicast-router-advertisement",
+         152: "multicast-router-solicitation", 153: "multicast-router-termination", 154: "fmipv6", 155: "rpl-control"}
+ICMP6_BY_NAME = {v: k for k, v in ICMP6.items()}
 # SonicOS 7 E-CLI proposal values (guide: 'proposal ike' / 'proposal ipsec'); keys are fortigate_ir._prop spellings
 VPN_ENC1 = {"des": "des", "3des": "triple-des", "aes128": "aes-128", "aes192": "aes-192", "aes256": "aes-256"}
 VPN_ENC2 = dict(VPN_ENC1, aes128gcm="aes-gcm16-128", aes256gcm="aes-gcm16-256")
@@ -65,6 +84,43 @@ def _ip(v):
         return ""
 
 
+def _ip6(v):
+    try:
+        return str(ipaddress.IPv6Address(str(v).strip()))
+    except ValueError:
+        return ""
+
+
+def _classify(v):
+    """model.classify plus IPv6 literals (host, prefix, 'a-b' range)."""
+    s = str(v).strip()
+    lo, _, hi = s.partition("-")
+    try:
+        if hi:
+            a, b = ipaddress.IPv6Address(lo.strip()), ipaddress.IPv6Address(hi.strip())
+            return ("host", str(a)) if a == b else ("range", f"{a}-{b}")
+        n = ipaddress.IPv6Network(s, strict=False)
+        return ("host", str(n.network_address)) if n.prefixlen == 128 else ("subnet", str(n))
+    except ValueError:
+        return model.classify(s)
+
+
+def _net(a):
+    """model.network_of for both families (IPv6 range -> smallest covering prefix), or None."""
+    if not a or model.family(a) != 6:
+        return model.network_of(a) if a else None
+    try:
+        if a["type"] == "range":
+            lo, hi = (ipaddress.IPv6Address(x.strip()) for x in a["value"].split("-"))
+            n = ipaddress.IPv6Network(f"{lo}/128")
+            while hi not in n and n.prefixlen > 0:
+                n = n.supernet()
+            return n
+        return ipaddress.IPv6Network(a["value"], strict=False)
+    except ValueError:
+        return None
+
+
 def _gone(m, level, area, kind, name, msg, status="unsupported"):
     """A source object the reader does not carry: its note and its ledger row (reason = the note)."""
     note(m, level, area, msg)
@@ -75,8 +131,8 @@ def _gone(m, level, area, kind, name, msg, status="unsupported"):
 _PAIRS = re.compile(r"^&?[A-Za-z][\w.\-]*=[^&\n]*[&\n][A-Za-z][\w.\-]*=")
 _KEYS = re.compile(r"(?:^|[&\n])(?:buildNum|shortProdName|addrObjId_\d+|svcObjId_\d+|policyAction_\d+|zoneObjId_\d+|"
                    r"iface_name_\d+|natPolicyOrigSrc_\d+)=")
-_CLI = re.compile(r"^(?:address-object (?:ipv4|fqdn)|address-group ipv4|service-object|service-group|access-rule ipv4|"
-                  r"nat-policy ipv4|route-policy ipv4) ", re.M)
+_CLI = re.compile(r"^(?:address-object (?:ipv4|ipv6|fqdn)|address-group ipv[46]|service-object|service-group|"
+                  r"access-rule ipv[46]|nat-policy ipv[46]|route-policy ipv[46]) ", re.M)
 
 
 def _b64(t):
@@ -112,7 +168,7 @@ def detect(text):
 
 # ---- read --------------------------------------------------------------------------------------------------------
 def read(data, name=""):
-    m = model.empty(VENDOR)
+    m = model.empty(VENDOR, bgp=None, ospf=None)
     try:
         text = data.decode("utf-8-sig", "replace") if isinstance(data, bytes) else str(data)
         kind, text = _kind(text)
@@ -245,13 +301,34 @@ def _read_kv(m, kv):
             defined.add(n)
             m["addresses"].append(dict(model.addr(n, "fqdn", g("addrObjFqdn", i).strip()), zone=g("addrObjFqdnZone", i)))
     gone = {}
-    for fam, what in (("addrObjMacId_", "MAC"), ("addrObjV6Id_", "IPv6")):
-        for i in _idx(kv, fam):
-            n = kv[f"{fam}{i}"]
-            if n and n not in defined:
-                gone[n] = f"{what} address object"
-                _gone(m, "info", "address", "address", n, f"{what} address object {n} is not carried (Ark converts IPv4 "
-                      "firewall policy only).")
+    for i in _idx(kv, "addrObjMacId_"):
+        n = kv[f"addrObjMacId_{i}"]
+        if n and n not in defined:
+            gone[n] = "MAC address object"
+            _gone(m, "info", "address", "address", n, f"MAC address object {n} is not carried (no other vendor matches "
+                  "firewall rules on MAC addresses the same way).")
+    for i in _idx(kv, "addrObjV6Id_"):                  # IPv6 keys: faridlav/SonicWallParser only (UNCONFIRMED)
+        n, t = g("addrObjV6Id", i), g("addrObjV6Type", i).strip()
+        if not n or n in defined:
+            continue
+        defined.add(n)
+        ip1, ip2, pl = _ip6(g("addrObjV6Ip1", i)), _ip6(g("addrObjV6Ip2", i)), g("addrObjV6PrefixLen", i).strip()
+        if t == "8":
+            m["addr_groups"].append({"name": n, "members": [], "comment": ""})
+            continue
+        if t == "1" and ip1:
+            a = model.addr(n, "host", ip1)
+        elif t == "2" and ip1 and ip2:
+            a = model.addr(n, *_classify(f"{ip1}-{ip2}"))
+        elif t == "4" and ip1 and pl.isdigit() and int(pl) <= 128:
+            a = model.addr(n, *_classify(f"{ip1}/{pl}"))
+        else:
+            gone[n] = "IPv6 address object of an unknown kind"
+            _gone(m, "warn", "address", "address", n, f"IPv6 address object {n}: type {t or '?'} ({g('addrObjV6Ip1', i)} "
+                  f"{g('addrObjV6Ip2', i)} /{pl}) is not a host, range, network or group; not carried.")
+            continue
+        a["zone"] = g("addrObjV6Zone", i)
+        m["addresses"].append(a)
     _members(m, kv, "addro_atomToGrp_", "addro_grpToGrp_", m["addr_groups"], {a["name"] for a in m["addresses"]}, gone, "address")
     # services
     sdef = set()
@@ -271,43 +348,48 @@ def _read_kv(m, kv):
             continue
         m["services"].append(s)
     _members(m, kv, "so_atomToGrp_", "so_grpToGrp_", m["svc_groups"], {s["name"] for s in m["services"]}, gone, "service")
-    # rules (IPv4); order: zone pair as first seen, then policyPriority (7.x) / index inside the pair
-    idx = _idx(kv, "policyAction_")
-    pair_at = {}
-    for i in idx:
-        pair_at.setdefault((g("policySrcZone", i), g("policyDstZone", i)), len(pair_at))
-    prio = lambda i: int(g("policyPriority", i)) if g("policyPriority", i).strip().isdigit() else 0
+    # rules, IPv4 then IPv6 (keys ...V6_N, faridlav only: UNCONFIRMED); order: zone pair as first seen, then
+    # policyPriority (7.x) / index inside the pair
     have, defaults = _have(m), 0
-    for i in sorted(idx, key=lambda i: (pair_at[(g("policySrcZone", i), g("policyDstZone", i))], prio(i), i)):
-        act, why = g("policyAction", i).strip(), []
-        if act not in ACTION_IN:
-            why.append(f"SonicOS action value {act or '?'} is not known")
-        r = model.rule(str(i), name=g("policyName", i), enabled=g("policyEnabled", i).strip() == "1",
-                       src_if=[g("policySrcZone", i) or ANY], dst_if=[g("policyDstZone", i) or ANY],
-                       src=[g("policySrcNet", i) or ANY], dst=[g("policyDstNet", i) or ANY],
-                       services=[g("policyDstSvc", i) or ANY], action=ACTION_IN.get(act, "deny"),
-                       log=_on(g("policyLog", i)), schedule=g("policyTime", i).strip(), comment=g("policyComment", i),
-                       line=i)
-        whom = g("policyWhom", i).strip()
-        if whom not in ("", "0"):
-            r["users"] = [whom]
-        if g("policySrcSvc", i).strip():
-            why.append(f"source port service {g('policySrcSvc', i)} is not carried")
-        if g("policyDefaultRule", i).strip() == "2":     # 7.x built-in default rule: the new box has its own
-            model.ledger(m, "rule", str(i), "skipped", "built-in SonicOS default access rule: not carried (the target "
-                         "has its own defaults)", "If it was changed on the old box, change it on the new one by hand.")
-            defaults += 1
-            continue
-        _rule_refs(m, r, why, gone, have)
-        m["rules"].append(r)
+    for sfx, pre in (("", ""), ("V6", "v6-")):
+        G = lambda k, i: g(k + sfx, i)
+        idx = _idx(kv, f"policyAction{sfx}_")
+        pair_at = {}
+        for i in idx:
+            pair_at.setdefault((G("policySrcZone", i), G("policyDstZone", i)), len(pair_at))
+        prio = lambda i: int(G("policyPriority", i)) if G("policyPriority", i).strip().isdigit() else 0
+        for i in sorted(idx, key=lambda i: (pair_at[(G("policySrcZone", i), G("policyDstZone", i))], prio(i), i)):
+            act, why = G("policyAction", i).strip(), []
+            if act not in ACTION_IN:
+                why.append(f"SonicOS action value {act or '?'} is not known")
+            r = model.rule(pre + str(i), name=G("policyName", i), enabled=G("policyEnabled", i).strip() == "1",
+                           src_if=[G("policySrcZone", i) or ANY], dst_if=[G("policyDstZone", i) or ANY],
+                           src=[G("policySrcNet", i) or ANY], dst=[G("policyDstNet", i) or ANY],
+                           services=[G("policyDstSvc", i) or ANY], action=ACTION_IN.get(act, "deny"),
+                           log=_on(G("policyLog", i)), schedule=G("policyTime", i).strip(),
+                           comment=G("policyComment", i), line=i)
+            whom = G("policyWhom", i).strip()
+            if whom not in ("", "0"):
+                r["users"] = [whom]
+            if G("policySrcSvc", i).strip():
+                why.append(f"source port service {G('policySrcSvc', i)} is not carried")
+            if G("policyDefaultRule", i).strip() == "2":     # 7.x built-in default rule: the new box has its own
+                model.ledger(m, "rule", r["id"], "skipped", "built-in SonicOS default access rule: not carried (the "
+                             "target has its own defaults)", "If it was changed on the old box, change it on the new one "
+                             "by hand.")
+                defaults += 1
+                continue
+            _rule_refs(m, r, why, gone, have)
+            if sfx:
+                _pin6(m, r, have)
+            m["rules"].append(r)
     if defaults:
         note(m, "info", "rule", f"{defaults} built-in default access rules (policyDefaultRule=2) were not carried: the new "
              "box has its own. If any was changed on the old box, change it on the new one by hand.")
-    v6 = _idx(kv, "policyActionV6_")
-    for i in v6:
-        model.ledger(m, "rule", f"v6-{i}", "unsupported", "IPv6 access rule: not carried", "Recreate it on the target if needed.")
-    if v6:
-        note(m, "info", "rule", f"{len(v6)} IPv6 access rules are not carried (Ark converts IPv4 firewall policy only).")
+    if _idx(kv, "addrObjV6Id_") or _idx(kv, "policyActionV6_"):
+        note(m, "info", "interface", "IPv6 objects and rules were read; IPv6 interface addresses and IPv6 routes are not "
+             "read from a .exp (their keys are not documented): set them on the target, or load the E-CLI text "
+             "(show current-config) instead.")
     # NAT
     for i in _idx(kv, "natPolicyOrigSrc_"):
         _nat(m, g("natPolicyName", i) or f"nat-{i}", ifname(g("natPolicySrcIface", i)), ifname(g("natPolicyDstIface", i)),
@@ -351,8 +433,11 @@ def _read_kv(m, kv):
     if m["vpns"]:
         note(m, "info", "vpn", f"{len(m['vpns'])} site-to-site VPN policies read as a summary (peer, networks, proposals "
              "where certain). The authentication method and keys are not read: re-enter them on the target.")
+    for i in _idx(kv, "natPolicyOrigSrcV6_"):
+        _gone(m, "info", "nat", "nat", f"nat6-{i}", f"IPv6 NAT policy nat6-{i} (NAT66 / NAT64) is not carried: Ark notes "
+              "IPv6 NAT only.", "manual")
     for fam, what in (("userObjId_", "local users"), ("userGroupObjId_", "user groups"), ("schedObjId_", "schedules"),
-                      ("prefs_dhdynstart_", "DHCP scopes"), ("natPolicyOrigSrcV6_", "IPv6 NAT policies")):
+                      ("prefs_dhdynstart_", "DHCP scopes")):
         k = _idx(kv, fam)
         if k:
             note(m, "info", "file", f"{len(k)} {what} are not converted (only rules that use them say so).")
@@ -367,9 +452,9 @@ def _svc_from_exp(n, ipt, p1, p2):
     if ipt in (6, 17):
         a, b = (b, b) if a == 0 and b else (a, b or a)
         return model.svc(n, "tcp" if ipt == 6 else "udp", [] if a == b == 0 else [[min(a, b), max(a, b)]])
-    if ipt == 1:                                         # shortcut: ICMP type read from Port1 when Port1 == Port2 (unverified)
-        return model.svc(n, "icmp", icmp_type=a if a == b and 0 <= a <= 255 else None)
-    if 0 < ipt <= 255 and ipt != 58:
+    if ipt in (1, 58):                                   # shortcut: ICMP type read from Port1 when Port1 == Port2 (unverified)
+        return model.svc(n, "icmp" if ipt == 1 else "icmp6", icmp_type=a if a == b and 0 <= a <= 255 else None)
+    if 0 < ipt <= 255:
         return model.svc(n, "ip", ipproto=ipt)
     return None
 
@@ -419,14 +504,21 @@ def _rule_refs(m, r, why, gone, have):
             model.ledger(m, "rule", r["id"], "disabled", f"written disabled: {r['disabled_why']}", "Fix it, then enable it.")
 
 
+def _pin6(m, r, have):
+    """An IPv6 rule with any/any addresses gets destination '::/0' (IPv6 any), so no writer turns it into an IPv4 rule."""
+    if r["src"] == [ANY] and r["dst"] == [ANY]:
+        r["dst"] = [_addr_ref(m, "::/0")]
+        have[0].add("::/0")
+
+
 def _addr_ref(m, x):
-    """Address name or literal (host/network/range) -> model name (literals become objects), ANY, or None."""
+    """Address name or literal (host/network/range, IPv4 or IPv6) -> model name (literals become objects), ANY, or None."""
     x = str(x or "").strip()
     if x in ("", "any", "Any") or x.lower() == "any":
         return ANY
     if any(a["name"] == x for a in m["addresses"]) or any(g_["name"] == x for g_ in m["addr_groups"]):
         return x
-    t, v = model.classify(x)
+    t, v = _classify(x)
     if t in ("host", "subnet", "range"):
         if not any(a["name"] == x for a in m["addresses"]):
             m["addresses"].append(model.addr(x, t, v))
@@ -485,19 +577,20 @@ def _nat(m, n, in_if, out_if, os_, od, osv, ts, td, tsv, enabled, reflexive, com
         m["nat"].append(model.nat(n, "identity", **kw))
 
 
-def _route(m, key, src, dst, svc, gw, iface, metric, comment):
+def _route(m, key, src, dst, svc, gw, iface, metric, comment, six=False):
     if str(src).strip().lower() not in ("", "any") or str(svc).strip().lower() not in ("", "any"):
         return _gone(m, "warn", "route", "route", key, f"Route {key} matches on source or service (policy-based routing); "
                      "not carried.")
     d = _addr_ref(m, dst)
     a = next((a for a in m["addresses"] if a["name"] == d), None) if d not in (None, ANY) else None
-    net = "0.0.0.0/0" if d == ANY else (model.network_of(a) if a and a["type"] in ("host", "subnet") else None)
-    g = _ip(gw) or next((a["value"] for a in m["addresses"] if a["name"] == gw and a["type"] == "host"), "")
-    if net is None or (gw and not g and str(gw).strip().lower() not in ("default", "0.0.0.0")):
+    net = ("::/0" if six else "0.0.0.0/0") if d == ANY else (_net(a) if a and a["type"] in ("host", "subnet") else None)
+    g = _ip(gw) or _ip6(gw) or next((a["value"] for a in m["addresses"] if a["name"] == gw and a["type"] == "host"), "")
+    if net is None or (gw and not g and str(gw).strip().lower() not in ("default", "0.0.0.0", "::")):
         return _gone(m, "warn", "route", "route", key, f"Route {key}: destination {dst or 'any'} / gateway {gw or '-'} is "
                      "not a plain network and host; not carried.")
     met = int(metric) if str(metric).strip().isdigit() else 1
-    m["routes"].append(model.route(str(net), "" if g == "0.0.0.0" else g, "" if iface == ANY else iface, met, True, comment))
+    m["routes"].append(model.route(str(net), "" if g in ("0.0.0.0", "::") else g, "" if iface == ANY else iface, met, True,
+                                   comment))
 
 
 def _nets(m, name):
@@ -550,8 +643,13 @@ SUB = {   # sub-commands that may follow their block at column 0 (flat scripts) 
                    "destination", "service", "translated-source", "translated-destination", "translated-service"},
     "route-policy": {"name", "uuid", "comment", "metric", "distance", "interface", "source", "destination", "service",
                      "gateway"},
+    "routing": {"mode", "bgp", "ospf", "ospfv3", "rip", "ripng", "nsm", "policy"},
+    "router": {"bgp", "neighbor", "network", "redistribute", "ospf", "router-id", "passive-interface", "area",
+               "address-family", "exit-address-family", "default-information", "summary-address", "timers", "distance",
+               "maximum-paths", "auto-summary", "synchronization", "aggregate-address"},
 }
-SKIP = re.compile(r"^(configure( terminal)?|commit( best-effort)?|commit-with-exit|end|cancel|cli .*|show .*|% .*)$")
+SKIP = re.compile(r"^(configure( terminal)?|commit( best-effort)?|commit-with-exit|end|cancel|cli .*|show .*|% .*|"
+                  r"write( file| memory| terminal)?|ARS \S+>.*)$", re.I)
 
 
 def _tok(s):
@@ -649,7 +747,7 @@ def _read_cli(m, text):
     hn = re.search(r'^\s*firewall-name\s+"?([^"\n]+?)"?\s*$', text, re.M)
     m["hostname"] = hn.group(1) if hn else ""
     blocks, nat_n, rule_n, other = _blocks(text), 0, 0, {}
-    ifs = {}
+    ifs, v6, zs = {}, {}, {"policy": {}, "bgp": [], "ospf": []}
     for ln, t, sub in blocks:
         cmd = t[0]
         try:
@@ -657,43 +755,55 @@ def _read_cli(m, text):
                 sec = next((x[1][1] for x in sub if x[1][0] == "security-type" and len(x[1]) > 1), "")
                 if not any(z["name"] == t[1] for z in m["zones"]):
                     m["zones"].append({"name": t[1], "interfaces": [], "role": SEC_ROLE.get(sec, "")})
-            elif cmd == "interface" and len(t) > 1 and t[1] != "ipv6":
+            elif cmd == "interface" and len(t) > 2 and t[1] == "ipv6":
+                v6[f"{t[2]}:V{t[4]}" if len(t) > 4 and t[3] == "vlan" else t[2]] = [x for _, x in sub]
+            elif cmd == "interface" and any(x[:2] in (["ip", "ospf"], ["ipv6", "ospf"], ["ip", "rip"]) for _, x in sub):
+                note(m, "info", "routing", f"OSPF/RIP settings of interface {t[1]} (cost, priority, timers, authentication) "
+                     "are not carried: set them on the target by hand.")       # ZebOS 'show routing ospf' interface block
+            elif cmd == "interface" and len(t) > 1:
                 _cli_iface(m, t, sub, ifs)
-            elif cmd == "address-object" and len(t) > 2 and t[1] in ("ipv4", "fqdn"):
+            elif cmd == "address-object" and len(t) > 2 and t[1] in ("ipv4", "ipv6", "fqdn"):
                 _cli_addr(m, t, sub, ln)
             elif cmd == "address-object" and len(t) > 2:
-                _gone(m, "info", "address", "address", t[2], f"{t[1].upper()} address object {t[2]} is not carried "
-                      "(Ark converts IPv4 firewall policy only).")
-            elif cmd == "address-group" and len(t) > 2 and t[1] == "ipv4":
+                _gone(m, "info", "address", "address", t[2], f"{t[1].upper()} address object {t[2]} is not carried (no "
+                      "other vendor matches firewall rules on it the same way).")
+            elif cmd == "address-group" and len(t) > 2 and t[1] in ("ipv4", "ipv6"):
                 mem = [x[2] for _, x in sub if len(x) > 2 and x[0] in ("address-object", "address-group")
-                       and x[1] in ("ipv4", "fqdn")]
+                       and x[1] in ("ipv4", "ipv6", "fqdn")]       # SonicOS 7 groups of either kind take both families
                 m["addr_groups"].append({"name": t[2], "members": mem, "comment": ""})
             elif cmd == "service-object" and len(t) > 1:
                 _cli_svc(m, t, sub, ln)
             elif cmd == "service-group" and len(t) > 1:
                 mem = [x[1] for _, x in sub if len(x) > 1 and x[0] in ("service-object", "service-group")]
                 m["svc_groups"].append({"name": t[1], "members": mem, "comment": ""})
-            elif cmd == "access-rule" and len(t) > 1 and t[1] != "ipv6":       # 'ipv4' is left out in SonicOS 6.5
+            elif cmd == "access-rule" and len(t) > 1:                       # 'ipv4' is left out in SonicOS 6.5
                 rule_n += 1
-                _cli_rule(m, t if t[1] == "ipv4" else t[:1] + ["ipv4"] + t[1:], sub, ln, rule_n)
-            elif cmd == "nat-policy" and len(t) > 1 and t[1] != "ipv6":
+                _cli_rule(m, t if t[1] in ("ipv4", "ipv6") else t[:1] + ["ipv4"] + t[1:], sub, ln, rule_n)
+            elif cmd == "nat-policy" and len(t) > 1 and t[1] == "ipv6":
+                nat_n += 1
+                n = next((x[1] for _, x in sub if x[0] == "name" and len(x) > 1), "") or f"nat-{nat_n}"
+                _gone(m, "info", "nat", "nat", n, f"IPv6 NAT policy {n} (NAT66 / NAT64) is not carried: Ark notes IPv6 NAT "
+                      "only.", "manual")
+            elif cmd == "nat-policy" and len(t) > 1:
                 nat_n += 1
                 _cli_nat(m, t if t[1] == "ipv4" else t[:1] + ["ipv4"] + t[1:], sub, nat_n)
-            elif cmd == "route-policy" and len(t) > 1 and t[1] == "ipv4" or cmd == "routing" and \
-                    any(x[0] == "policy" for _, x in sub):
-                specs = [(ln, t[2:], [x for _, x in sub])] if cmd == "route-policy" else \
-                    [(k, x[2 if x[1:2] == ["ipv4"] else 1:], []) for k, x in sub if x[0] == "policy"]   # 6.5: routing / policy
-                for k, x in sub if cmd == "routing" else []:
-                    if x[0] != "policy":
-                        model.unparsed(m, k, " ".join(x), "routing: only route policies are read")
-                for k, head, more in specs:
+            elif cmd == "route-policy" and len(t) > 1 and t[1] in ("ipv4", "ipv6") or cmd == "routing":
+                specs = [(ln, t[2:], [x for _, x in sub], t[1] == "ipv6")] if cmd == "route-policy" else \
+                    [(k, x[2 if x[1:2] in (["ipv4"], ["ipv6"]) else 1:], [], x[1:2] == ["ipv6"])
+                     for k, x in sub if x[0] == "policy"]                  # 6.5: routing / policy
+                if cmd == "routing":                     # 7.x: mode advanced, then the ZebOS shells (bgp, ospf)
+                    _zebos(m, [(k, x) for k, x in sub if x[0] != "policy"], zs)
+                for k, head, more, six in specs:
                     o = _kw(head, 0, {})
                     for x in more:
                         _kw(x, 0, o)
                     val = lambda key: (lambda kv: "" if kv[0] in (None, "any", "default") or not isinstance(kv[1], str)
                                        else kv[1])(o.get(key, (None, None)))
                     _route(m, o.get("name") or f"route-{k}", val("source"), val("destination"), val("service"), val("gateway"),
-                           o.get("interface", ""), o.get("distance") or o.get("metric", ""), o.get("comment", ""))
+                           o.get("interface", ""), o.get("distance") or o.get("metric", ""), o.get("comment", ""), six)
+            elif cmd == "router" or cmd in ("route-map", "access-list") or cmd in ("ip", "ipv6") and len(t) > 1 and \
+                    t[1] in ("prefix-list", "community-list", "as-path", "extcommunity-list", "access-list"):
+                _zebos(m, [(ln, t)] + sub, zs)         # ZebOS text ('show routing bgp|ospf' output)
             elif cmd == "vpn" or (cmd == "policy" and ("site-to-site" in t or "tunnel-interface" in t)):
                 _cli_vpn(m, t, sub)
             elif cmd in ("administration", "firewall-name"):
@@ -701,11 +811,38 @@ def _read_cli(m, text):
             else:
                 other[cmd] = other.get(cmd, 0) + 1
                 model.unparsed(m, ln, " ".join(t), "not read: Ark converts zones, interfaces, objects, rules, NAT, "
-                               "routes and a VPN summary")
+                               "routes, BGP/OSPF and a VPN summary")
         except (IndexError, ValueError) as e:
             model.unparsed(m, ln, " ".join(t), f"could not be read ({type(e).__name__})")
     if other:
         note(m, "info", "file", "CLI sections not converted: " + ", ".join(f"{k} ({v})" for k, v in sorted(other.items())) + ".")
+    for name, sub in v6.items():                         # 'interface ipv6 X0': the IPv6 side of an interface
+        it = ifs.get(name)
+        if it is None:
+            base, _, tag = name.partition(":V")
+            it = ifs[name] = model.iface(name, kind="vlan" if tag else "physical", vlan=int(tag) if tag.isdigit() else None,
+                                         parent=base if tag else "")
+            m["interfaces"].append(it)
+        ip = next((x[1] for x in sub if x[0] == "ip" and len(x) > 1), "")
+        pl = next((x[1] for x in sub if x[0] == "prefix-length" and len(x) > 1), "")
+        gw = next((_ip6(x[1]) for x in sub if x[0] == "gateway" and len(x) > 1), "")
+        try:
+            it["ip6"] = str(ipaddress.IPv6Interface(ip if "/" in ip else f"{ip}/{pl or 64}")) if ip else ""
+        except ValueError:
+            it["ip6"] = ""
+            note(m, "warn", "interface", f"{name}: IPv6 address {ip}/{pl} is not valid and was left out.")
+        if gw:
+            m["routes"].append(model.route("::/0", gw, name, 1, True, f"IPv6 default gateway of {name}"))
+    for p, what in (("bgp", "BGP"), ("ospf", "OSPF")):
+        lst = list(dict.fromkeys(zs[p]))
+        if m.get(p) is not None and lst:
+            msg = f"{what}: not carried (rebuild by hand): " + "; ".join(lst[:20]) + (" ..." if len(lst) > 20 else "") + "."
+            note(m, "info", "routing", msg)
+            model.ledger(m, p, p, "partial", msg, "Rebuild these settings on the target by hand.")
+            m[p]["lost"] = "; ".join(lst)[:1500]
+    if zs["policy"]:
+        note(m, "info", "routing", "Routing policy objects are not carried (rebuild them by hand and attach them where "
+             "the notes say): " + ", ".join(f"{k} ({v})" for k, v in sorted(zs["policy"].items())) + ".")
     for v in m["vpns"]:                                  # 'bound-to zone WAN': the zone's first interface in the file
         z = v.pop("_zone", "")
         if z:
@@ -715,6 +852,8 @@ def _read_cli(m, text):
     have = _have(m)
     for r in m["rules"]:
         _rule_refs(m, r, r.pop("_why", []), {}, have)
+        if r.pop("_fam", 4) == 6:
+            _pin6(m, r, have)
     for z in m["zones"]:
         role = z.pop("role", "")
         for i in m["interfaces"]:
@@ -725,6 +864,8 @@ def _read_cli(m, text):
 
 def _cli_iface(m, t, sub, ifs):
     name = f"{t[1]}:V{t[3]}" if len(t) > 3 and t[2] == "vlan" else t[1]
+    if name in ifs and not sub:                          # a bare 'interface X0' repeated (e.g. ZebOS output): nothing new
+        return
     it = model.iface(name, kind="vlan" if name != t[1] else "physical", vlan=int(t[3]) if name != t[1] and t[3].isdigit() else None,
                      parent=t[1] if name != t[1] else "")
     ip = mask = gw = ""
@@ -772,14 +913,16 @@ def _cli_addr(m, t, sub, ln):
                 i += 1
     if any(o["name"] == name for o in m["addresses"]):
         return
+    ip = _ip6 if t[1] == "ipv6" else _ip
     if t[1] == "fqdn" and a.get("domain"):
         o = model.addr(name, "fqdn", a["domain"])
-    elif "host" in a and _ip(a["host"]):
-        o = model.addr(name, "host", _ip(a["host"]))
-    elif "network" in a and _ip(a["network"][0]):
-        o = model.addr(name, *model.classify(model.to_cidr(_ip(a["network"][0]), a["network"][1])))
-    elif "range" in a and _ip(a["range"][0]) and _ip(a["range"][1]):
-        o = model.addr(name, "range", f"{_ip(a['range'][0])}-{_ip(a['range'][1])}")
+    elif "host" in a and ip(a["host"]):
+        o = model.addr(name, "host", ip(a["host"]))
+    elif "network" in a and ip(a["network"][0]) and (t[1] == "ipv4" or a["network"][1].isdigit()):
+        o = model.addr(name, *_classify(model.to_cidr(ip(a["network"][0]), a["network"][1]) if t[1] == "ipv4" else
+                                        f"{ip(a['network'][0])}/{a['network'][1]}"))
+    elif "range" in a and ip(a["range"][0]) and ip(a["range"][1]):
+        o = model.addr(name, *_classify(f"{ip(a['range'][0])}-{ip(a['range'][1])}"))
     else:
         model.unparsed(m, ln, " ".join(t), "address object without a host, network, range or domain")
         return _gone(m, "warn", "address", "address", name, f"Address object {name} has no usable value; not carried.")
@@ -798,8 +941,11 @@ def _cli_svc(m, t, sub, ln):
             s = model.svc(name, k, [[lo, hi]])
         elif k == "icmp":
             s = model.svc(name, "icmp", icmp_type=ICMP_BY_NAME.get(x[1]) if len(x) > 1 else None)
+        elif k == "icmpv6" and len(x) > 1 and x[1] in ICMP6_BY_NAME:
+            s = model.svc(name, "icmp6", icmp_type=ICMP6_BY_NAME[x[1]])
         elif k == "custom" and len(x) > 1 and x[1].isdigit():
-            s = model.svc(name, "icmp") if int(x[1]) == 1 else model.svc(name, "ip", ipproto=int(x[1]))
+            n = int(x[1])
+            s = model.svc(name, "icmp") if n == 1 else model.svc(name, "icmp6") if n == 58 else model.svc(name, "ip", ipproto=n)
         elif k in IP_BY_KW:
             s = model.svc(name, "ip", ipproto=IP_BY_KW[k])
     if s is None:
@@ -849,7 +995,7 @@ def _cli_rule(m, t, sub, ln, k):
                    schedule=o.get("schedule", ""), users=[u for u in o.get("users", []) if not u.startswith("excluded none")
                                                           and not u.startswith("included all")],
                    comment=o.get("comment", ""), line=ln, **refs)
-    r["_why"] = why
+    r["_why"], r["_fam"] = why, 6 if t[1] == "ipv6" else 4
     m["rules"].append(r)
 
 
@@ -925,6 +1071,156 @@ def _cli_vpn(m, t, sub):
                 v[k] = int(p[(ph, "lifetime")])
 
 
+REDIST = {"bgp": ("connected", "static", "ospf"), "ospf": ("connected", "static", "bgp")}
+SECRET = re.compile(r"(?i)password|.*key$|secret")
+
+
+def _safe(x):
+    """Tokens of a ZebOS line for a note, cut before any password/key word (its value is never shown)."""
+    k = next((i for i, w in enumerate(x) if SECRET.fullmatch(w)), len(x))
+    return " ".join(x[:k + 1]) + (" (value not read)" if k < len(x) else "")
+
+
+def _zebos(m, rows, zs):
+    """ZebOS lines (SonicOS Advanced Routing: 'router bgp|ospf' sections, from 'show routing bgp|ospf' output or Ark's
+    script) -> m["bgp"] / m["ospf"]. Passwords and keys are never read; what the model cannot hold goes to zs[protocol]
+    (one note and ledger row per protocol, by _read_cli); route-maps, prefix-lists and community lists to zs["policy"]."""
+    cur, af = None, ""
+    for k, x in rows:
+        w, n = x[0], len(x)
+        lst = zs.get(cur) if cur in ("bgp", "ospf") else None
+        if w in ("route-map", "access-list") or w in ("ip", "ipv6") and n > 1 and x[1] in (
+                "prefix-list", "community-list", "as-path", "extcommunity-list", "access-list"):
+            key = w if w in ("route-map", "access-list") else f"{w} {x[1]}"
+            zs["policy"][key] = zs["policy"].get(key, 0) + 1
+            cur = "policy"
+        elif w == "router":
+            p = x[1] if n > 1 else ""
+            if p == "bgp" and n > 2 and x[2].isdigit():
+                cur, af = "bgp", ""
+                m["bgp"] = m.get("bgp") or {"asn": int(x[2]), "router_id": "", "neighbors": [], "networks": [],
+                                            "redistribute": []}
+            elif p == "ospf" and n <= 3:                 # router ospf [process]; 'router ipv6 ospf' / ospf6 = OSPFv3
+                cur, af = "ospf", ""
+                m["ospf"] = m.get("ospf") or {"router_id": "", "areas": [], "passive": [], "redistribute": []}
+            else:
+                cur = "other"
+                msg = f"'{' '.join(x)}' is not carried (Ark carries basic BGP and OSPFv2): rebuild it by hand."
+                note(m, "info", "routing", msg)
+                model.ledger(m, "routing", " ".join(x), "unsupported", msg, "Rebuild it on the target by hand.")
+        elif n == 1 and w in ("bgp", "ospf", "ospfv3", "rip", "ripng", "nsm") or w == "mode" or x[:2] == ["no", "bgp"]:
+            cur = None                                   # routing-mode commands (enter a ZebOS shell, set the mode)
+        elif x[:2] == ["bgp", "extended-asn-cap"]:       # 4-byte AS support (SonicWall KB), set before 'router bgp'
+            continue
+        elif cur in ("policy", "other"):
+            continue                                     # lines of a route-map / other protocol: counted above
+        elif lst is None:
+            model.unparsed(m, k, _safe(x), "routing: not inside a 'router bgp' or 'router ospf' section")
+        elif w == "exit-address-family":
+            af = ""
+        elif w == "address-family":
+            af = " ".join(x[1:])
+            if "vrf" in x or (n > 1 and x[1] not in ("ipv4", "ipv6")):
+                lst.append(f"address-family {af} (VRF / VPN routes)")
+                af = "skip"
+        elif af == "skip" or x in (["no", "synchronization"], ["no", "auto-summary"]):
+            continue
+        elif w == "redistribute" and n > 1:
+            if x[1] in REDIST[cur] and "route-map" in x:     # without its filter it would redistribute every route
+                lst.append(f"{_safe(x)} (not carried: written without its route-map it would redistribute every "
+                           f"{x[1]} route)")
+            elif x[1] in REDIST[cur]:
+                if x[1] not in m[cur]["redistribute"]:
+                    m[cur]["redistribute"].append(x[1])
+                if n > 2:
+                    lst.append(f"{_safe(x)} (metric left out)")
+            else:
+                lst.append(_safe(x))
+        elif cur == "bgp":
+            _zebos_bgp(m["bgp"], x, lst)
+        else:
+            _zebos_ospf(m["ospf"], x, lst)
+
+
+def _cidr(s, mask=None):
+    """'10.0.0.0/24', ('10.0.0.0', '255.255.255.0' | '0.0.0.255') or an IPv6 prefix -> normalised CIDR, or None."""
+    try:
+        return str(ipaddress.ip_network(model.to_cidr(s, mask) if mask else s, strict=False))
+    except ValueError:
+        return None
+
+
+def _zebos_bgp(b, x, lst):
+    w, n = x[0], len(x)
+    if x[:2] == ["bgp", "router-id"] and n > 2 and _ip(x[2]):
+        b["router_id"] = _ip(x[2])
+    elif w == "neighbor" and n > 2:
+        ip, key = _ip(x[1]) or _ip6(x[1]), x[2]
+        nb = next((y for y in b["neighbors"] if y["ip"] == ip), None) if ip else None
+        if key == "remote-as" and n > 3 and x[3].isdigit() and ip:
+            if nb is None:
+                b["neighbors"].append({"ip": ip, "remote_as": int(x[3]), "description": "", "update_source": "",
+                                       "shutdown": False, "ebgp_multihop": 0})
+            else:
+                nb["remote_as"] = int(x[3])
+        elif nb is None:
+            lst.append(f"neighbor {x[1]} {key}" + ("" if ip else " (peer group: members not expanded)"))
+        elif key == "description":
+            nb["description"] = " ".join(x[3:])
+        elif key == "update-source" and n > 3:
+            nb["update_source"] = x[3]
+        elif key == "shutdown":
+            nb["shutdown"] = True
+        elif key == "ebgp-multihop":
+            nb["ebgp_multihop"] = int(x[3]) if n > 3 and x[3].isdigit() else 255
+        elif key != "activate":
+            lst.append(_safe(x) if SECRET.fullmatch(key) else f"neighbor {ip} {' '.join(x[2:4])}")
+    elif w == "network" and n > 1:
+        net = _cidr(x[1]) if "/" in x[1] else _cidr(x[1], x[3]) if n > 3 and x[2] == "mask" else None
+        if net is None:
+            lst.append(f"network {' '.join(x[1:])} (classful, no mask)")
+            return
+        if net not in b["networks"]:
+            b["networks"].append(net)
+        if "route-map" in x or "backdoor" in x:
+            lst.append(f"network {net} {' '.join(x[2:])}")
+    else:
+        lst.append(_safe(x))
+
+
+def _ospf_area(o, aid):
+    a = next((a for a in o["areas"] if a["id"] == aid), None)
+    if a is None:
+        a = {"id": aid, "networks": [], "interfaces": []}
+        o["areas"].append(a)
+    return a
+
+
+def _zebos_ospf(o, x, lst):
+    w, n = x[0], len(x)
+    if (x[:2] == ["ospf", "router-id"] and n > 2 or w == "router-id" and n > 1) and _ip(x[-1]):
+        o["router_id"] = _ip(x[-1])
+    elif w == "network" and "area" in x[2:4] and x.index("area") + 1 < n:
+        i = x.index("area")
+        net = _cidr(x[1]) if i == 2 and "/" in x[1] else _cidr(x[1], x[2]) if i == 3 else None
+        area = x[i + 1]
+        if net is None or model.family(net) != 4 or not re.fullmatch(r"\d+(\.\d+\.\d+\.\d+)?", area):
+            lst.append(_safe(x))
+            return
+        a = _ospf_area(o, area)
+        if net not in a["networks"]:
+            a["networks"].append(net)
+    elif w == "area" and n == 3 and x[2] in ("stub", "nssa") and re.fullmatch(r"\d+(\.\d+\.\d+\.\d+)?", x[1]):
+        _ospf_area(o, x[1])["type"] = x[2]               # optional area key (as the PAN-OS reader): normal|stub|nssa
+    elif w == "passive-interface" and n == 2 and x[1] != "default":
+        if x[1] not in o["passive"]:
+            o["passive"].append(x[1])
+    elif w == "area":
+        lst.append(" ".join(x[:3]) + (" ..." if n > 3 else ""))    # stub/nssa/range/authentication: keys never shown
+    else:
+        lst.append(_safe(x))
+
+
 def check(text, known=()):
     """Closed-world check of a SonicOS CLI script: every object or zone a rule, group, NAT or route policy names is
     defined in the script, is a SonicOS built-in zone, or is in `known` (trusted to exist). -> [problems]"""
@@ -941,7 +1237,7 @@ def check(text, known=()):
                      and x[0] in ("service-object", "service-group")]
         elif c == "zone" and len(t) > 1:
             have["zone"].add(t[1])
-        elif c == "interface":
+        elif c == "interface" and t[1:2] != ["ipv6"]:
             used += [("zone", x[1], ln) for _, x in sub if x[0] == "ip-assignment" and len(x) > 1]
         elif c in ("access-rule", "nat-policy", "route-policy"):
             o = _kw(t, 2, {})
@@ -962,7 +1258,8 @@ SEV = ("converted", "changed", "partial", "disabled", "manual", "unsupported", "
 NAMES = {"fortigate": "FortiGate", "sophos": "Sophos", "asa": "ASA", "sonicwall": "SonicWall"}
 PARTS = (("01-zones", "zones"), ("02-interfaces", "interfaces"), ("03-address-objects", "addresses"),
          ("04-address-groups", "addr_groups"), ("05-service-objects", "services"), ("06-service-groups", "svc_groups"),
-         ("07-access-rules", "rules"), ("08-nat-policies", "nat"), ("09-route-policies", "routes"), ("10-vpn", "vpn"))
+         ("07-access-rules", "rules"), ("08-nat-policies", "nat"), ("09-route-policies", "routes"), ("10-vpn", "vpn"),
+         ("11-dynamic-routing", "dynamic"))
 OBJ = ("addresses", "addr_groups", "services", "svc_groups")
 PORT = re.compile(r"([A-Za-z][A-Za-z0-9]*)(?:(?::V|\.)(\d{1,4}))?")
 # SonicOS ships default objects under these names; the script never redefines them (a clash gets "_2").
@@ -988,14 +1285,16 @@ def _txt(s, n):
 
 
 def _lit(t, v):
-    """host/subnet/range value -> SonicOS literal spec ('host A', 'network A M', 'range A B'), or None."""
+    """host/subnet/range value -> SonicOS literal spec ('host A', 'network A M', 'range A B'; IPv6 'network A /L'),
+    or None."""
     try:
         if t == "range":
-            lo, hi = (ipaddress.IPv4Address(p.strip()) for p in str(v).split("-"))
-            return f"range {lo} {hi}" if lo <= hi else None
+            lo, hi = (ipaddress.ip_address(p.strip()) for p in str(v).split("-"))
+            return f"range {lo} {hi}" if lo.version == hi.version and lo <= hi else None
         if t in ("host", "subnet"):
-            n = ipaddress.IPv4Network(v if "/" in v else v + "/32", strict=False)
-            return f"host {n.network_address}" if n.prefixlen == 32 else f"network {n.network_address} {n.netmask}"
+            n = ipaddress.ip_network(v, strict=False)
+            return f"host {n.network_address}" if n.prefixlen == n.max_prefixlen else \
+                f"network {n.network_address} {n.netmask if n.version == 4 else '/' + str(n.prefixlen)}"
     except ValueError:
         pass
     return None
@@ -1067,6 +1366,7 @@ class _Writer:
         self.used_dst, self.gw_done, self.pnat = set(), set(), []
         self.tunnels, self.keyed = {}, []                # IPsec: source tunnel -> (policy name, remote networks); typed keys
         self.unmapped = {"rules": 0, "NAT policies": 0, "routes": 0}   # left out for want of a port map row
+        self.v6 = False                                  # something IPv6 was written (one note at the end)
 
     # -- bookkeeping (as fortigate_ir) --
     def say(self, level, area, msg, lk=None, status="", action="", target=""):
@@ -1113,7 +1413,13 @@ class _Writer:
         for nm, line, on, comment in self.pnat:
             self.put_nat(nm, None, line, on, comment, fit=False)
         self.routes()
-        lost = [f"{v} {k}" for k, v in self.unmapped.items() if v]
+        self.bgp()
+        self.ospf()
+        if self.v6:                                      # the guide spells this command two ways: not written, noted
+            self.say("info", "ipv6", "IPv6 objects, rules, interface addresses or routes were written: check that the "
+                     "SonicWall does not drop all IPv6 traffic (firewall IPv6 setting, E-CLI 'no ipv6 drop all-traffic'). "
+                     "IPv6 NAT (NAT66 / NPTv6 / NAT64) is never written: Ark notes it only.")
+        lost =[f"{v} {k}" for k, v in self.unmapped.items() if v]
         if lost:
             self.notes.insert(0, {"level": "error", "area": "interface", "msg": f"{', '.join(lost)} were not written "
                                   "because their interfaces are not mapped to SonicWall ports" + ("" if self.ifmap else
@@ -1142,7 +1448,9 @@ class _Writer:
                 if lk in self.rows:
                     continue
                 if kind == "interface":
-                    self.add(lk, "skipped", "left out in the port map")
+                    self.add(lk, "skipped", "loopback: SonicWall has no loopback interface, so it was left out of the port "
+                             "map (BGP sessions sourced from it need another interface)" if o.get("kind") == "loopback"
+                             else "left out in the port map")
                 elif kind in ("address", "addr_group", "service", "svc_group", "zone"):
                     self.add(lk, "skipped", "not used by any written rule (the script carries only what written rules use)")
                 else:
@@ -1196,7 +1504,10 @@ class _Writer:
                  [f"  {k}. {n}.txt ({c} entries)" for k, (n, _, c) in enumerate(parts, 1)] + [
                   "", "Interfaces: set a PortShielded port to Unassigned before the script changes it,",
                   "and paste from a port the script does not change (X0 is the default LAN).",
-                  "Alternative: import cli ftp ftp://user:password@server/paste.txt merge best-effort"]
+                  "Alternative: import cli ftp ftp://user:password@server/paste.txt merge best-effort"] + \
+                 (["", "11-dynamic-routing (BGP/OSPF) types into the ZebOS shell (ARS BGP> / ARS OSPF>): paste it by SSH",
+                   "or console and check 'show running-config' there; a CLI file import may not drive that shell."]
+                  if any(n == "11-dynamic-routing" for n, _, _ in parts) else [])
         return [{"name": main, "content": head + text, "kind": "script"}] + \
             [{"name": f"{n}.txt", "content": head + f"# Part {n}: load the parts in the order of README-load-order.txt.\n\n" + b,
               "kind": "script"} for n, b, _ in parts] + \
@@ -1275,7 +1586,8 @@ class _Writer:
                              target=tport)
             else:
                 lines += [f"    ip-assignment {_q(zone)} static", "        exit"]
-                self.add(lk, "partial", f"{tport} has no IPv4 address in the source; only its zone is set", target=tport)
+                if not i.get("ip6"):
+                    self.add(lk, "partial", f"{tport} has no IP address in the source; only its zone is set", target=tport)
             if i.get("description"):
                 lines.append(f"    comment {_q(_txt(i['description'], 63))}")
             acc = [a for a in dict.fromkeys(x.lower() for x in i.get("access") or [])]
@@ -1293,7 +1605,7 @@ class _Writer:
             self.add(lk, "converted", target=tport)
             if not self.omit("interfaces", lk):
                 shown.append(tport)
-            self.put("interfaces", lines + ["    exit"], lk, tport)
+            self.put("interfaces", lines + ["    exit"] + self.iface6(i, phys, tag, lk, tport), lk, tport)
         self.sec["interfaces"].sort(key=lambda e: bool(e[0] and " vlan " in e[0][0]))       # VLANs after their parents
         for z, role in self.new_zones.items():
             if "interfaces" in self.skip:
@@ -1312,6 +1624,31 @@ class _Writer:
         if shown:
             self.say("warn", "interface", "The script changes interfaces " + ", ".join(shown) + ". Paste it from the "
                      "console or a port it does not change; take these ports out of PortShield first.")
+
+    def iface6(self, i, phys, tag, lk, tport):
+        """'interface ipv6 X0 [vlan N]' block for the interface's static IPv6 address (SonicOS keeps it apart from the
+        IPv4 side), or []."""
+        v = str(i.get("ip6") or "").strip()
+        if not v:
+            return []
+        try:
+            n = ipaddress.IPv6Interface(v)
+        except ValueError:
+            self.say("warn", "interface", f"{i['name']}: IPv6 address {v} is not valid and was left out.", lk, "partial",
+                     "Set the IPv6 address on the target.", tport)
+            return []
+        self.v6 = True
+        gw = next((r for r in self.m["routes"] if r["dst"] == "::/0" and r.get("enabled", True) and _ip6(r.get("gateway"))
+                   and (r.get("interface") == i["name"] or not r.get("interface") and
+                        ipaddress.IPv6Address(r["gateway"]) in n.network)
+                   and model.key_of("route", r) not in self.gw_done), None)   # by interface: link-local gateways too
+        if gw:                                           # like IPv4: the default route is the interface's gateway
+            self.gw_done.add(model.key_of("route", gw))
+            self.add(("route", model.key_of("route", gw)), "converted", f"written as the IPv6 gateway of {tport}",
+                     target=tport)
+        return [f"interface ipv6 {phys}" + (f" vlan {tag}" if tag else ""), "    ipv6-traffic", "    ip-assignment static",
+                f"        ip {n.ip}", f"        prefix-length {n.network.prefixlen}"] + \
+            ([f"        gateway {_ip6(gw['gateway'])}"] if gw else []) + ["        exit", "    exit"]
 
     # -- IPsec --
     def vpns(self):
@@ -1452,16 +1789,17 @@ class _Writer:
             return moved.pop()
         if z in BUILTIN_ZONES or z in self.new_zones:
             return z
-        net = model.network_of(a)
-        if net is not None and any(net.subnet_of(r) for t in self.tunnels.values() for r in t[1]):
+        net = _net(a)
+        if net is not None and net.version == 4 and any(net.subnet_of(r) for t in self.tunnels.values() for r in t[1]):
             return "VPN"                                 # behind a written site-to-site policy: SonicOS's VPN zone
         for i in self.m["interfaces"]:
-            if i["name"] in self.zone_of and i["ip"] and net is not None:
-                try:
-                    if net.subnet_of(ipaddress.IPv4Interface(i["ip"]).network):
-                        return self.zone_of[i["name"]]
-                except (ValueError, TypeError):
-                    pass
+            for key in ("ip", "ip6"):                    # the mapped interface whose network (either family) holds it
+                if i["name"] in self.zone_of and i.get(key) and net is not None:
+                    try:
+                        if net.subnet_of(ipaddress.ip_interface(i[key]).network):
+                            return self.zone_of[i["name"]]
+                    except (ValueError, TypeError):
+                        pass
         return "LAN" if net is not None and net.is_private else "WAN"
 
     def aref(self, x):
@@ -1487,12 +1825,23 @@ class _Writer:
                 self.say("warn", "address", f"Address group {x}: members {', '.join(drop)} could not be written and were "
                          "left out (rules using it match less; for deny rules that means more traffic is allowed).", lk,
                          "partial", "Create the missing members on the target and add them to the group.")
+            m4, m6 = self.split(mem)
             if any(t[0] == "any" for t in mem):
                 r = ("any", "")
                 self.add(lk, "changed", "it holds all addresses: rules use any instead", target="any")
-            elif mem:
-                r = ("group", self.fit("addr_group", "addr", x, lk))
-                self.group(r[1], mem, lk)
+            elif mem:                                    # one group per IP family (IPv4 side keeps the name)
+                r4 = ("group", self.fit("addr_group", "addr", x, lk)) if m4 else None
+                r6 = ("any6", "") if ("any", "") in m6 else None
+                if m6 and not r6:
+                    r6 = ("group6", self.fit("addr_group", "addr", x, lk) if not m4 else
+                          _names.fit(VENDOR, "addr_group", f"{x}_v6", self.taken["addr"])[0])
+                for ref, ms, f in ((r4, m4, 4), (r6, m6, 6)):
+                    if ref and ref[0] != "any6":
+                        self.group(ref[1], ms, lk, f)
+                r = ("both", (r4, r6)) if r4 and r6 else r4 or r6
+                if r4 and r6:
+                    self.add(lk, "changed", f"split per IP family: IPv4 group {r4[1]} and IPv6 " +
+                             (f"group {r6[1]}" if r6[0] == "group6" else "any"), target=r4[1])
             else:
                 self.say("warn", "address", f"Address group {x} not written: none of its members can be written.", lk,
                          "unsupported", "Create it on the target by hand.")
@@ -1502,14 +1851,19 @@ class _Writer:
             body = _lit(t, v)
             if t == "fqdn" and re.fullmatch(r"(\*\.)?[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\.?", v or ""):
                 body = f"domain {v}"
-            if body:
-                kw = "fqdn" if t == "fqdn" else "name"
+            six = model.family(a) == 6
+            if six and t == "subnet" and v.endswith("/0"):
+                r = ("any6", "")                         # '::/0': any, in IPv6 rules only
+                self.add(lk, "converted", "SonicOS any (IPv6 rules)", target="any")
+            elif body:
+                kw = "fqdn" if t == "fqdn" else "name6" if six else "name"
                 n = self.fit("address", "addr", x, lk)
                 r = (kw, n)
                 self.add(lk, "converted", target=n)
                 zone = self.azone(a) if t != "fqdn" else (a.get("zone") if a.get("zone") in BUILTIN_ZONES else "WAN")
-                self.put("addresses", [f"address-object {'fqdn' if t == 'fqdn' else 'ipv4'} {_q(n)}", f"    {body}",
-                                       f"    zone {_q(zone)}", "    exit"], lk, n)
+                self.v6 = self.v6 or six
+                self.put("addresses", [f"address-object {'fqdn' if t == 'fqdn' else 'ipv6' if six else 'ipv4'} {_q(n)}",
+                                       f"    {body}", f"    zone {_q(zone)}", "    exit"], lk, n)
             else:
                 self.say("warn", "address", f"Address {x} ({t} '{v}') cannot be written on SonicWall.", lk, "unsupported",
                          "Create it on the target by hand, or change the rules that use it.")
@@ -1517,10 +1871,30 @@ class _Writer:
         self.aname[x] = r
         return r
 
-    def group(self, n, mem, lk):
-        kw = {"group": "address-group ipv4", "fqdn": "address-object fqdn", "name": "address-object ipv4"}
-        lines = [f"address-group ipv4 {_q(n)}"] + [f"    {kw[k]} {_q(t)}" for k, t in dict.fromkeys(mem)] + ["    exit"]
+    GKW = {"group": "address-group ipv4", "fqdn": "address-object fqdn", "name": "address-object ipv4",
+           "name6": "address-object ipv6", "group6": "address-group ipv6"}
+
+    def group(self, n, mem, lk, fam=4):
+        lines = [f"address-group ipv{fam} {_q(n)}"] + [f"    {self.GKW[k]} {_q(t)}" for k, t in dict.fromkeys(mem)] +             ["    exit"]
         self.put("addr_groups", lines, lk, n)
+
+    @staticmethod
+    def split(refs):
+        """Address refs -> (IPv4 refs, IPv6 refs); 'any' goes to both, FQDNs to IPv4, a split group gives each side its
+        half, IPv6 any ('any6') is plain any on the IPv6 side."""
+        v4, v6 = [], []
+        for r in refs:
+            if r[0] == "both":
+                v4.append(r[1][0])
+                v6.append(("any", "") if r[1][1][0] == "any6" else r[1][1])
+            elif r[0] == "any":
+                v4.append(r)
+                v6.append(r)
+            elif r[0] == "any6":
+                v6.append(("any", ""))
+            else:
+                (v6 if r[0] in ("name6", "group6") else v4).append(r)
+        return v4, v6
 
     def svc_atoms(self, s):
         """Model service -> [service-object argument strings] or None; with a reason when partial."""
@@ -1539,6 +1913,14 @@ class _Writer:
             if t not in ICMP:
                 return None, f"ICMP type {t} has no SonicOS name"
             return [f"icmp {ICMP[t]}"], ("ICMP code not carried (all codes of the type match)" if s.get("icmp_code") is not None else "")
+        if p == "icmp6":                                 # 'icmpv6 <sub-type>' (E-CLI guide); any type = IP protocol 58
+            t = s.get("icmp_type")
+            if t is None:
+                return ["custom 58"], ""
+            if t not in ICMP6:
+                return None, f"ICMPv6 type {t} has no SonicOS name"
+            return [f"icmpv6 {ICMP6[t]}"], ("ICMPv6 code not carried (all codes of the type match)"
+                                            if s.get("icmp_code") is not None else "")
         if p == "ip" and isinstance(s.get("ipproto"), int) and 0 < s["ipproto"] <= 255:
             n = s["ipproto"]
             return ([IP_KW[n]] if n in IP_KW else ["custom 1"] if n == 1 else [f"custom {n}"]), ""
@@ -1626,9 +2008,9 @@ class _Writer:
                     f(o["name"])
 
     def spec(self, ref):
-        return "any" if ref[0] == "any" else f"{ref[0]} {_q(ref[1])}"
+        return "any" if ref[0] in ("any", "any6") else f"{ref[0].rstrip('6')} {_q(ref[1])}"
 
-    def many(self, refs, kind, base):
+    def many(self, refs, kind, base, fam=4):
         """Several sources/destinations/services -> one group named after the rule (SonicOS rules take one each)."""
         refs = list(dict.fromkeys(refs))
         if any(r[0] == "any" for r in refs):
@@ -1640,8 +2022,8 @@ class _Writer:
             self.sgroup(n, refs, None)
         else:
             n = _names.fit(VENDOR, "addr_group", f"{base}_{kind}", self.taken["addr"])[0]
-            self.group(n, refs, None)
-        return ("group", n), n
+            self.group(n, refs, None, fam)
+        return ("group6" if fam == 6 else "group", n), n
 
     # -- rules --
     def zones_for(self, ifs):
@@ -1729,13 +2111,36 @@ class _Writer:
                          "Set security services on the SonicWall zones/rule.")
             if r.get("guessed"):
                 chg.append("an interface was derived from routes; check it")
+            kinds = [x[0] for x in refs["src"] + refs["dst"]]
+            has6 = any(k in ("name6", "group6", "any6", "both") for k in kinds)
+            has4 = any(k in ("name", "fqdn", "group", "both") for k in kinds)
+            (s4, s6), (d4, d6) = self.split(refs["src"]), self.split(refs["dst"])
+            fams = [f for f, a, b in ((4, s4, d4), (6, s6, d6)) if a and b and (has6 if f == 6 else has4 or not has6)]
+            if not fams:
+                fq = [x[1] for x in refs["src"] + refs["dst"] if x[0] == "fqdn"]
+                deny = r["action"] != "accept" and r.get("enabled", True)
+                self.say("error" if deny else "warn", "rule", f"{tag} not written: its source and destination have no IP "
+                         "family in common (" + (f"FQDN {', '.join(map(str, fq))} is an IPv4 object on the SonicWall, the "
+                         "other side is IPv6 only" if fq else "IPv4 only on one side, IPv6 only on the other") +
+                         "), so it matches no traffic." + (" This was a deny/reject rule: traffic it blocked may now pass "
+                                                           "through later allow rules." if deny else ""), lk, "manual",
+                         "Check the rule; recreate it by hand if it should match something.")
+                self.sec["rules"].append((None, lk))
+                continue
             name = self.rule_name(r, lk)
-            src, gs = self.many(refs["src"], "src", name)
-            dst, gd = self.many(refs["dst"], "dst", name)
             svc, gv = self.many(refs["services"], "svc", name)
-            for what, g_ in (("sources", gs), ("destinations", gd), ("services", gv)):
-                if g_:
-                    chg.append(f"{what} written as group {g_}")
+            per = []                                     # SonicOS access rules are per IP family: one rule each
+            for f in fams:
+                base = name if f == fams[0] else _names.fit(VENDOR, "rule", f"{name}_v6", self.taken["rule"])[0]
+                src, gs = self.many(s4 if f == 4 else s6, "src", base, f)
+                dst, gd = self.many(d4 if f == 4 else d6, "dst", base, f)
+                per.append((f, base, src, dst))
+                chg += [f"{what} written as group {g_}" for what, g_ in (("sources", gs), ("destinations", gd)) if g_]
+            if gv:
+                chg.append(f"services written as group {gv}")
+            if len(per) > 1:
+                chg.append(f"written as an IPv4 rule and an IPv6 rule {per[1][1]} (SonicOS access rules are per IP family)")
+            self.v6 = self.v6 or 6 in fams
             self.used_dst.update(refs["dst"])
             on = r.get("enabled", True) and not off
             if off:
@@ -1749,18 +2154,23 @@ class _Writer:
             for c in chg:
                 self.add(lk, "changed", c)
             comment = self.rule_comment(r, off, vendor)
-            for k, (a, b) in enumerate(pairs):
-                nm = name if k == 0 else _names.fit(VENDOR, "rule", name, self.taken["rule"])[0]
-                prio[(a, b)] = prio.get((a, b), 0) + 1
-                self.sec["rules"].append(([
-                    f"access-rule ipv4 from {_q(a)} to {_q(b)} action {ACTION_OUT.get(r['action'], 'discard')} source address "
-                    f"{self.spec(src)} service {self.spec(svc)} destination address {self.spec(dst)}",
-                    f"    name {_q(nm)}", f"    priority manual {prio[(a, b)]}", f"    comment {_q(comment)}",
-                    "    logging" if r.get("log") else "    no logging", "    enable" if on else "    no enable", "    exit"],
-                    lk if k == 0 else None))
+            for f, base, src, dst in per:
+                for k, (a, b) in enumerate(pairs):
+                    nm = base if k == 0 else _names.fit(VENDOR, "rule", base, self.taken["rule"])[0]
+                    prio[(f, a, b)] = prio.get((f, a, b), 0) + 1
+                    self.sec["rules"].append(([
+                        f"access-rule ipv{f} from {_q(a)} to {_q(b)} action {ACTION_OUT.get(r['action'], 'discard')} "
+                        f"source address {self.spec(src)} service {self.spec(svc)} destination address {self.spec(dst)}",
+                        f"    name {_q(nm)}", f"    priority manual {prio[(f, a, b)]}", f"    comment {_q(comment)}",
+                        "    logging" if r.get("log") else "    no logging", "    enable" if on else "    no enable",
+                        "    exit"], lk if k == 0 and f == fams[0] else None))
             self.add(lk, "converted", target=name, line=r.get("line"))
             if r.get("nat") and r["action"] == "accept":
-                self.policy_nat(r, lk, name, src, dst, svc, on)
+                if 4 in fams:
+                    self.policy_nat(r, lk, name, per[0][2], per[0][3], svc, on)
+                if 6 in fams:
+                    self.add(lk, "partial", "its source NAT on the IPv6 side (NAT66) was not written: Ark notes IPv6 NAT "
+                             "only", "Add an IPv6 NAT policy by hand if it is needed.")
         if profiled:
             self.say("warn", "rule", f"Security profiles (antivirus, web filter, IPS, app control) are not carried over: "
                      f"rules {', '.join(profiled[:20])}{' ...' if len(profiled) > 20 else ''} had them.")
@@ -1806,7 +2216,15 @@ class _Writer:
             return _lit(*model.classify(str(x)))
         if ref and what == "translated" and ref[0] == "fqdn":
             return None
-        return None if ref is None else self.spec(ref)
+        return self.spec(ref) if ref and ref[0] in ("any", "name", "group", "fqdn") else None   # IPv4 only
+
+    def fams(self, *names):
+        """IP families (4, 6, 0) of the address leaves behind model names / literals."""
+        out = set()
+        for x in names:
+            if x not in (None, "", ANY, "interface", "original"):
+                out.update(model.family(self.A[y]) if y in self.A else model.family(y) for y in model.flatten(x, self.ag))
+        return out
 
     def put_nat(self, name, lk, line, enabled, comment, reflexive=False, fit=True):
         nm = _names.fit(VENDOR, "nat", name, self.taken["nat"])[0] if fit else name
@@ -1820,6 +2238,11 @@ class _Writer:
         for n in self.m["nat"]:
             lk, tag = ("nat", n["name"]), f"NAT {n['name']}"
             kind = n["kind"]
+            if 6 in self.fams(n.get("orig_src"), n.get("orig_dst"), n.get("trans_src"), n.get("trans_dst")):
+                self.say("warn", "nat", f"{tag} not written: it translates IPv6 addresses (NAT66 / NPTv6 / NAT64), which "
+                         "Ark notes only.", lk, "manual", "Create the IPv6 NAT policy on the SonicWall by hand.")
+                self.sec["nat"].append((None, lk))
+                continue
             inp, outp = self.nat_port(n.get("in_if")), self.nat_port(n.get("out_if"))
             if kind == "snat":
                 inp = inp or "any"                       # the inbound side of a source NAT may stay open
@@ -1895,10 +2318,12 @@ class _Writer:
                 continue
             tag = f"Route {r['dst']}" + (f" via {r['gateway']}" if r.get("gateway") else "")
             try:
-                dst = ipaddress.IPv4Network(r["dst"], strict=False)
-                gw = ipaddress.IPv4Address(r["gateway"]) if r.get("gateway") else None
+                dst = ipaddress.ip_network(r["dst"], strict=False)
+                gw = ipaddress.ip_address(r["gateway"]) if r.get("gateway") else None
+                if gw and gw.version != dst.version:
+                    raise ValueError("families differ")
             except ValueError:
-                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 route.", lk, "unsupported",
+                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 or IPv6 route.", lk, "unsupported",
                          "Add it on the target by hand.")
                 self.sec["routes"].append((None, lk))
                 continue
@@ -1907,29 +2332,175 @@ class _Writer:
                 self.sec["routes"].append((None, lk))
                 continue
             t = self.tunnels.get(r.get("interface"))
-            if t and any(dst.subnet_of(x) for x in t[1]):
+            if t and dst.version == 4 and any(dst.subnet_of(x) for x in t[1]):
                 self.add(lk, "converted", f"carried by VPN policy {t[0]} (SonicOS routes the remote networks of a "
                          "site-to-site policy itself)", target=t[0])
                 self.sec["routes"].append((None, lk))
                 continue
             port = self.nat_port(r["interface"]) if r.get("interface") else None
             if not r.get("interface") and gw:
-                port = next((self.port_of[i["name"]] for i in self.m["interfaces"] if i["name"] in self.port_of and i["ip"]
-                             and gw in ipaddress.IPv4Interface(i["ip"]).network), None)
+                key = "ip" if gw.version == 4 else "ip6"
+                port = next((self.port_of[i["name"]] for i in self.m["interfaces"] if i["name"] in self.port_of and
+                             i.get(key) and gw in ipaddress.ip_interface(i[key]).network), None)
             if port in (None, "any"):
                 self.say("warn", "route", f"{tag} not written: its interface {r.get('interface') or '(none)'} is not mapped "
                          "to one SonicWall port.", lk, "manual", "Map its interface, or add it on the target by hand.")
                 self.sec["routes"].append((None, lk))
                 self.unmapped["routes"] += 1
                 continue
-            d = "any" if dst.prefixlen == 0 else f"host {dst.network_address}" if dst.prefixlen == 32 else \
-                f"network {dst.network_address} {dst.netmask}"
+            d = "any" if dst.prefixlen == 0 else _lit("subnet", str(dst))
             dist = r.get("distance")
             nm = _names.fit(VENDOR, "route", f"Ark {dst}" + (f" via {gw}" if gw else ""), self.taken["route"])[0]
+            self.v6 = self.v6 or dst.version == 6
             self.sec["routes"].append(([
-                f"route-policy ipv4 interface {port} metric 1 source any destination {d} service any gateway "
+                f"route-policy ipv{dst.version} interface {port} metric 1 source any destination {d} service any gateway "
                 f"{f'host {gw}' if gw else 'default'} distance " + (f"value {max(1, min(255, dist))}" if isinstance(dist, int)
                                                                     else "auto"),
                 f"    name {_q(nm)}"] + ([f"    comment {_q(_txt(r['comment'], 255))}"] if _txt(r.get("comment"), 255) else [])
                 + ["    exit"], lk))
             self.add(lk, "converted", target=port)
+
+    # -- dynamic routing: SonicOS Advanced Routing, typed into the ZebOS shell that 'routing' / 'bgp' / 'ospf' opens --
+    def zebos(self, proto, body, lk, marks):
+        """One 'routing' block: advanced routing mode, the ZebOS shell of proto, body in 'configure terminal', saved with
+        'write' (SonicWall KB: without it the routing config is lost on reboot), back to the E-CLI."""
+        self.sec["dynamic"] += [(None, x) for x in marks] + [(["routing", "    mode advanced", f"    {proto}",
+                                "        configure terminal"] + [f"        {x}" for x in body] +
+                               ["        end", "        write", "        exit", "    exit"], lk)]
+        if not getattr(self, "said_zebos", False):
+            self.said_zebos = True
+            self.say("info", "routing", "BGP/OSPF are written for SonicOS Advanced Routing (routing / mode advanced, then the "
+                     "ZebOS shell): paste part 11-dynamic-routing by SSH or console (a CLI file import may not drive the "
+                     "ZebOS shell). Switching to advanced routing replaces simple RIP advertisement; BGP may need a "
+                     "license on some models. Neighbor passwords and OSPF keys are never carried: set them on the target.")
+
+    def bgp(self):
+        b = self.m.get("bgp")
+        if not b:
+            return
+        asn, left, marks = fortigate_ir._asplain(b.get("asn")), [], []
+        lk = ("bgp", f"AS {b.get('asn')}")
+        if not asn:
+            self.say("error", "routing", f"BGP not written: AS '{b.get('asn')}' is not a valid AS number.", lk, "manual",
+                     "Configure BGP on the target by hand.")
+            return self.sec["dynamic"].append((None, lk))
+        body, v4, v6, big = [], [], [], int(asn) > 65535
+        rid = _ip(b.get("router_id"))
+        if rid and rid != "0.0.0.0":
+            body.append(f" bgp router-id {rid}")
+        else:
+            left.append("router ID (none in the source; SonicOS picks one)")
+        for n in b.get("neighbors") or []:
+            ip, ra = _ip(n.get("ip")) or _ip6(n.get("ip")), fortigate_ir._asplain(n.get("remote_as"))
+            nlk, why = ("bgp", f"neighbor {n.get('ip')}"), []
+            if not ip or not ra:
+                self.say("warn", "routing", f"BGP neighbor {n.get('ip') or '?'} not written: " + ("not an IP address"
+                         if not ip else f"remote AS '{n.get('remote_as')}' is not valid") + ".", nlk, "manual",
+                         "Add it on the target by hand.")
+                marks.append(nlk)
+                continue
+            big = big or int(ra) > 65535
+            nl = [f"remote-as {ra}"] + ([f"description {_txt(n['description'], 80)}"] if _txt(n.get("description"), 80) else [])
+            us, port = n.get("update_source") or "", self.port_of.get(n.get("update_source") or "")
+            if port and ":V" not in port:
+                nl.append(f"update-source {port}")
+            elif us:
+                why.append(f"update source {us} " + ("is a VLAN sub-interface (its ZebOS name is not documented)" if port
+                                                     else "is not mapped"))
+            mh = n.get("ebgp_multihop")
+            ttl = 255 if mh is True else mh if type(mh) is int else 0
+            nl += [f"ebgp-multihop {max(1, min(255, ttl))}"] if ttl > 0 else []
+            nl += ["shutdown"] if n.get("shutdown") else []
+            body += [f" neighbor {ip} {x}" for x in nl]
+            (v6 if ":" in ip else v4).append(ip)
+            self.add(nlk, "partial" if why else "converted", "; ".join(why), "Set it on the target." if why else "", ip)
+            left += [f"neighbor {ip}: {w}" for w in why]
+            marks.append(nlk)
+        nets6 = []
+        for c in b.get("networks") or []:
+            n = _cidr(str(c)) if "/" in str(c) else None
+            if n is None:
+                left.append(f"network '{c}' (not a prefix)")
+            elif model.family(n) == 6:
+                nets6.append(n)
+            else:
+                body.append(f" network {n}")
+        for x in dict.fromkeys(b.get("redistribute") or []):
+            if x in REDIST["bgp"]:
+                body.append(f" redistribute {x}")
+            else:
+                left.append(f"redistribute {x} (SonicOS BGP takes connected, static, ospf)")
+        if v6 or nets6:                                  # MP-BGP: IPv6 peers and prefixes in their own address family
+            body += [" address-family ipv6 unicast"] + [f"  neighbor {x} activate" for x in v6] + \
+                [f"  network {x}" for x in nets6] + [" exit-address-family"]
+            if b.get("redistribute"):
+                left.append("redistribution into IPv6 BGP (written for IPv4 only)")
+        if not v4 + v6:
+            left.append("no neighbor written: BGP peers with nobody")
+        body = (["bgp extended-asn-cap"] if big else []) + [f"router bgp {asn}"] + body + [" exit"]
+        if big:                                          # SonicWall KB: 4-byte AS numbers need this first
+            left.append("4-byte AS numbers: 'bgp extended-asn-cap' is written first (SonicWall KB); check the box takes it")
+        if left:
+            self.say("warn", "routing", f"BGP AS {asn} written with parts left out: {'; '.join(left)}.", lk, "partial",
+                     "Complete it on the target.", f"AS {asn}")
+        else:
+            self.add(lk, "converted", target=f"AS {asn}")
+        self.zebos("bgp", body, lk, marks)
+
+    def ospf(self):
+        o = self.m.get("ospf")
+        if not o:
+            return
+        lk, left, marks, body, nets, types = ("ospf", "OSPF"), [], [], [], [], []
+        rid = _ip(o.get("router_id"))
+        if rid and rid != "0.0.0.0":
+            body.append(f" ospf router-id {rid}")
+        else:
+            left.append("router ID (none in the source; SonicOS picks one, usually an interface address)")
+        ifs = {i["name"]: i for i in self.m["interfaces"]}
+        for a in o.get("areas") or []:
+            aid, why, got = str(a.get("id") if a.get("id") is not None else "").strip(), [], []
+            if not fortigate_ir._area(aid):              # ZebOS takes A.B.C.D or a number: the source's own form is kept
+                left.append(f"area '{a.get('id')}' (not an area ID)")
+                continue
+            for c in a.get("networks") or []:
+                n = _cidr(str(c))
+                (got.append(n) if n and model.family(n) == 4 else why.append(
+                    f"IPv6 network {c} (OSPFv3 is not written)" if n else f"network '{c}' (not a prefix)"))
+            for x in a.get("interfaces") or []:          # areas by interface (other vendors): the interface's subnet
+                ip = (ifs.get(x) or {}).get("ip")
+                if x not in self.port_of or not ip:
+                    why.append(f"interface {x} ({'not mapped' if x not in self.port_of else 'no IPv4 address'})")
+                else:
+                    got.append(str(ipaddress.IPv4Interface(ip).network))
+            nets += [f" network {n} area {aid}" for n in dict.fromkeys(got)]
+            typ = str(a.get("type") or "normal").lower()
+            if typ in ("stub", "nssa"):                  # neighbours must agree on it, or no adjacency forms
+                types.append(f" area {aid} {typ}")
+            elif typ != "normal":
+                why.append(f"area type {typ}")
+            alk = ("ospf", f"area {aid}")
+            self.add(alk, "partial" if why else "converted", "; ".join(why), target=aid)
+            marks.append(alk)
+            left += [f"area {aid}: {w}" for w in why]
+        body += list(dict.fromkeys(nets)) + types
+        if not nets:
+            left.append("no network: OSPF runs on no interface")
+        for x in o.get("passive") or []:
+            p = self.port_of.get(x)
+            if p and ":V" not in p:
+                body.append(f" passive-interface {p}")
+            else:
+                left.append(f"passive interface {x} (" + ("a VLAN sub-interface: its ZebOS name is not documented)" if p
+                                                          else "not mapped)"))
+        for x in dict.fromkeys(o.get("redistribute") or []):
+            if x in REDIST["ospf"]:
+                body.append(f" redistribute {x}")
+            else:
+                left.append(f"redistribute {x} (SonicOS OSPF takes connected, static, bgp)")
+        if left:
+            self.say("warn", "routing", f"OSPF written with parts left out: {'; '.join(left)}.", lk, "partial",
+                     "Complete it on the target.", "OSPF")
+        else:
+            self.add(lk, "converted", target="OSPF")
+        self.zebos("ospf", ["router ospf"] + body + [" exit"], lk, marks)

@@ -67,3 +67,106 @@ BAD["sonicwall"] = r"[\"\\?#\x00-\x1f\x7f]"
 # profile and route names kept to 31 (older releases allow no more). Rule names also lose '.' in paloalto.py.
 LIMITS["paloalto"] = {"zone": 31, "vpn": 31, "profile": 31, "route": 31, "default": 63}
 BAD["paloalto"] = r"[^A-Za-z0-9 ._\-]"
+
+
+# ---- bulk rename (trust features, 2026-12-05) -------------------------------------------------------------------------
+RENAME_LISTS = {"address": "addresses", "addr_group": "addr_groups", "service": "services", "svc_group": "svc_groups",
+                "rule": "rules"}
+RENAME_MODES = ("prefix", "suffix", "replace", "regex", "upper", "lower")
+
+
+def _rewrite_map(m, kind, mp):
+    """analyze._rewrite for many names at once (one pass; old -> new). Also rewrites VPN 'pairs' selectors."""
+    import analyze
+    fix = lambda lst: [mp.get(x, x) for x in lst or []]
+
+    def one(d, k):
+        if d.get(k) in mp:
+            d[k] = mp[d[k]]
+    if kind in ("address", "addr_group"):
+        for r in m["rules"]:
+            r["src"], r["dst"] = fix(r["src"]), fix(r["dst"])
+            one(r, "pool")
+        for x in m["nat"]:
+            for k in analyze.NAT_ADDR:
+                one(x, k)
+        for g in m["addr_groups"]:
+            g["members"] = fix(g["members"])
+        for v in m["vpns"]:
+            v["local"], v["remote"] = fix(v.get("local")), fix(v.get("remote"))
+            if v.get("pairs"):
+                v["pairs"] = [fix(p) for p in v["pairs"]]
+        for r in m["routes"]:
+            one(r, "dst")
+            one(r, "gateway")
+    elif kind in ("service", "svc_group"):
+        for r in m["rules"]:
+            r["services"] = fix(r["services"])
+        for g in m["svc_groups"]:
+            g["members"] = fix(g["members"])
+
+
+def bulk_rename(m, kind, mode, a="", b="", vendor=None, only=None, history=None):
+    """Rename many objects of one kind, rewriting every reference (rules, NAT, groups, VPN selectors, routes).
+    mode: prefix (a + name), suffix (name + a), replace (text a -> b), regex (re.sub(a, b, name)), upper, lower.
+    only: the names to touch (None = every object of that kind). Built-in objects and VIPs are never renamed.
+    Each new name goes through fit() for `vendor` (default: the model's vendor): length, characters, and no clash
+    (case-insensitive; addresses share one namespace with address groups, services with service groups).
+    history: analyze's merge history list; the batch is pushed like a merge, so analyze.undo(m, history) reverts it.
+    -> {old: new} for the names that changed. m["renames"][kind] and the ledger rows follow the new names."""
+    import copy, collections
+    import analyze
+    lst = RENAME_LISTS.get(kind)
+    if lst is None:
+        raise ValueError(f"Cannot rename objects of kind {kind!r}.")
+    if mode not in RENAME_MODES:
+        raise ValueError(f"Unknown rename mode {mode!r}: use one of {', '.join(RENAME_MODES)}.")
+    a, b = str(a or ""), str(b or "")
+    if mode in ("prefix", "suffix", "replace", "regex") and not a:
+        raise ValueError("Enter the text to add or to look for.")
+    try:
+        rx = re.compile(a) if mode == "regex" else None
+    except re.error as e:
+        raise ValueError(f"Not a valid regular expression: {e}.") from None
+    make = {"prefix": lambda n: a + n, "suffix": lambda n: n + a, "replace": lambda n: n.replace(a, b),
+            "regex": lambda n: rx.sub(b, n), "upper": str.upper, "lower": str.lower}[mode]
+    want = None if only is None else {str(x) for x in only}
+    vips = {n.get("name") for n in m.get("nat") or []}
+    space = {"address": ("addresses", "addr_groups"), "addr_group": ("addresses", "addr_groups"),
+             "service": ("services", "svc_groups"), "svc_group": ("services", "svc_groups")}.get(kind, (lst,))
+    names = [str(o.get("name") or "") for k in space for o in m.get(k) or []]
+    taken, cnt = {n.lower() for n in names}, collections.Counter(n.lower() for n in names)
+    vendor, mp = vendor or m.get("vendor") or "", {}
+    for o in m[lst]:
+        old = str(o.get("name") or "")
+        if not old or old == model.ANY or (want is not None and old not in want) \
+                or (kind != "rule" and (analyze.is_builtin(old) or old in vips)):
+            continue
+        new = make(old)
+        if new == old:
+            continue
+        cnt[old.lower()] -= 1
+        if not cnt[old.lower()]:                       # free the old name (upper/lower would clash with itself)
+            taken.discard(old.lower())
+        new = fit(vendor, kind, new, taken)[0]
+        if new == old:
+            taken.add(old.lower())
+            continue
+        mp[old] = new
+    if not mp:
+        return {}
+    snap = copy.deepcopy(m) if history is not None else None
+    for o in m[lst]:
+        o["name"] = mp.get(o.get("name"), o.get("name"))
+    _rewrite_map(m, kind, mp)
+    rn = m.setdefault("renames", {}).setdefault(kind, {})
+    for k, v in list(rn.items()):                      # an earlier rename X -> old now ends at the new name
+        rn[k] = mp.get(v, v)
+    for old, new in mp.items():
+        model.rename(m, kind, old, new)
+    for row in m.get("ledger") or []:
+        if row.get("kind") == kind and kind != "rule" and row.get("name") in mp:
+            row["name"] = mp[row["name"]]
+    if history is not None:
+        history.append({"snapshot": snap, "merged": [], "renamed": {"kind": kind, "mode": mode, "map": dict(mp)}})
+    return mp

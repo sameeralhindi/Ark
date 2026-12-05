@@ -558,11 +558,13 @@ class TestWrite(unittest.TestCase):
                        model.route("2001:db8::/32", "", "wan1")]
         out, xml = write(m)
         r = els(xml, "UnicastRoute")
-        self.assertEqual(len(r), 2)
+        self.assertEqual(len(r), 3)
         self.assertEqual((r[0].findtext("Gateway"), r[0].findtext("Interface"), r[0].findtext("AdministrativeDistance"),
                           r[0].findtext("Status")), ("203.0.113.1", "", "5", "ON"))
         self.assertEqual((r[1].findtext("Interface"), r[1].findtext("Netmask"), r[1].findtext("Status")),
                          ("Port1.10", "255.255.0.0", "OFF"))
+        self.assertEqual([r[2].findtext(k) for k in ("IPFamily", "DestinationIP", "Netmask", "Interface")],
+                         ["IPv6", "2001:db8::", "32", "Port3"])      # IPv6: Netmask holds the prefix length
         self.assertIn("via unused not converted", msgs(out["notes"], "warn"))
 
     def test_bad_ifmap_rows(self):
@@ -1185,6 +1187,232 @@ class TestIPsec(unittest.TestCase):
                   e.findtext("Name", "").endswith("_7"))
         self.assertEqual([z.text for z in r7.iter("Zone")], ["DMZ", "VPN"])
         self.assertIn("(IPsec connection to_branch)", msgs(out["notes"], "info"))
+
+
+# =====================================================================================================================
+# IPv6, BGP and OSPF (docs/features-api.md "IPv6, dynamic routing and trust features"; syntax: docs/research/sophos.md)
+def _routing(out):
+    return next((f["content"] for f in out["files"] if f["name"] == sophos.ROUTING_FILE), "")
+
+
+def _led(out, kind, name):
+    return next(x for x in out["ledger"] if x["kind"] == kind and x["name"] == name)
+
+
+def dyn_model():
+    """base() plus dual-stack interfaces, OSPF and BGP (shape of the spec, area "type" as the PAN-OS reader gives it)."""
+    m = base()
+    by = {i["name"]: i for i in m["interfaces"]}
+    by["port1"]["ip6"], by["wan1"]["ip6"] = "2001:db8:1::1/64", "2001:db8:ff::2/64"
+    m["interfaces"].append(model.iface("lo0", kind="loopback", ip="10.255.0.1/32"))
+    m["ospf"] = {"router_id": "10.255.0.1", "passive": ["port1", "lo0"], "redistribute": ["connected", "isis"],
+                 "areas": [{"id": "0.0.0.0", "networks": ["10.255.0.1/32", "2001:db8:1::/64"], "interfaces": ["port2"]},
+                           {"id": "10", "networks": [], "interfaces": ["vlan10", "unused"], "type": "stub"},
+                           {"id": "bad area", "networks": ["10.9.0.0/24"], "interfaces": []}]}
+    m["bgp"] = {"asn": 65001, "router_id": "10.255.0.1", "redistribute": ["static", "isis"],
+                "networks": ["10.1.0.0/24", "2001:db8:1::/64", "nonsense"],
+                "neighbors": [{"ip": "203.0.113.1", "remote_as": 64500, "description": "ISP A, transit",
+                               "update_source": "wan1", "shutdown": False, "ebgp_multihop": 0},
+                              {"ip": "2001:db8:ff::1", "remote_as": 64500, "description": "", "update_source": "",
+                               "shutdown": False, "ebgp_multihop": None},
+                              {"ip": "10.255.0.2", "remote_as": 65001, "description": "", "update_source": "lo0",
+                               "shutdown": True, "ebgp_multihop": 3},
+                              {"ip": "10.0.0.9", "remote_as": "x", "description": "", "update_source": "",
+                               "shutdown": False, "ebgp_multihop": 0}]}
+    return m
+
+
+class TestIPv6AndDynamicRouting(unittest.TestCase):
+    def test_ipv6_fixture_round_trip(self):
+        """Sophos read -> Sophos write -> Sophos read keeps IPv6 objects, rules, routes and interface addresses."""
+        m = sophos.read(fixture("sfos-ipv6-synthetic.xml"))
+        ifs = {i["name"]: i for i in m["interfaces"]}
+        self.assertEqual((ifs["Port1"]["ip6"], ifs["Port1.20"]["ip6"], ifs["Port2"]["ip6"], ifs["Port1:6"]["ip6"]),
+                         ("2001:db8:1::1/64", "2001:db8:20::1/64", "", "2001:db8:1::10/64"))
+        self.assertIn("Port2 (DHCP)", msgs(m["notes"], "warn"))              # DHCPv6: noted, not carried
+        a = {x["name"]: (x["type"], x["value"]) for x in m["addresses"]}
+        self.assertEqual((a["LAN6"], a["WEB6"], a["POOL6"], a["LIST6_2"]),
+                         (("subnet", "2001:db8:1::/64"), ("host", "2001:db8:20::80"),
+                          ("range", "2001:db8:20::100-2001:db8:20::1ff"), ("subnet", "2001:db8:31::/48")))
+        self.assertEqual([r["src"] for r in m["rules"]], [["LAN4"], ["LAN6", "POOL6"], ["Any IPv6"], ["LIST6"]])
+        self.assertEqual([(r["dst"], r["gateway"]) for r in m["routes"]],
+                         [("0.0.0.0/0", "203.0.113.1"), ("::/0", "2001:db8:ffff::1"), ("2001:db8:40::/48", "")])
+        self.assertEqual(m["nat"], [])
+        self.assertIn("'NPT6' is an IPv6 NAT rule (NAT66): not converted", msgs(m["notes"], "warn"))
+        self.assertIsNone(m["bgp"])
+        self.assertIsNone(m["ospf"])
+        ifmap = {"Port1": {"port": "Port1", "zone": "LAN"}, "Port2": {"port": "Port2", "zone": "WAN"},
+                 "Port1.20": {"port": "Port1.20", "zone": "DMZ"}}
+        out, xml = write(m, ifmap)
+        self.assertEqual(sophos.check(xml), [])
+        h = {e.findtext("Name"): e for e in els(xml, "IPHost")}
+        self.assertEqual([h["LAN6"].findtext(k) for k in ("IPFamily", "IPAddress", "Subnet", "HostType")],
+                         ["IPv6", "2001:db8:1::", "64", "Network"])
+        self.assertEqual(h["POOL6"].findtext("StartIPAddress"), "2001:db8:20::100")
+        self.assertEqual({e.findtext("Name"): e.findtext("IPFamily") for e in els(xml, "IPHostGroup")},
+                         {"LIST6": "IPv6", "SRV6": "IPv6"})
+        fam = {e.findtext("Name"): e.findtext("IPFamily") or "IPv4" for e in els(xml, "FirewallRule")}
+        self.assertEqual(sorted(fam.values()), ["IPv4", "IPv6", "IPv6", "IPv6"])
+        p1 = next(e for e in els(xml, "Interface") if e.findtext("Hardware") == "Port1")
+        self.assertEqual([p1.findtext(k) for k in ("IPv6Configuration", "IPv6Address", "Prefix")], ["Enable", "2001:db8:1::1", "64"])
+        v = els(xml, "VLAN")[0]
+        self.assertEqual((v.findtext("IPv6Address"), v.findtext("IPv6Prefix")), ("2001:db8:20::1", "64"))
+        self.assertEqual([(e.findtext("IPFamily"), e.findtext("Netmask")) for e in els(xml, "UnicastRoute")],
+                         [("IPv4", "0.0.0.0"), ("IPv6", "0"), ("IPv6", "48")])
+        self.assertFalse([x for x in out["ledger"] if x["kind"] in ("address", "addr_group", "rule", "route")
+                          and x["status"] not in ("converted", "changed")])
+        back = sophos.read(xml)
+        key = lambda mm, k: [{f: x.get(f) for f in ("name", "type", "value", "members", "dst", "gateway", "interface")}
+                             for x in mm[k]]
+        for k in ("addresses", "addr_groups", "routes"):
+            self.assertEqual(key(back, k), key(m, k), k)
+        self.assertEqual([(r["src"], r["dst"], r["services"]) for r in back["rules"]],
+                         [(r["src"], r["dst"] if r["dst"] != ["Any IPv6"] else [ANY], r["services"]) for r in m["rules"]])
+        self.assertEqual({i["name"]: i["ip6"] for i in back["interfaces"]},
+                         {k: ifs[k]["ip6"] for k in ("Port1", "Port2", "Port1.20")})
+
+    def test_dual_stack_group_and_rule_are_split(self):
+        m = base()
+        m["addresses"] += [model.addr("net6", "subnet", "2001:db8:1::/64"), model.addr("srv6", "host", "2001:db8:2::10")]
+        m["addr_groups"] = [{"name": "dual", "members": ["net1", "net6"], "comment": ""}]
+        m["rules"] = [model.rule(7, name="out", src_if=["port1"], dst_if=["wan1"], src=["dual"], dst=["srv", "srv6"],
+                                 action="accept", nat=True)]
+        out, xml = write(m)
+        g = {e.findtext("Name"): (e.findtext("IPFamily"), [x.text for x in e.iter("Host")]) for e in els(xml, "IPHostGroup")}
+        self.assertEqual(g, {"dual": ("IPv4", ["net1"]), "dual_v6": ("IPv6", ["net6"])})
+        self.assertEqual(_led(out, "addr_group", "dual")["status"], "changed")
+        r = {e.findtext("Name"): e for e in els(xml, "FirewallRule")}
+        self.assertEqual(list(r), ["out_7", "out_7_v6"])
+        self.assertEqual((r["out_7"].findtext("IPFamily"), r["out_7_v6"].findtext("IPFamily")), (None, "IPv6"))
+        self.assertEqual([x.text for x in r["out_7_v6"].iter("Network")], ["dual_v6", "srv6"])
+        self.assertEqual([x.findtext("IPFamily") for x in els(xml, "NATRule")], ["IPv4"])     # SNAT: IPv4 half only
+        row = _led(out, "rule", "7")
+        self.assertEqual(row["status"], "partial")
+        self.assertIn("split into IPv4 rule out_7 and IPv6 rule out_7_v6", row["reason"])
+        self.assertIn("IPv6 rule out_7_v6 has no source NAT", row["reason"])
+        back = sophos.read(xml)
+        self.assertEqual([(x["src"], x["dst"]) for x in back["rules"]], [(["dual"], ["srv"]), (["dual_v6"], ["srv6"])])
+
+    def test_any_of_one_family_does_not_widen_the_other(self):
+        """FortiGate 'all' reads as all_v4 0.0.0.0/0 + all_v6 ::/0: srcaddr LAN4 + srcaddr6 all must not become Any/Any."""
+        m = base()
+        m["addresses"] += [model.addr("all_v4", "subnet", "0.0.0.0/0"), model.addr("all_v6", "subnet", "::/0")]
+        m["addr_groups"] = [{"name": "g", "members": ["net1", "all_v6"], "comment": ""}]
+        m["rules"] = [model.rule(1, src_if=["port1"], dst_if=["wan1"], src=["net1", "all_v6"], dst=["all_v4", "all_v6"],
+                                 action="accept"),
+                      model.rule(2, src_if=["port1"], dst_if=["wan1"], src=["g"], action="accept"),
+                      model.rule(3, src_if=["port1"], dst_if=["wan1"], src=["all_v6"], dst=["srv"], action="accept")]
+        out, xml = write(m)
+        r = {e.findtext("Name"): ([x.text for x in e.iter("Network")], e.findtext("IPFamily"), e.findtext("Status"))
+             for e in els(xml, "FirewallRule")}
+        self.assertEqual(r, {"rule_1": (["net1"], None, "Enable"), "rule_1_v6": ([], "IPv6", "Enable"),
+                             "rule_2": (["g"], None, "Enable"), "rule_2_v6": ([], "IPv6", "Enable"),
+                             "rule_3": (["srv"], None, "Disable")})
+        self.assertIn("not kept in the group", _led(out, "addr_group", "g")["reason"])
+        self.assertIn("different IP families", _led(out, "rule", "3")["reason"])
+
+    def test_ipv6_rule_and_fqdn(self):
+        m = base()
+        m["addresses"] += [model.addr("srv6", "host", "2001:db8:2::10")]
+        m["rules"] = [model.rule(1, src_if=["port1"], dst_if=["wan1"], src=["srv6"], dst=["web"], action="deny"),
+                      model.rule(2, src_if=["port1"], dst_if=["wan1"], src=["srv6", "srv"], dst=["web"], action="accept")]
+        out, xml = write(m)
+        r1, r2 = _led(out, "rule", "1"), _led(out, "rule", "2")
+        self.assertEqual(r1["status"], "disabled")
+        self.assertIn("Sophos FQDN hosts resolve IPv4 only", r1["reason"])
+        self.assertEqual(r2["status"], "partial")
+        self.assertIn("IPv6 traffic for web is not matched", r2["reason"])
+
+    def test_nat66_is_noted_not_written(self):
+        m = base()
+        m["addresses"] += [model.addr("pub6", "host", "2001:db8:ff::10"), model.addr("srv6", "host", "2001:db8:2::10")]
+        m["nat"] = [model.nat("v6fwd", "dnat", in_if="wan1", orig_dst="pub6", trans_dst="srv6")]
+        out, xml = write(m)
+        self.assertEqual(els(xml, "NATRule"), [])
+        row = _led(out, "nat", "v6fwd")
+        self.assertEqual(row["status"], "manual")
+        self.assertIn("NAT66 / NPTv6 / NAT64", row["reason"])
+        self.assertIn("IPv6 NAT is noted only", msgs(out["notes"], "warn"))
+
+    def test_bgp_and_ospf_console_file(self):
+        """Entities.xml has no OSPF/BGP entity (API index): both go to sophos-routing.txt as console commands."""
+        out, xml = write(dyn_model())
+        self.assertNotIn("bgp", xml.lower())
+        f = next(x for x in out["files"] if x["name"] == sophos.ROUTING_FILE)
+        self.assertEqual(f["kind"], "script")
+        t = f["content"]
+        ospf, bgp = t.split("router ospf\n")[1].split("exit\nend\nwrite\n")[0], t.split("router bgp 65001\n")[1]
+        self.assertEqual(ospf.splitlines(), [
+            " ospf router-id 10.255.0.1", " network 10.255.0.1/32 area 0.0.0.0", " network 10.2.0.0/24 area 0.0.0.0",
+            " network 10.10.0.0/24 area 10", " area 10 stub", " passive-interface Port1", " redistribute connected"])
+        for ln in (" bgp router-id 10.255.0.1", " no bgp ebgp-requires-policy", " neighbor 203.0.113.1 remote-as 64500",
+                   " neighbor 203.0.113.1 description ISP_A_transit", " neighbor 203.0.113.1 update-source Port3",
+                   " neighbor 10.255.0.2 ebgp-multihop 3", " neighbor 10.255.0.2 shutdown",
+                   " address-family ipv4 unicast\n  network 10.1.0.0/24\n  redistribute static\n"
+                   "  no neighbor 2001:db8:ff::1 activate\n exit",
+                   " address-family ipv6 unicast\n  network 2001:db8:1::/64\n  neighbor 2001:db8:ff::1 activate\n exit"):
+            self.assertIn(ln + "\n", bgp)
+        self.assertNotIn("10.0.0.9", bgp)                                    # remote AS 'x': left out, noted
+        self.assertNotIn("ebgp-multihop 0", bgp)
+        self.assertTrue(bgp.rstrip().endswith("exit\nend\nwrite"))
+        o, b = _led(out, "ospf", "OSPF"), _led(out, "bgp", "AS 65001")
+        self.assertEqual((o["status"], b["status"], o["target"]), ("partial", "partial", sophos.ROUTING_FILE))
+        for x in ("interface unused of area 10", "area 'bad area'", "2001:db8:1::/64 of area 0.0.0.0 (OSPFv2",
+                  "passive interface lo0", "redistribute isis"):
+            self.assertIn(x, o["reason"])
+        for x in ("update-source lo0 of neighbor 10.255.0.2", "neighbor 10.0.0.9", "network nonsense", "redistribute isis"):
+            self.assertIn(x, b["reason"])
+        self.assertIn("Dynamic routing is in sophos-routing.txt", msgs(out["notes"], "warn"))
+        self.assertTrue([k for k in out["marks"] if k["file"] == sophos.ROUTING_FILE])
+        self.assertNotRegex(t, r"(?i)password|md5|authentication-key")
+
+    def test_bad_asn_and_ibgp_only(self):
+        m = base()
+        m["bgp"] = {"asn": "65001.5", "router_id": "", "neighbors": [], "networks": [], "redistribute": []}
+        out, _ = write(m)
+        self.assertEqual(_routing(out), "")
+        self.assertEqual(_led(out, "bgp", "AS 65001.5")["status"], "manual")
+        m["bgp"] = {"asn": 65001, "router_id": "0.0.0.0", "networks": [], "redistribute": [],
+                    "neighbors": [{"ip": "10.1.0.2", "remote_as": 65001}]}
+        t = _routing(write(m)[0])
+        self.assertNotIn("ebgp-requires-policy", t.split("router bgp")[1])    # iBGP only: FRR needs no policy
+        self.assertNotIn("router-id", t.split("router bgp")[1])              # 0.0.0.0 = not set
+
+    def test_sophos_source_has_no_dynamic_routing(self):
+        m = sophos.read(fixture("sfos-synthetic-full.xml"))
+        self.assertEqual((m["bgp"], m["ospf"]), (None, None))
+        self.assertIn("holds no dynamic routing", msgs(m["notes"]))
+
+    def test_other_vendors_ipv6_bgp_ospf(self):
+        """Cross: other readers' IPv6 + BGP + OSPF fixtures -> Sophos import + console file; the import reads back."""
+        done = 0
+        for vendor, name in (("fortigate", "extra/ark-synthetic-ipv6-bgp-ospf.conf"),
+                             ("paloalto", "extra/ark-synthetic-ipv6-bgp-ospf-set.txt"),
+                             ("huawei", "usg6000e-synthetic-ipv6-routing.cfg")):
+            if not os.path.exists(os.path.join(HERE, "fixtures", vendor, name)):
+                continue
+            m = _src(vendor, name)
+            if m is None or not (m.get("bgp") or m.get("ospf")):
+                continue                                                     # that reader is being worked on
+            with self.subTest(vendor=vendor):
+                out, xml = write(m, _ifmap_for(m))
+                t = _routing(out)
+                if m.get("bgp"):
+                    self.assertIn(f"router bgp {m['bgp']['asn']}\n", t)
+                    self.assertIn(_led(out, "bgp", f"AS {m['bgp']['asn']}")["status"], ("partial", "manual"))
+                if m.get("ospf"):
+                    self.assertIn("router ospf\n", t)
+                    self.assertEqual(_led(out, "ospf", "OSPF")["status"], "partial")
+                back = sophos.read(xml)
+                self.assertEqual(model.validate(back), [])
+                v6 = lambda mm, k: sorted(x.get("value") or x.get("dst") for x in mm[k] if model.family(
+                    x if k == "addresses" else x["dst"]) == 6)
+                self.assertTrue(v6(back, "addresses"), vendor)
+                self.assertTrue(set(v6(back, "routes")) <= set(v6(m, "routes")))
+                self.assertTrue(any((r.get("dst") or "").count(":") for r in back["routes"]) or not v6(m, "routes"))
+                done += 1
+        if not done:
+            self.skipTest("no other reader gives BGP/OSPF yet")
 
 
 if __name__ == "__main__":

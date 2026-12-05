@@ -85,8 +85,8 @@ def combined(out):
 
 
 def source_rules(m):
-    """Rules read back, without the IKE/ESP rules the writer adds for a non-Huawei source's tunnels."""
-    return [r for r in m["rules"] if not r["name"].startswith("ark_ike_")]
+    """Rules read back, without the IKE/ESP and routing (BGP/OSPF) local-zone rules the writer adds for a non-Huawei source."""
+    return [r for r in m["rules"] if not r["name"].startswith(("ark_ike_", "ark_bgp_", "ark_ospf_"))]
 
 
 # ---- reading ----------------------------------------------------------------------------------------------------
@@ -157,7 +157,7 @@ class ReadFixtures(unittest.TestCase):
         mixed = [S[x] for x in S["Mixed"]["members"]]
         self.assertEqual([(s["proto"], s["icmp_type"], s["ipproto"]) for s in mixed], [("tcp", None, None), ("icmp", 8, None), ("ip", None, 47)])
         self.assertNotIn("Odd_Wildcard", A)
-        self.assertNotIn("V6_Only", A)
+        self.assertEqual((A["V6_Only"]["type"], A["V6_Only"]["value"]), ("subnet", "2001:db8::/64"))   # IPv6 is read
         led = {(r["kind"], r["name"]): r["status"] for r in m["ledger"]}
         self.assertEqual((led[("address", "Odd_Wildcard")], led[("address", "Web_Servers")]), ("unsupported", "changed"))
         self.assertEqual(A["OneToOne"]["pool"], "one-to-one")
@@ -366,6 +366,18 @@ class EndToEnd(unittest.TestCase):
         back = H.read(s)
         self.assertEqual(model.validate(back), [], tag)
         self.assertFalse([n for n in back["notes"] if n["area"] == "file"], tag)
+        for k in ("bgp", "ospf"):                        # a section the writer reports as written reads back
+            row = next((r for r in out["ledger"] if r["kind"] == k), None)
+            self.assertEqual(bool(m.get(k)), bool(row), tag)
+            if row and row["status"] in ("converted", "partial"):
+                self.assertTrue(back.get(k), tag)
+        bi = {i["name"]: i.get("ip6", "") for i in back["interfaces"]}          # IPv6 interface addresses survive
+        for i in m["interfaces"]:
+            if i.get("ip6") and i["name"] in ifmap and ifmap[i["name"]]["port"] in bi:
+                self.assertEqual(bi[ifmap[i["name"]]["port"]], i["ip6"], tag)
+        ok = {r["name"] for r in out["ledger"] if r["kind"] == "route" and r["status"] in ("converted", "partial")}
+        v6 = lambda mm, f=lambda r: True: sorted(r["dst"] for r in mm["routes"] if model.family(r["dst"]) == 6 and f(r))
+        self.assertEqual(v6(back), v6(m, lambda r: model.key_of("route", r) in ok), tag)   # written IPv6 routes read back
         return out, back
 
     def test_round_trip(self):
@@ -637,6 +649,161 @@ class SweepFindings(unittest.TestCase):
         for x in m["rules"]:
             x["dst"] = [d for d in x["dst"] if d != "h_109.1.1.15"]
         self.assertTrue(pub(m))                                           # PAN-OS: no rule reaches the forward: said
+
+
+class IPv6AndRouting(unittest.TestCase):
+    """IPv6, BGP and OSPF (docs/features-api.md, last section); fixture usg6000e-synthetic-ipv6-routing.cfg."""
+    F = os.path.join(FIX, "usg6000e-synthetic-ipv6-routing.cfg")
+
+    def setUp(self):
+        self.m = H.read(text(self.F))
+
+    def test_read_ipv6(self):
+        m = self.m
+        A, S = model.index(m)
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertEqual((i["GigabitEthernet1/0/0"]["ip6"], i["GigabitEthernet1/0/1"]["ip6"], i["GigabitEthernet1/0/2"]["ip6"]),
+                         ("2001:db8:ffff::2/64", "2001:db8:10::1/64", ""))
+        self.assertEqual([A[x]["value"] for x in A["Dual_Stack"]["members"]],
+                         ["10.10.0.0/24", "2001:db8:10::/64", "2001:db8:10::100-2001:db8:10::1ff"])     # one set, both families
+        self.assertEqual((S["ICMPv6_All"]["proto"], S["ICMPv6_Num"]["proto"]), ("icmp6", "icmp6"))
+        r = {x["name"]: x for x in m["rules"]}
+        self.assertEqual([A[x]["value"] for x in r["Inline6"]["src"] + r["Inline6"]["dst"]], ["2001:db8:77::/48", "2001:db8:10::25"])
+        self.assertTrue(all(x["enabled"] for x in m["rules"]))
+        self.assertEqual([(x["dst"], x["gateway"], x["distance"]) for x in m["routes"]],
+                         [("::/0", "2001:db8:ffff::1", 60), ("2001:db8:40::/48", "2001:db8:10::fe", 70), ("0.0.0.0/0", "203.0.113.1", 60)])
+        led = {(x["kind"], x["name"]): x["status"] for x in m["ledger"]}
+        self.assertEqual(led[("nat", "Nat66_Lan")], "manual")                       # NAT66: note only
+        self.assertEqual([n["name"] for n in m["nat"]], ["Snat_Lan"])
+        msgs = " ".join(n["msg"] for n in m["notes"])
+        for word in ("NAT66", "link-local", "OSPFv3", "Route policies", "prefix lists"):
+            self.assertIn(word, msgs)
+        self.assertNotIn("IPv6 settings not converted", msgs)                       # global 'ipv6' is read, not dropped
+        self.assertNotIn("PLACEHOLDER", repr(m))                                    # keys are never read
+
+    def test_read_bgp_ospf(self):
+        b, o = self.m["bgp"], self.m["ospf"]
+        self.assertEqual((b["asn"], b["router_id"], b["networks"], b["redistribute"]),
+                         (65010, "10.255.0.1", ["10.10.0.0/24", "10.20.0.0/16", "2001:db8:10::/64"], ["connected"]))
+        self.assertIn("import-route static route-policy STATIC-OUT': not carried", b["lost"])   # filtered: never unfiltered
+        n = {x["ip"]: x for x in b["neighbors"]}
+        self.assertEqual(sorted(n), ["10.255.0.2", "192.0.2.9", "2001:db8:ffff::1", "203.0.113.1"])
+        self.assertEqual((n["203.0.113.1"]["remote_as"], n["203.0.113.1"]["description"]), (64500, "ISP-A transit"))
+        self.assertEqual(n["10.255.0.2"]["update_source"], "LoopBack0")
+        self.assertEqual((n["192.0.2.9"]["shutdown"], n["192.0.2.9"]["ebgp_multihop"]), (True, 3))
+        self.assertEqual(o["router_id"], "10.255.0.1")
+        self.assertEqual([(a["id"], a["networks"], a["interfaces"]) for a in o["areas"]],
+                         [("0.0.0.0", ["10.255.255.0/30", "10.255.0.1/32"], []), ("0.0.0.1", [], ["GigabitEthernet1/0/1"])])
+        self.assertEqual((o["passive"], o["redistribute"]), (["GigabitEthernet1/0/1"], ["static"]))
+        led = {(x["kind"], x["name"]): x for x in self.m["ledger"]}
+        self.assertEqual(led[("bgp", "65010")]["status"], "partial")
+        for word in ("route-policy", "vpn-instance guest", "password ..."):
+            self.assertIn(word, led[("bgp", "65010")]["reason"])
+        self.assertEqual([a.get("type") for a in o["areas"]], [None, "stub"])          # the area type is carried
+        self.assertIsNone(H.read(text(SYN))["bgp"])
+        self.assertEqual(H.read(text(SYN))["ospf"]["areas"][0]["networks"], ["10.255.255.0/30"])
+
+    def test_round_trip(self):
+        m = self.m
+        out = H.write(m, {"ifmap": ident(m)})
+        s = combined(out)
+        closed_world(self, s, [p["port"] for p in ident(m).values()])
+        for line in ("ipv6\ninterface", " ipv6 enable\n ipv6 address 2001:db8:10::1 64\n", " address 0 2001:db8:10:: 64\n",
+                     " address 0 range 2001:db8:10::100 2001:db8:10::1ff\n", " service 0 protocol 58\n",
+                     "ipv6 route-static :: 0 GigabitEthernet1/0/0 2001:db8:ffff::1\n",
+                     "ipv6 route-static 2001:db8:40:: 48 2001:db8:10::fe preference 70 description to-lab6\n",
+                     " peer 192.0.2.9 ebgp-max-hop 3\n peer 192.0.2.9 ignore\n", " ipv6-family unicast\n  network 2001:db8:10:: 64\n",
+                     " silent-interface GigabitEthernet1/0/1\n", " area 0.0.0.1\n  stub\n  network 10.10.0.1 0.0.0.0\n"):
+            self.assertIn(line, s)
+        self.assertNotIn("ark_bgp", s)                   # a Huawei source carries its own local-zone rules
+        back = H.read(s)
+        self.assertEqual(model.validate(back), [])
+        ip6 = lambda mm: {i["name"]: i["ip6"] for i in mm["interfaces"]}
+        self.assertEqual(ip6(back), ip6(m))
+        v6 = lambda mm: sorted(a["value"] for a in mm["addresses"] if model.family(a) == 6)
+        self.assertEqual(v6(back), v6(m))
+        rt = lambda mm: [(r["dst"], r["gateway"], r["interface"], r["distance"]) for r in mm["routes"]]
+        self.assertEqual(rt(back), rt(m))
+        self.assertEqual(back["bgp"], {k: v for k, v in m["bgp"].items() if k != "lost"})
+        o, ob = m["ospf"], back["ospf"]
+        self.assertEqual({k: ob[k] for k in ("router_id", "passive", "redistribute")}, {k: o[k] for k in ("router_id", "passive", "redistribute")})
+        self.assertEqual(ob["areas"][1], {"id": "0.0.0.1", "networks": ["10.10.0.1/32"], "interfaces": [], "type": "stub"})   # written as a network
+        led = {(r["kind"], r["name"]): r["status"] for r in out["ledger"]}
+        self.assertEqual((led[("bgp", "65010")], led[("ospf", "10.255.0.1")]), ("converted", "converted"))
+
+    def test_other_vendor_source(self):
+        m = model.empty("fortigate", hostname="fgt")
+        m["interfaces"] = [model.iface("wan1", ip="203.0.113.2/24", ip6="2001:db8:ffff::2/64"),
+                           model.iface("lan", ip="10.0.0.1/24", ip6="2001:db8:10::1/64"), model.iface("dmz", ip="10.9.0.1/24")]
+        m["addresses"] = [model.addr("web6", "host", "2001:db8:10::80"), model.addr("lan4", "subnet", "10.0.0.0/24"),
+                          model.addr("lan6", "subnet", "2001:db8:10::/64"), model.addr("pub6", "host", "2001:db8:ffff::80")]
+        m["addr_groups"] = [{"name": "lan_all", "members": ["lan4", "lan6"], "comment": ""}]
+        m["services"] = [model.svc("ping6", "icmp6"), model.svc("echo6", "icmp6", icmp_type=128)]
+        m["rules"] = [model.rule(1, name="out", src_if=["lan"], dst_if=["wan1"], src=["lan_all"], action="accept", nat=True),
+                      model.rule(2, name="in6", src_if=["wan1"], dst_if=["lan"], dst=["web6"], services=["ping6"], action="accept"),
+                      model.rule(3, name="echo", src_if=["wan1"], dst_if=["lan"], services=["echo6"], action="accept"),
+                      model.rule(4, name="out6", src_if=["lan"], dst_if=["wan1"], src=["lan6"], action="accept", nat=True)]
+        m["nat"] = [model.nat("vip6", "static", in_if="wan1", orig_dst="pub6", trans_dst="web6")]
+        m["routes"] = [model.route("::/0", "2001:db8:ffff::1", "wan1"), model.route("10.8.0.0/16", "2001:db8::1", "lan")]
+        m["bgp"] = {"asn": 65001, "router_id": "10.0.0.1", "networks": ["10.0.0.0/24", "2001:db8:10::/64"],
+                    "redistribute": ["connected", "rip"], "neighbors": [
+                        {"ip": "203.0.113.1", "remote_as": 64500, "description": "isp", "update_source": "wan1", "shutdown": False,
+                         "ebgp_multihop": 0},
+                        {"ip": "2001:db8:ffff::1", "remote_as": 64500, "description": "", "update_source": "", "shutdown": False,
+                         "ebgp_multihop": 0},
+                        {"ip": "10.9.9.9", "remote_as": 65002, "description": "", "update_source": "dmz", "shutdown": False,
+                         "ebgp_multihop": 2}]}
+        m["ospf"] = {"router_id": "10.0.0.1", "passive": ["lan", "dmz"], "redistribute": ["static"],
+                     "areas": [{"id": "0", "networks": ["10.255.0.0/30", "2001:db8:1::/64"], "interfaces": ["lan", "dmz"]}]}
+        ifmap = {"wan1": {"port": "GigabitEthernet1/0/0"}, "lan": {"port": "GigabitEthernet1/0/1"}}     # dmz left out
+        out = H.write(m, {"ifmap": ifmap})
+        s = combined(out)
+        closed_world(self, s, [p["port"] for p in ifmap.values()])
+        led = {(r["kind"], r["name"]): r for r in out["ledger"]}
+        self.assertEqual(led[("bgp", "65001")]["status"], "partial")                 # rip, dmz update source
+        self.assertIn("update source dmz", led[("bgp", "65001")]["reason"])
+        self.assertEqual(led[("ospf", "10.0.0.1")]["status"], "partial")             # dmz, IPv6 network (OSPFv3)
+        self.assertIn("OSPFv3", led[("ospf", "10.0.0.1")]["reason"])
+        self.assertIn(" peer 203.0.113.1 connect-interface GigabitEthernet1/0/0\n", s)
+        self.assertIn(" peer 10.9.9.9 ebgp-max-hop 2\n", s)
+        self.assertNotIn("import-route rip", s)
+        self.assertIn(" area 0.0.0.0\n  network 10.255.0.0 0.0.0.3\n  network 10.0.0.1 0.0.0.0\n quit\n", s)
+        for rn in ("ark_bgp_in", "ark_bgp_out", "ark_ospf_in", "ark_ospf_out"):
+            self.assertIn(f"rule name {rn}\n", s)
+        self.assertEqual(led[("nat", "vip6")]["status"], "unsupported")              # NAT66: note only
+        self.assertIn("IPv4 addresses only", led[("rule", "1")]["reason"])           # dual-stack rule: NAT44 of its IPv4 part
+        self.assertIn("ip address-set lan_all_v4 type group\n address 0 address-set lan4\nquit\n", s)
+        self.assertIn("  source-address address-set lan_all_v4\n  action source-nat easy-ip\n", s)
+        self.assertIn("NAT66", led[("rule", "4")]["reason"])                         # IPv6-only rule: NAT66, note only
+        self.assertEqual(s.count("source-nat"), 1)
+        self.assertEqual(led[("service", "echo6")]["status"], "unsupported")         # ICMPv6 type: no confirmed form
+        self.assertEqual(led[("route", "10.8.0.0/16 via 2001:db8::1 on lan")]["status"], "unsupported")
+        back = H.read(s)
+        self.assertEqual(model.validate(back), [])
+        self.assertEqual({i["name"]: i["ip6"] for i in back["interfaces"]}["GigabitEthernet1/0/1"], "2001:db8:10::1/64")
+        self.assertEqual(sorted(x["ip"] for x in back["bgp"]["neighbors"]), ["10.9.9.9", "2001:db8:ffff::1", "203.0.113.1"])
+        self.assertEqual(back["bgp"]["redistribute"], ["connected"])
+        self.assertEqual(back["ospf"]["areas"][0]["networks"], ["10.255.0.0/30", "10.0.0.1/32"])
+        A, _ = model.index(back)
+        snat = [n for n in back["nat"] if n["kind"] == "snat"]
+        self.assertEqual([A[x]["value"] for x in model.flatten(snat[0]["orig_src"], {g["name"]: g for g in back["addr_groups"]})],
+                         ["10.0.0.0/24"])
+        out = H.write(m, {"ifmap": ifmap, "skip_sections": ["routes"]})
+        self.assertNotIn("\nbgp ", combined(out))
+        self.assertEqual({r["status"] for r in out["ledger"] if r["kind"] in ("bgp", "ospf")}, {"skipped"})
+
+    def test_other_vendor_fixtures(self):
+        import asa, paloalto, sonicwall
+        for mod, vendor, pats in ((asa, "asa", ("*.cfg", "*.txt")), (paloalto, "paloalto", ("*.xml", "*.txt")),
+                                  (sonicwall, "sonicwall", ("*.exp", "*.txt"))):
+            for f in [f for p in pats for f in fixture_files(vendor, p)]:
+                with open(f, "rb") as fh:
+                    data = fh.read()
+                if not mod.detect(data.decode("utf-8", "replace")):
+                    continue
+                with self.subTest(f=os.path.basename(f)):
+                    m = mod.read(data, f)
+                    EndToEnd.check(self, m, ports_for(m), f)
 
 
 if __name__ == "__main__":

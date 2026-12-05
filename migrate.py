@@ -28,6 +28,9 @@ DEFAULT_PORTS = {
 USUAL_PORTS = {"fortigate": ("wan1", "internal"), "sophos": ("Port2", "Port1"), "asa": ("GigabitEthernet0/0", "GigabitEthernet0/1"),
                "paloalto": ("ethernet1/1", "ethernet1/2"), "huawei": ("GigabitEthernet1/0/0", "GigabitEthernet1/0/1"),
                "sonicwall": ("X1", "X0")}
+# A source loopback becomes a new loopback on targets that have them (Sophos and SonicWall have none).
+LOOPBACK = {"fortigate": "{name}", "paloalto": "loopback.{n1}", "huawei": "LoopBack{n}", "asa": "Loopback{n}"}
+NO_LOOPBACK = {"sophos": "Sophos Firewall", "sonicwall": "SonicWall"}
 MGMT = re.compile(r"(?i)^(mgmt\d*|management\d*(/\d+)*|ha-?mgmt\d*|GigabitEthernet0/0/0)$")   # never suggested for traffic
 SOPHOS_ZONES = ["LAN", "WAN", "DMZ", "VPN", "WiFi"]
 ZONES = {"sophos": SOPHOS_ZONES, "paloalto": ["trust", "untrust", "dmz"], "huawei": ["trust", "untrust", "dmz"],
@@ -191,7 +194,10 @@ def used_interfaces(m):
         used.add(v["interface"])
     for z in m["zones"]:
         used |= set(z["interfaces"])
-    return {i["name"] for i in m["interfaces"] if i["ip"] or i["mode"] != "static" or i["name"] in used}
+    bgp, ospf = m.get("bgp") or {}, m.get("ospf") or {}               # dynamic routing peers and areas use interfaces too
+    used |= {n.get("update_source") for n in bgp.get("neighbors") or []} | set(ospf.get("passive") or [])
+    used |= {x for a in ospf.get("areas") or [] for x in a.get("interfaces") or []}
+    return {i["name"] for i in m["interfaces"] if i["ip"] or i.get("ip6") or i["mode"] != "static" or i["name"] in used}
 
 
 def default_ifmap(src, tgt_vendor, tgt_ports, suggest=False):
@@ -204,6 +210,7 @@ def default_ifmap(src, tgt_vendor, tgt_ports, suggest=False):
     if suggest:                                          # a used VLAN needs its parent port, even one with no address
         used |= {i["parent"] for i in src["interfaces"] if i["kind"] == "vlan" and i["name"] in used and i.get("parent")}
     names = list(tgt_ports or DEFAULT_PORTS.get(tgt_vendor, []))
+    by0 = {i["name"]: i for i in src["interfaces"]}
     for i in src["interfaces"]:
         if i["kind"] in ("tunnel",) or i["name"] not in used:
             continue
@@ -214,7 +221,11 @@ def default_ifmap(src, tgt_vendor, tgt_ports, suggest=False):
                 port = cand
         elif i["kind"] == "vlan" and i.get("parent"):
             port = ""                                    # filled from the parent below
-        row = {"port": port, "zone": target_zone(i, tgt_vendor, src.get("vendor", ""), z),
+        elif i["kind"] == "loopback" and tgt_vendor in LOOPBACK:     # BGP update-source / router-id: keep it
+            n = sum(1 for x in out if by0[x]["kind"] == "loopback")
+            port = LOOPBACK[tgt_vendor].format(name=i["name"], n=n, n1=n + 1)
+        row = {"port": port, "zone": "" if i["kind"] == "loopback" and port and not (z or i.get("zone")) else  # own zone
+               target_zone(i, tgt_vendor, src.get("vendor", ""), z),
                "level": guess_level(i, z) if i.get("level") is None else i["level"],
                "nameif": guess_nameif(i, taken_if, src.get("vendor") == "asa", z) if tgt_vendor == "asa" else ""}
         if port:
@@ -251,7 +262,7 @@ def interface_rows(m):
                 refs[y] = refs.get(y, 0) + 1
     for r in m["routes"]:
         refs[r["interface"]] = refs.get(r["interface"], 0) + 1
-    return [{"name": i["name"], "kind": i["kind"], "ip": i["ip"] or (i["mode"] if i["mode"] != "static" else ""),
+    return [{"name": i["name"], "kind": i["kind"], "ip": i["ip"] or (i["mode"] if i["mode"] != "static" else ""), "ip6": i.get("ip6") or "",
              "zone": i.get("zone") or next((z["name"] for z in m["zones"] if i["name"] in z["interfaces"]), ""),
              "role": i.get("role", ""), "level": i.get("level"), "port": i.get("physical_port", ""), "vlan": i.get("vlan"),
              "parent": i.get("parent", ""), "description": i.get("description", ""), "refs": refs.get(i["name"], 0),
@@ -533,7 +544,9 @@ def infer_ledger(m, out, tgt_vendor, ifmap, src=None):
     for i in m["interfaces"]:
         port = (ifmap.get(i["name"]) or {}).get("port", "")
         if not port:
-            row("interface", i["name"], "skipped", "left out in the port map")
+            row("interface", i["name"], "skipped", f"loopback: {NO_LOOPBACK[tgt_vendor]} has no loopback interface, so it "
+                "was left out of the port map (BGP sessions sourced from it need another interface)"
+                if i["kind"] == "loopback" and tgt_vendor in NO_LOOPBACK else "left out in the port map")
             continue
         bad = [n for n in by.get(i["name"], []) if n.get("area") in ("interface", "interfaces")
                and (GONE.search(n["msg"]) or "by hand" in n["msg"])]
@@ -651,11 +664,17 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
     lost = {(k, str(x[f])): x["lost"] for k, lst, f in (("rule", "rules", "id"), ("addr_group", "addr_groups", "name"),
                                                          ("svc_group", "svc_groups", "name"))
             for x in m[lst] if x.get("lost")}
+    for p in ("bgp", "ospf"):                            # routing: the AS / OSPF rows (not the per-neighbor / area rows)
+        if (m.get(p) or {}).get("lost"):
+            lost.update({(p, x["name"]): f"left out by the reader: {m[p]['lost']}" for x in led if x["kind"] == p
+                         and not x["name"].startswith(("neighbor ", "area "))})
     for x in led:                                        # the reader left part of it out: never 'converted'
         why = lost.get((x["kind"], x["name"]))
         if why and x["status"] in ("converted", "changed"):
             x.update(status="partial", reason="; ".join(y for y in (x["reason"], why) if y),
                      action=x.get("action") or "Check that what was left out is not needed.")
+        elif why and x["status"] == "partial" and x["kind"] in ("bgp", "ospf") and m[x["kind"]]["lost"] not in x["reason"]:
+            x["reason"] = "; ".join(y for y in (x["reason"], why) if y)       # the writer's own reason + the reader's
     opt_off = {str(r["id"]) for r in m["rules"] if r.get("unbound")}     # switched off by a reader option, not the target
     dis = [x for x in led if x["kind"] == "rule" and x["status"] == "disabled" and x["name"] not in opt_off
            and x["reason"] not in ("disabled in the source", "engineer chose: migrate disabled")
@@ -667,6 +686,30 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
     return {"files": out.get("files", []), "notes": uniq, "stats": out.get("stats", {}), "problems": model.validate(src_model),
             "ledger": led, "renames": renames_from(m, out), "options": use, "unparsed": list(src_model.get("unparsed") or []),
             "vpn_keys": written, "report_ready": True, "marks": out.get("marks") or marks(out.get("files") or [])}
+
+
+def equivalence(src_model, tgt_vendor, files, ifmap=None, samples=5000, vdom=""):
+    """simulate.equivalence of the source model against the target reader's read() of Ark's own output.
+    files: run()["files"] (or the FortiGate to FortiGate file B); the first file is the whole configuration.
+    ifmap: the map run() used ({src: {port}}); vdom: the VDOM a FortiGate output is read in (FortiGate target)."""
+    import simulate
+    if not files:
+        raise ValueError("There is no output to check: convert first.")
+    if not files[0].get("content"):
+        raise ValueError("The output is empty (nothing could be written, e.g. no interface is mapped), so there is "
+                         "nothing to compare. Map at least one interface and convert again.")
+    f, up = files[0], ""
+    content = f["content"]
+    if tgt_vendor == "asa" and isinstance(content, str) and re.search(r"(?m)^ shutdown\r?$", content):
+        # interfaces written shut down (option): the ASA reader routes rules by connected networks of interfaces that
+        # are up, so check the cut-over state instead of reporting every rule into them as lost
+        content, up = re.sub(r"(?m)^ shutdown\r?\n", "", content), ("Interfaces written shut down were taken as up "
+                                                                     "(the check assumes the cut-over state).")
+    out = read(tgt_vendor, content, f["name"], {"vdom": vdom} if tgt_vendor == "fortigate" else None)
+    res = simulate.equivalence(src_model, out, samples, ifmap)
+    if up:
+        res["skipped"].append(up)
+    return res
 
 
 MARK = re.compile(r"^[ \t]*[#!][ \t]*(?:Ark:[ \t]*)?(Error|Warning):[ \t]*(.*?)[ \t]*$"

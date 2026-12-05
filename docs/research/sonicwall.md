@@ -107,3 +107,87 @@ Built-in default access rules (`policyDefaultRule_N=2`) are not read (ledger ski
 - `show current-config` sub-command layout for access rules / NAT / routes was not seen in a public sample (the KB sample
   covers address groups). The reader parses the documented commands in either one-line or block form, indented or
   flat; unknown top-level blocks go to `m["unparsed"]` with one summary note.
+
+## IPv6, BGP and OSPF (2026-12-05)
+Sources (fetched 2026-12-05):
+- SonicOS/X 7 E-CLI Reference Guide (PDF above, text searched in full): `interface ipv6 X1` / `interface ipv6 X1 vlan 100`
+  (p. "interface" examples); Interface IPv6 mode `ipv6-traffic`, `ip-assignment { auto | dhcpv6 | l2bridge | pppoe6 |
+  static }`; Static IPv6 Assignment mode `ip <IPV6_HOST>`, `prefix-length <UINT8>`, `gateway <IPV6_HOST>` (example
+  `gateway 3ffe:1900:4545:201::202`); `address-object ipv6 "HR Network" network fe80::217:c5ff:fec1 /64`, `host`, `range`;
+  `address-group ipv6 NAME` with `address-object ipv6 X` / `address-group ipv6 Y` members; `access-rule ipv6 from Z to Z
+  action ...`; `route-policy ipv6 interface X4 metric 255 source any destination any service any gateway default` (same
+  keywords as ipv4: destination `network <ADDR> <MASK>`, gateway `host`, `distance { auto | value N }`);
+  `service-object NAME icmpv6 <sub-type>` (echo-request ... v2-multicast-listerner-report, SonicOS spelling) and
+  `icmpv6-custom <UINT16>`; `nat-policy ipv6 inbound ...`.
+- Same guide, "Routing & OSPF Configuration": `routing` -> `mode advanced` -> `ospf` | `ospfv3` | `bgp` opens the ZebOS
+  shell ("For advanced routing, SonicWall uses a third-party product, ZebOS CLI", prompt `ARS OSPF>`); E-CLI commands
+  `routing`, `mode { advanced | simple }`, `bgp` ("Enable and configure border gateway protocol"), `no bgp`, `ospf`,
+  `ospfv3`, `rip`, `ripng`, `nsm`, `default-route-metric`.
+- KB "How can I configure BGP with single ISP and advertise your public network?"
+  https://www.sonicwall.com/support/knowledge-base/how-can-i-configure-bgp-border-gateway-protocol-with-single-isp-and-advertise-your-public-network/170503244845922/
+  (6.5): `configure` / `routing` / `bgp` / `ARS BGP> configure terminal` / `router bgp 6501` / `neighbor 2.2.2.1
+  remote-as 6500` / `network 20.20.20.0 mask 255.255.255.0` / Ctrl+Z / `write` ("without it, the config is lost on
+  reboot") / `exit` / `commit`. GUI: Routing Mode Advanced Routing, BGP "Enabled (Configure with CLI)"; a license may be
+  needed on some models.
+- KB "How to disable BGP using GUI or CLI" (7.x and 6.5): `routing` / `no bgp` / `commit` / `mode simple`.
+  https://www.sonicwall.com/support/knowledge-base/how-to-disable-bgp-using-gui-or-cli/220418093429607
+- KB "How do I enable 32 bit BGP ASN capabilities": `ARS BGP(config)> bgp extended-asn-cap`.
+  https://www.sonicwall.com/support/knowledge-base/how-do-i-enable-32-bit-bgp-asn-capabilities-on-a-sonicwall-firewall/kA1VN0000000Ixr0AE
+- KB "IPv6 BGP Support": IPv6 BGP since SonicOS 6.2, configured on the CLI (no commands given).
+  https://www.sonicwall.com/support/knowledge-base/ipv6-bgp-support/kA1VN0000000DZx0AM
+- SonicOS 7.3 System guide, Dynamic Routing > OSPFv2 (GUI per interface; shows only in Advanced Routing Mode):
+  https://www.sonicwall.com/support/technical-documentation/docs/sonicos-7-3-system/Content/Dynamic_Routing/dynamic-routing-OSPFv2.htm
+- ZebOS command syntax (IP Infusion, ZebOS's maker; OcNOS is its successor): OSPFv2
+  https://docs.ipinfusion.com/datacenter/OcNOS_DC/OSPF-CR/OSPFcmds.html (`router ospf [<1-65535>]`, `ospf router-id
+  A.B.C.D`, `network A.B.C.D/M area (A.B.C.D|<0-4294967295>)`, `network A.B.C.D A.B.C.D area ...`, `passive-interface
+  IFNAME`, `redistribute (kernel|connected|static|rip|bgp|...)`, `area ID stub`, `area ID nssa`); BGP
+  https://docs.ipinfusion.com/datacenter/OcNOS_DC/BGP-CR/BGPcmds.html (`router bgp <1-4294967295>`, `bgp router-id`,
+  `neighbor (A.B.C.D|X:X::X:X|WORD) remote-as|description LINE|update-source WORD|shutdown|ebgp-multihop <1-255>|
+  activate`, `network A.B.C.D/M`, `network A.B.C.D mask A.B.C.D`, `redistribute [connected|ospf|static|...]`); BGP4+
+  https://docs.ipinfusion.com/ocnos-sp-test-link/OcNOS_SP/BGP-CR/BGP4_cmds.html (`address-family ipv6 (unicast|)`,
+  `exit-address-family`).
+
+What Ark writes (part 11-dynamic-routing; read back by the same reader):
+```
+routing
+    mode advanced
+    bgp
+        configure terminal
+        bgp extended-asn-cap            (only for a 4-byte AS)
+        router bgp 65010
+         bgp router-id 203.0.113.2
+         neighbor 203.0.113.1 remote-as 64500
+         neighbor 203.0.113.1 description ISP A uplink
+         neighbor 198.51.100.9 update-source X0 | ebgp-multihop N | shutdown
+         network 192.168.10.0/24
+         redistribute connected|static|ospf
+         address-family ipv6 unicast
+          neighbor 2001:db8:ffff::1 activate
+          network 2001:db8:10::/48
+         exit-address-family
+         exit
+        end
+        write
+        exit
+    exit
+(the same with 'ospf' / 'router ospf' / 'ospf router-id' / 'network P/L area A' / 'area A stub|nssa' /
+ 'passive-interface X2' / 'redistribute connected|static|bgp')
+commit
+```
+Left out with a note and a ledger row: neighbor passwords and OSPF keys (never read), route-maps, prefix-lists,
+community lists, VRF address families, timers, area ranges/authentication, OSPFv3 (IPv6 OSPF networks), RIP/RIPng,
+redistribution into IPv6 BGP, update-source / passive interface on a VLAN sub-interface or an unmapped interface.
+IPv6: a default route ::/0 whose interface (or whose gateway's prefix) is a mapped interface with an IPv6 address is
+written as that interface's `gateway` (like IPv4); other IPv6 routes as `route-policy ipv6`. NAT66/NPTv6/NAT64: note +
+ledger 'manual' only, both directions.
+
+Open / UNCONFIRMED (no SonicWall box tested):
+- The ZebOS shell is driven by typing: pasting the part by SSH should work (the KB does exactly that); whether `import cli`
+  (file import) can enter it is not documented - the README and an info note say "paste by SSH or console".
+- ZebOS interface names on SonicWall: physical ports (X0, X1) are assumed; VLAN sub-interface names in ZebOS are not
+  documented, so Ark leaves VLAN update-source / passive-interface out with a note.
+- `address-family ipv6 unicast` + `neighbor X activate`: ZebOS syntax (IP Infusion); SonicWall's own KB only says IPv6 BGP
+  is CLI-configured since 6.2. `write` alone (KB) is used to save; `end` replaces the KB's Ctrl+Z.
+- `.exp` keys for IPv6 interfaces, IPv6 routes and BGP/OSPF are not documented: not read from a .exp (one info note).
+- `icmpv6-custom <UINT16>` meaning (type? type+code?) is not documented: an ICMPv6 type without a SonicOS name is left
+  out; ICMPv6 of any type is written as `custom 58` (IP protocol 58), like ICMP any = `custom 1`.

@@ -7,6 +7,7 @@ with PAN-OS, Huawei or SonicWall is the reader's row (_RD) combined with the wri
 SUPPORT[(src, tgt)] = [(feature, status, detail)]; rows(src, tgt, counts) adds the per-file count.
 """
 import re
+import model
 S, P, M, N = "Supported", "Partial", "Manual", "Not supported"
 VENDORS = ("fortigate", "sophos", "asa", "paloalto", "huawei", "sonicwall")
 _HAND = (("fortigate", "fortigate"), ("fortigate", "sophos"), ("sophos", "fortigate"), ("sophos", "sophos"),
@@ -24,8 +25,8 @@ _T = {
                    (S, "LAG -> aggregate of the mapped members"), (M, "create the LAG by hand; rules keep its zone")),
     "Zones": ((S, "copied; members remapped"), (P, "zone per mapped interface; new zones get ping/DNS access only"),
               (S, "system zone of the mapped ports"), (P, "zone per mapped interface; new zones get ping/DNS access only")),
-    "Static routes": ((S, "copied; interfaces remapped"), (S, "IPv4, gateway or mapped interface"),
-                      (P, "IPv4 unicast; blackhole and IPv6 routes noted"), (P, "IPv4 unicast; blackhole and IPv6 routes noted")),
+    "Static routes": ((S, "copied; interfaces remapped"), (S, "IPv4 and IPv6, gateway or mapped interface"),
+                      (P, "IPv4 and IPv6 unicast; blackhole noted"), (P, "IPv4 and IPv6 unicast; blackhole noted")),
     "Policy routes": ((S, "copied; interfaces remapped"), (M, "listed in notes"), (N, ""), (N, "")),
     "SD-WAN": ((S, "members, zones, rules, health checks copied"), (P, "SD-WAN zones -> plain zones; rules, health checks noted"),
                (N, ""), (N, "")),
@@ -64,15 +65,14 @@ _T = {
     "HA": ((P, "file A/B: copied, heartbeat remapped; not in CLI scripts"), (N, ""), (N, ""), (N, "")),
     "SNMP": ((S, "copied"), (N, ""), (N, ""), (N, "")),
     "Logging": ((S, "copied"), (N, ""), (N, ""), (N, "")),
-    "Dynamic routing (OSPF/BGP)": ((S, "copied; interfaces remapped"), (M, "noted"), (N, ""), (N, "")),
 }
 # Cisco ASA pairs: (ASA->FGT, ASA->Sophos, FGT->ASA, Sophos->ASA, ASA->ASA). ASA reader: running-config 8.3+;
 # ASA writer: CLI script per section (nameif/level from the map).
 _ASA_IF = "physical + subinterface, nameif/level from the map, IPv4 static/DHCP; PPPoE by hand"
 _ASA_VPN = "crypto map + tunnel-group for real selectors (key typed on Review, else RANDOM); any/any route-based tunnels by hand"
 _A = {
-    "Interfaces and VLANs": ((P, "physical + subinterfaces, IPv4 static/DHCP; standby and IPv6 addresses noted"),
-                             (P, "physical + subinterfaces, imported OFF by default; standby and IPv6 noted"),
+    "Interfaces and VLANs": ((P, "physical + subinterfaces, IPv4 static/DHCP, first IPv6 address; standby addresses noted"),
+                             (P, "physical + subinterfaces, imported OFF by default; standby addresses noted"),
                              (P, _ASA_IF), (P, _ASA_IF), (P, _ASA_IF)),
     "Aggregates": ((S, "port-channel -> aggregate of the mapped members"), (M, "create the LAG by hand; rules keep its zone"),
                    (M, "add member ports with channel-group by hand"), (M, "add member ports with channel-group by hand"),
@@ -81,17 +81,18 @@ _A = {
               (P, "zone per mapped interface (ASA has none); new zones get ping/DNS access only"),
               (P, "zones expanded to their member interfaces (ASA has no zones)"),
               (P, "zones expanded to their member interfaces (ASA has no zones)"), (N, "")),
-    "Static routes": ((P, "IPv4; tunneled default, SLA tracking and IPv6 noted"), (P, "IPv4; tunneled default, SLA tracking and IPv6 noted"),
-                      (P, "IPv4 with gateway; blackhole and interface-only routes noted"),
-                      (P, "IPv4 with gateway; blackhole and interface-only routes noted"), (P, "IPv4; tunneled default and tracking noted")),
+    "Static routes": ((P, "IPv4 and IPv6; tunneled default, SLA tracking noted"), (P, "IPv4 and IPv6; tunneled default, SLA tracking noted"),
+                      (P, "IPv4 and IPv6 with gateway; blackhole and interface-only routes noted"),
+                      (P, "IPv4 and IPv6 with gateway; blackhole and interface-only routes noted"),
+                      (P, "IPv4 and IPv6; tunneled default and tracking noted")),
     "Policy routes": ((N, ""), (N, ""), (M, "listed in notes"), (N, ""), (N, "")),
     "SD-WAN": ((N, ""), (N, ""), (P, "members kept as interfaces; SD-WAN rules, health checks noted"), (N, ""), (N, "")),
     "Address objects": ((S, "host, subnet, range; names and inline addresses"), (S, "host, subnet, range -> IPHost"),
                         (S, "host, subnet, range -> object network"), (S, "host, subnet, range -> object network"),
                         (S, "host, subnet, range")),
-    "FQDN and geography objects": ((P, "FQDN; IPv6 objects noted"), (P, "FQDN -> FQDNHost; IPv6 objects noted"),
+    "FQDN and geography objects": ((P, "FQDN"), (P, "FQDN -> FQDNHost"),
                                    (P, "FQDN -> fqdn object; geography left out"), (P, "FQDN -> fqdn object; country groups left out"),
-                                   (P, "FQDN; IPv6 objects noted")),
+                                   (P, "FQDN")),
     "Address groups": ((S, "object-group network (nested)"), (P, "flattened (no nesting)"),
                        (S, "object-group network (nested)"), (S, "object-group network"), (S, "object-group network (nested)")),
     "Service objects": ((S, "object service, inline ports, port groups"), (S, "TCP/UDP/ICMP/IP protocol"),
@@ -136,9 +137,6 @@ _A = {
     "HA": ((M, "failover noted"), (M, "failover noted"), (N, ""), (N, ""), (M, "failover noted")),
     "SNMP": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
     "Logging": ((N, ""), (N, ""), (N, ""), (N, ""), (N, "")),
-    "Dynamic routing (OSPF/BGP)": ((M, "noted; rule interfaces from static and connected routes only"),
-                                   (M, "noted; rule zones from static and connected routes only"), (M, "noted"), (N, ""),
-                                   (M, "noted; rule interfaces from static and connected routes only")),
 }
 SUPPORT = {p: [(f, *(v + _A[f])[i]) for f, v in _T.items()] for i, p in enumerate(_HAND)}
 
@@ -148,24 +146,24 @@ _n = (N, "")
 _RD = {
     "Interfaces and VLANs": ((P, "physical + VLAN, IPv4 static/DHCP; secondary IPs, PPPoE login noted"),
                              (P, "physical + VLAN, IPv4 static/DHCP; alias IPs, PPPoE login noted"),
-                             (P, "physical + subinterfaces, IPv4 static/DHCP; standby and IPv6 noted"),
+                             (P, "physical + subinterfaces, IPv4 static/DHCP, first IPv6 address; standby noted"),
                              (P, "layer 3 ethernet + subinterfaces, IPv4 static/DHCP; secondary IPs, layer 2 / vwire noted"),
                              (P, "physical + dot1q subinterfaces, IPv4 static/DHCP/PPPoE; secondary IPs, VRFs noted"),
-                             (P, "interfaces + VLANs, IPv4 static/DHCP; IPv6 noted")),
+                             (P, "interfaces + VLANs, IPv4 static/DHCP; static IPv6 from CLI text")),
     "Aggregates": ((S, "aggregate with members"), (S, "LAG with members"), (S, "port-channel with members"),
                    (S, "aggregate-ethernet with members"), (S, "Eth-Trunk with members"), _n),
     "Zones": ((S, "zones with members"), (S, "zones of the ports"), (P, "ASA has none: zone per mapped interface"),
               (S, "layer 3 zones with members"), (S, "security zones with members"), (S, "zones and their interfaces")),
-    "Static routes": ((P, "IPv4; blackhole and IPv6 noted"), (P, "IPv4 unicast; blackhole and IPv6 noted"),
-                      (P, "IPv4; tunneled default, SLA tracking and IPv6 noted"),
-                      (P, "IPv4 (virtual and logical routers); discard and IPv6 noted"), (P, "IPv4; NULL0 and VRF routes noted"),
-                      (P, "IPv4 from undocumented .exp keys (check each); policy-based routes noted")),
+    "Static routes": ((P, "IPv4 and IPv6 (static6); blackhole noted"), (P, "IPv4 and IPv6 unicast; blackhole noted"),
+                      (P, "IPv4 and IPv6; tunneled default, SLA tracking noted"),
+                      (P, "IPv4 and IPv6 (virtual and logical routers); discard noted"), (P, "IPv4 and IPv6; NULL0 and VRF routes noted"),
+                      (P, "IPv4 from undocumented .exp keys (check each), IPv6 from CLI text; policy-based routes noted")),
     "Policy routes": ((M, "listed in notes"), _n, _n, (M, "PBF rulebase noted"), (M, "noted"), (M, "noted")),
     "SD-WAN": ((P, "members as zones; SD-WAN rules, health checks noted"), _n, _n, _n, _n, _n),
     "Address objects": ((S, "host, subnet, range"), (S, "host, subnet, range"), (S, "host, subnet, range; inline addresses"),
-                        (S, "ip-netmask, ip-range; IPv6 and wildcards noted"), (S, "address-set entries; IPv6 and wildcards noted"),
-                        (S, "host, network, range; MAC and IPv6 noted")),
-    "FQDN and geography objects": ((S, "FQDN, geography"), (P, "FQDN; country groups, MAC hosts noted"), (P, "FQDN; IPv6 noted"),
+                        (S, "ip-netmask, ip-range (IPv4 and IPv6); wildcards noted"),
+                        (S, "address-set entries (IPv4 and IPv6); wildcards noted"), (S, "host, network, range (IPv4 and IPv6); MAC noted")),
+    "FQDN and geography objects": ((S, "FQDN, geography"), (P, "FQDN; country groups, MAC hosts noted"), (P, "FQDN"),
                                    (P, "FQDN, region codes"), (P, "domain-set FQDN"), (P, "FQDN")),
     "Address groups": ((S, "nested"), (S, "IP host groups"), (S, "object-group network (nested)"),
                        (P, "static groups (nested); dynamic groups noted"), (S, "address-set groups (nested)"),
@@ -209,8 +207,24 @@ _RD = {
     "Certificates": (_n,) * 6,
     "HA": (_n, _n, (M, "failover noted"), _n, (M, "HRP noted"), _n),
     "SNMP": (_n,) * 6, "Logging": (_n,) * 6,
-    "Dynamic routing (OSPF/BGP)": ((M, "noted"), _n, (M, "noted; rule interfaces from static and connected routes only"),
-                                   (M, "noted"), (M, "noted"), _n),
+    "IPv6": ((P, "address6/addrgrp6, IPv6 in policies (and 6.2 policy6), interface ip6, static6; NAT66/NAT64/NAT46 noted"),
+             (S, "IPv6 hosts, networks, ranges, groups, rules, routes, static interface IPv6; DHCPv6/autoconfig and NAT66 noted"),
+             (S, "ipv6 address, IPv6 objects and ACEs (any6, ipv6 access-list), ipv6 route; EUI-64/SLAAC and NAT66 noted"),
+             (S, "IPv6 addresses, groups, rules, interface ip6, static routes; NAT66/NPTv6/NAT64 noted"),
+             (P, "address-set entries, ICMPv6, one static global address per interface, route-static; link-local/eui-64, NAT66 noted"),
+             (P, "SonicOS 7 CLI: interface address, objects, groups, rules, routes; .exp: objects and rules only; NAT66 noted")),
+    "BGP": ((P, "AS, router id, neighbors, network/network6, redistribute; route maps, prefix lists, groups noted (filtered redistribution left out); passwords never read"),
+            (M, "not in the Sophos export (no XML API entity): re-create by hand"),
+            (P, "first process, ipv4/ipv6 unicast: neighbors, networks, redistribute; route-maps, peer-groups noted; passwords never read"),
+            (P, "virtual router peers, networks, plain redistribution profiles; policies, auth, BFD noted; keys never read"),
+            (P, "AS, peers, ipv4/ipv6 unicast networks, import-route; route-policies, peer groups, VPN instances noted"),
+            (P, "CLI text only: AS, neighbors, networks, redistribute; route-maps, prefix-lists noted; passwords never read")),
+    "OSPF": ((P, "OSPFv2: areas (normal/stub/nssa), networks, passive, redistribute; auth noted; ospf6, RIP, IS-IS not carried"),
+             (M, "not in the Sophos export (no XML API entity): re-create by hand"),
+             (P, "OSPFv2 first process: areas (stub/nssa), networks, passive, redistribute; OSPFv3, EIGRP, RIP not carried"),
+             (P, "OSPFv2 areas (normal/stub/nssa), interfaces, passive, export rules; auth, costs noted; OSPFv3 not carried"),
+             (P, "one process: areas (stub/nssa), networks, ospf enable, silent-interface, import-route; auth, OSPFv3 noted"),
+             (P, "CLI text only, OSPFv2: areas, stub/nssa, passive, redistribute; OSPFv3, RIP noted")),
 }
 # Writers (model -> file), same order. Features missing here are not in the model: the reader's row stands.
 _WR = {
@@ -224,10 +238,11 @@ _WR = {
     "Zones": ((S, "zones of the mapped ports"), (P, "zone per mapped interface; new zones get ping/DNS access only"),
               (P, "expanded to their member interfaces"), (S, "zone per mapped interface"),
               (P, "trust/untrust/dmz or custom zones (unique priorities)"), (P, "built-in or custom zones from the map")),
-    "Static routes": ((S, "IPv4"), (S, "IPv4, gateway or mapped interface"), (P, "with gateway; interface-only routes noted"),
-                      (P, "virtual router default"), (P, "IPv4; routes into IPsec noted"), (P, "route-policy with gateway")),
+    "Static routes": ((S, "IPv4 and IPv6 (static6)"), (S, "IPv4 and IPv6, gateway or mapped interface"),
+                      (P, "IPv4 and IPv6 with gateway; interface-only routes noted"), (P, "virtual router default, IPv4 and IPv6"),
+                      (P, "IPv4 and IPv6; routes into IPsec noted"), (P, "route-policy (IPv4 and IPv6) with gateway")),
     "Address objects": ((S, "address"), (S, "IPHost"), (S, "object network"), (S, "ip-netmask / ip-range"),
-                        (S, "address-set"), (S, "address-object ipv4")),
+                        (S, "address-set"), (S, "address-object ipv4 / ipv6")),
     "FQDN and geography objects": ((S, "FQDN, geography"), (P, "FQDN -> FQDNHost; geography noted"),
                                    (P, "FQDN -> fqdn object; geography left out"), (P, "FQDN; countries as region codes in rules"),
                                    (M, "not written: create domain-sets by hand"), (P, "FQDN; countries not written")),
@@ -265,6 +280,24 @@ _WR = {
                          (M, "user rules written disabled"), (M, "user rules written disabled")),
     "Security profiles": ((M, "add profiles by hand"), (M, "set inspection by hand"), (M, "dropped; listed per rule"),
                           (M, "set profiles by hand"), (M, "set profiles by hand"), (M, "set security services by hand")),
+    "IPv6": ((S, "address6/addrgrp6 (mixed groups in both tables), one policy for both families, ip6-address, static6; NAT66 not written"),
+             (P, "objects, routes, interface addresses; mixed groups and rules split (_v6); IPv6 NAT not written, IPv6 rules on FQDNs partial"),
+             (S, "ipv6 address, objects, one ACE per rule (any4/any6), ipv6 route; IPv6 NAT not written"),
+             (S, "objects, ipv6 on ports, ipv6 static routes; NAT66 not written, policy NAT covers IPv4 only"),
+             (P, "address-sets, interface ipv6 address, rules, route-static; ICMPv6 types and NAT66 not written"),
+             (S, "interface ipv6, objects, route-policy ipv6; mixed groups and rules split (_v6); IPv6 NAT not written")),
+    "BGP": ((P, "basic section: IPv4/IPv6 neighbors, network/network6, IPv4 redistribution; unmapped update-source partial"),
+            (P, "basic block in sophos-routing.txt (console, SFOS 22+); passwords, route-maps not written"),
+            (P, "router bgp with ipv4/ipv6 families (ASA 9.3(2)+); unmapped update-source left out"),
+            (P, "virtual router default: peer groups, MP-BGP, redistribution profiles; IPv6 redistribution noted"),
+            (P, "bgp ASN with ipv4/ipv6-family unicast and local-zone rules; import-route IPv4 only"),
+            (P, "routing shell section (paste by SSH); IPv6 redistribution, VLAN update-source left out")),
+    "OSPF": ((P, "OSPFv2 basic section with area types; IPv6 networks left out"),
+             (P, "OSPFv2 block in sophos-routing.txt (console); OSPFv3 left out"),
+             (P, "router ospf 1 (OSPFv2) with area stub/nssa; IPv6 networks and passive interfaces left out (no OSPFv2 passive-interface)"),
+             (P, "OSPFv2 areas on matching ports, passive, export rules; OSPFv3 not written"),
+             (P, "ospf 1 networks, area stub/nssa and local-zone rules; OSPFv3 noted"),
+             (P, "OSPFv2 in the routing shell (paste by SSH); OSPFv3, VLAN passive left out")),
 }
 _OVR = {("paloalto", "paloalto", "Firewall rules"): (P, "App-ID, URL categories, HIP and source-user written back as read"),
         ("paloalto", "paloalto", "Users and groups"): (P, "rules keep source-user; users come from the box's directory"),
@@ -284,7 +317,13 @@ def _pair(f, src, tgt):
     return st, "" if st == N else "; ".join(dict.fromkeys(x for x in ((wd,) if ws in (M, N) else (rd, wd)) if x))
 
 
-SUPPORT.update({p: [(f, *_pair(f, *p)) for f in _T] for p in PAIRS if p not in SUPPORT})
+# IPv6 and dynamic routing (2026-12-05): FortiGate -> FortiGate copies them (convert.py); every other pair, the
+# hand-written ones too, is the reader's row combined with the writer's row.
+_NEW = {"IPv6": (S, "copied (address6, IPv6 policies, static6)"), "BGP": (S, "copied; interfaces remapped"),
+        "OSPF": (S, "copied; interfaces remapped")}
+for p in _HAND:
+    SUPPORT[p] += [(f, *(_NEW[f] if p == ("fortigate", "fortigate") else _pair(f, *p))) for f in _NEW]
+SUPPORT.update({p: [(f, *_pair(f, *p)) for f in (*_T, *_NEW)] for p in PAIRS if p not in SUPPORT})
 
 # writer stats key that proves a Supported cross-vendor row (used by the honesty test)
 STAT = {"Address objects": {"fortigate": "addresses", "sophos": "IPHost"}, "Address groups": {"fortigate": "addr_groups"},
@@ -314,7 +353,7 @@ SFOS_TAGS = {"DHCP servers": ("DHCPServer",), "LDAP/RADIUS servers": ("Authentic
 ASA_RX = {"Policy routes": r"^ policy-route route-map ", "LDAP/RADIUS servers": r"^aaa-server \S+ (\(\S+\) )?host ",
           "Certificates": r"^crypto ca trustpoint ", "SNMP": r"^snmp-server (host|user) ", "DHCP servers": r"^dhcpd address ",
           "DNS": r"^ name-server ", "NTP": r"^ntp server ", "Logging": r"^logging host ", "HA": r"^failover lan unit ",
-          "Dynamic routing (OSPF/BGP)": r"^router (ospf|bgp|eigrp|rip)\b", "SSL VPN": r"^tunnel-group \S+ type remote-access"}
+          "SSL VPN": r"^tunnel-group \S+ type remote-access"}
 
 
 def model_counts(m):
@@ -338,6 +377,10 @@ def model_counts(m):
         "Dial-up VPN": dyn, "Users and groups": len(m.get("users") or []),
         "Security profiles": sum(1 for r in m["rules"] if r.get("profiles")),
         "Schedules": len({r["schedule"] for r in m["rules"] if r.get("schedule")}),
+        "IPv6": sum(1 for a in m["addresses"] if model.family(a) == 6) + sum(1 for x in i if x.get("ip6"))
+        + sum(1 for r in m["routes"] if model.family(r.get("dst")) == 6),
+        "BGP": len((m.get("bgp") or {}).get("neighbors") or []) or int(bool(m.get("bgp"))),
+        "OSPF": len((m.get("ospf") or {}).get("areas") or []) or int(bool(m.get("ospf"))),
     }
 
 
@@ -349,7 +392,6 @@ def fgt_counts(conf):
     out["NTP"] = has("system ntp", "ntpsync")
     out["HA"] = has("system ha", "mode", ("", "standalone"))
     out["Logging"] = sum(has(t, "status") for t in ("log syslogd setting", "log fortianalyzer setting", "log disk setting"))
-    out["Dynamic routing (OSPF/BGP)"] = has("router bgp", "as") + has("router ospf", "router-id", ("", "0.0.0.0"))
     return out
 
 

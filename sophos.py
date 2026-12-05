@@ -13,6 +13,12 @@ IPsec (docs/research/ipsec-sophos-sonicwall.md): site-to-site tunnels are writte
 (SiteToSite, policy-based, Status Inactive), key from opts["vpn_keys"] else a placeholder (Error mark, ledger partial).
 Support row "IPsec site-to-site", Sophos as target: Partial - "policy-based site-to-site, imported inactive; key typed
 on Review, else placeholder (any/any route-based by hand)".
+
+IPv6 and dynamic routing (docs/research/sophos.md): IPv6 hosts/groups/rules/routes/interface addresses are read and
+written (IPFamily IPv6; IPv6 Subnet / Netmask = prefix length; a group or rule holds one family, so mixed ones are split
+'<name>_v6', ledger 'changed'); NAT66/NPTv6/NAT64 and DHCPv6/SLAAC addresses: note only. Entities.xml has no OSPF/BGP
+(no such API entity): the reader leaves m["bgp"]/m["ospf"] None with a note, the writer puts a basic OSPF/BGP block in
+sophos-routing.txt (console commands, kind "script", ledger 'partial': "OSPF" / "AS <asn>").
 """
 import io, ipaddress, re, secrets, tarfile, time
 import xml.etree.ElementTree as ET
@@ -162,6 +168,20 @@ def _rng(s):
     return (lo, hi) if 0 <= lo <= hi <= 65535 else None
 
 
+def _ipcls(v):
+    """IPv4 / IPv6 host, network or range literal -> (type, value); ValueError for anything else."""
+    v = v.strip()
+    if ":" not in v:
+        return model.classify(v)
+    if "-" in v:
+        lo, hi = (ipaddress.IPv6Address(x.strip()) for x in v.split("-", 1))
+        if lo > hi:
+            raise ValueError("start after end")
+        return ("host", str(lo)) if lo == hi else ("range", f"{lo}-{hi}")
+    n = ipaddress.IPv6Network(v, strict=False)
+    return ("host", str(n.network_address)) if n.prefixlen == 128 else ("subnet", str(n))
+
+
 def _vpn_prop(x, phase, ike):
     """A model proposal -> (Sophos encryption, authentication) or None when Sophos cannot take it. GCM: phase 1 only with
     IKEv2 and its PRF as authentication; phase 2 with SHA2_256: the API makes AuthenticationAlgorithm mandatory (MD5,
@@ -281,6 +301,11 @@ class _Reader:
         self.nats()
         self.routes()
         self.vpns()
+        m["bgp"] = m["ospf"] = None              # not in Entities.xml (no OSPF/BGP/RIP entity in the API): routing console only
+        used = any((x.text or "").strip().upper() in ("BGP", "OSPF") for x in root.iter("Service"))
+        self.note("warn" if used else "info", "routes", ("Rules here use BGP/OSPF, but t" if used else "T") +
+                  "he Sophos export holds no dynamic routing (OSPF, BGP, RIP live in the routing console): if the box runs "
+                  "any, copy it from the console (Route configuration, 'show running-config') and set it up by hand.")
         other = {}
         for e in root:
             if e.tag not in self.HANDLED:
@@ -311,6 +336,23 @@ class _Reader:
                 return "", mode
             return model.to_cidr(ip, _txt(e, "Netmask") or "32"), mode
 
+        v6dyn, v6bad = [], []
+
+        def ip6(e, hw):
+            """Static IPv6 'addr/prefix' or "" (API: IPv6Address + Prefix on Interface, IPv6Prefix on VLAN)."""
+            if _txt(e, "IPv6Configuration").lower() not in ("enable", "1"):
+                return ""
+            asg = _txt(e, "IPv6Assignment") or "Static"
+            if asg.lower() != "static":
+                v6dyn.append(f"{hw} ({asg})")
+                return ""
+            try:
+                return str(ipaddress.IPv6Interface(f"{_txt(e, 'IPv6Address') or _txt(e, 'IPv6')}/"
+                                                   f"{_txt(e, 'Prefix') or _txt(e, 'IPv6Prefix')}"))
+            except ValueError:
+                v6bad.append(hw)
+                return ""
+
         def add(i):
             if i["zone"] and i["zone"] not in order:
                 order.append(i["zone"])
@@ -326,7 +368,7 @@ class _Reader:
             ip, mode = ip4(e)
             z = _txt(e, "NetworkZone")
             nm = _txt(e, "Name")
-            add(model.iface(hw, ip=ip, mode=mode, zone=z, role=role(z), enabled=_on(_txt(e, "InterfaceStatus", "ON")),
+            add(model.iface(hw, ip=ip, ip6=ip6(e, hw), mode=mode, zone=z, role=role(z), enabled=_on(_txt(e, "InterfaceStatus", "ON")),
                             description=nm if nm and nm != hw else "", physical_port=hw))
         for e in self.all("LAG"):
             hw = _txt(e, "Hardware") or _txt(e, "Name")
@@ -334,7 +376,7 @@ class _Reader:
                 continue
             ip, mode = ip4(e, "IPv4Address", "IPAssignment")
             z = _txt(e, "NetworkZone")
-            add(model.iface(hw, kind="aggregate", ip=ip, mode=mode, zone=z, role=role(z),
+            add(model.iface(hw, kind="aggregate", ip=ip, ip6=ip6(e, hw), mode=mode, zone=z, role=role(z),
                             members=_items(e, "MemberInterface", "Interface"),
                             enabled=_on(_txt(e, "InterfaceStatus", "ON")), description=_txt(e, "Name") if _txt(e, "Name") != hw else ""))
         for e in self.all("VLAN"):
@@ -344,25 +386,41 @@ class _Reader:
             ip, mode = ip4(e)
             z = _txt(e, "Zone")
             vid = _txt(e, "VLANID")
-            add(model.iface(hw, kind="vlan", ip=ip, mode=mode, zone=z, role=role(z), vlan=int(vid) if vid.isdigit() else None,
+            add(model.iface(hw, kind="vlan", ip=ip, ip6=ip6(e, hw), mode=mode, zone=z, role=role(z), vlan=int(vid) if vid.isdigit() else None,
                             parent=self.ifname.get(_txt(e, "Interface"), _txt(e, "Interface")),
                             enabled=_on(_txt(e, "InterfaceStatus", "ON")), description=_txt(e, "Name") if _txt(e, "Name") != hw else ""))
         by = {i["name"]: i for i in m["interfaces"]}
         aliases = []
         for e in self.all("Alias"):
             nm, parent = _txt(e, "Name"), self.ifname.get(_txt(e, "Interface"), _txt(e, "Interface"))
-            if not nm or _txt(e, "IPFamily").lower() == "ipv6":
+            if not nm:
                 continue
-            ip = _txt(e, "IPAddress")
+            v6 = _txt(e, "IPFamily").lower() == "ipv6"           # API: IPv6 alias = IPv6 + Prefix
+            ip = (_txt(e, "IPv6") or _txt(e, "IPAddress")) if v6 else _txt(e, "IPAddress")
+            try:
+                ip6 = str(ipaddress.IPv6Interface(f"{ip}/{_txt(e, 'Prefix') or '128'}")) if v6 else ""
+            except ValueError:
+                v6bad.append(nm)
+                continue
+            old = next((x for x in m["interfaces"] if x["name"] == nm), None)
+            if old is not None:                                  # an IPv4 and an IPv6 alias with one name: one entry
+                old["ip6"] = old.get("ip6") or ip6
+                aliases.append(f"{nm} {ip6 or ip} on {parent}")
+                continue
             z = by.get(parent, {}).get("zone", "")
-            m["interfaces"].append(model.iface(nm, kind="other", parent=parent, zone=z, role=role(z),
-                                               ip=model.to_cidr(ip, _txt(e, "Netmask") or "32") if ip else "",
+            m["interfaces"].append(model.iface(nm, kind="other", parent=parent, zone=z, role=role(z), ip6=ip6,
+                                               ip=model.to_cidr(ip, _txt(e, "Netmask") or "32") if ip and not v6 else "",
                                                description=f"alias (secondary IP) of {parent}"))
             self.ifname[nm] = nm
-            aliases.append(f"{nm} {ip} on {parent}")
+            aliases.append(f"{nm} {ip6 or ip} on {parent}")
         if aliases:
             self.note("info", "interfaces", "Alias (secondary) addresses are listed as extra interfaces; add them as "
                                             "secondary IPs on the new box: " + "; ".join(aliases) + ".")
+        if v6dyn:
+            self.note("warn", "interfaces", "IPv6 by DHCPv6 / autoconfiguration / prefix delegation is not carried "
+                                            "(only static IPv6 addresses are): set it by hand on " + ", ".join(v6dyn) + ".")
+        if v6bad:
+            self.note("warn", "interfaces", "IPv6 address not readable, left out on: " + ", ".join(v6bad) + ".")
         zones = {z: [] for z in order}
         for i in m["interfaces"]:
             if i["zone"] and i["kind"] != "other":
@@ -393,28 +451,26 @@ class _Reader:
             n = _txt(e, "Name")
             if not n or dup(n):
                 continue
-            if _txt(e, "IPFamily").lower() == "ipv6":
-                self.unsup[n] = "IPv6 host (Ark converts IPv4 only)"
-                continue
+            v6 = _txt(e, "IPFamily").lower() == "ipv6"      # IPv6: Subnet holds the prefix length (Sophos tool, Host.tmpl)
+            IP = ipaddress.IPv6Address if v6 else ipaddress.IPv4Address
             ht = _txt(e, "HostType").lower()
             desc = _txt(e, "Description")
             try:
                 if ht == "ip":
-                    ipaddress.IPv4Address(_txt(e, "IPAddress"))
-                    m["addresses"].append(model.addr(n, "host", _txt(e, "IPAddress"), desc))
+                    m["addresses"].append(model.addr(n, "host", str(IP(_txt(e, "IPAddress"))), desc))
                 elif ht == "network":
-                    v = str(ipaddress.IPv4Network(model.to_cidr(_txt(e, "IPAddress"), _txt(e, "Subnet") or "32"), strict=False))
-                    t, v = model.classify(v)
+                    t, v = _ipcls(f"{_txt(e, 'IPAddress')}/{_txt(e, 'Subnet') or '128'}") if v6 else model.classify(str(
+                        ipaddress.IPv4Network(model.to_cidr(_txt(e, "IPAddress"), _txt(e, "Subnet") or "32"), strict=False)))
                     m["addresses"].append(model.addr(n, t, v, desc))
                 elif ht == "iprange":
-                    lo, hi = ipaddress.IPv4Address(_txt(e, "StartIPAddress")), ipaddress.IPv4Address(_txt(e, "EndIPAddress"))
+                    lo, hi = IP(_txt(e, "StartIPAddress")), IP(_txt(e, "EndIPAddress"))
                     if lo > hi:
                         raise ValueError("start after end")
                     m["addresses"].append(model.addr(n, "range", f"{lo}-{hi}", desc))
                 elif ht == "iplist":
                     mem = []
                     for k, ip in enumerate([x.strip() for x in _txt(e, "ListOfIPAddresses").split(",") if x.strip()], 1):
-                        t, v = model.classify(ip)
+                        t, v = _ipcls(ip)
                         if t not in ("host", "subnet", "range"):
                             raise ValueError(f"list entry {ip}")
                         m["addresses"].append(model.addr(f"{n}_{k}", t, v, f"entry {k} of IP list {n}"))
@@ -455,6 +511,10 @@ class _Reader:
         """Model address name for a Sophos network reference, or None."""
         if n.lower() in ("any", "any ipv4"):
             return ANY
+        if n.lower() == "any ipv6":                      # kept as ::/0 so the rule stays IPv6 in the model
+            if not any(a["name"] == "Any IPv6" for a in self.m["addresses"]):
+                self.m["addresses"].append(model.addr("Any IPv6", "subnet", "::/0", "Sophos built-in Any IPv6"))
+            return "Any IPv6"
         if any(a["name"] == n for a in self.m["addresses"]) or any(g["name"] == n for g in self.m["addr_groups"]):
             return n
         if n.startswith("#") and self.ifname.get(n[1:]):
@@ -643,6 +703,8 @@ class _Reader:
                         why.append(f"{cont} exclusions on top of a {cont} list cannot be expressed")
                 if _items(ex, "Services", "Service") or _items(ex, "SourceZones", "Zone") or _items(ex, "DestinationZones", "Zone"):
                     why.append("zone/service exclusions cannot be expressed")
+            if _txt(e, "IPFamily").lower() == "ipv6" and r["src"] == r["dst"] == [ANY]:
+                r["src"] = [self.net("Any IPv6")]         # an IPv6 any/any rule must not become an IPv4 one
             sch = _txt(pol, "Schedule")
             if sch and sch.lower() not in ("all the time", "null", "none"):
                 r["schedule"] = sch
@@ -703,6 +765,10 @@ class _Reader:
             n = _txt(e, "Name")
             if not n or n.startswith("#"):
                 continue
+            if _txt(e, "IPFamily").lower() == "ipv6":
+                self.note("warn", "nat", f"NAT rule '{n}' is an IPv6 NAT rule (NAT66): not converted (IPv6 NAT is noted "
+                                         "only). Recreate it by hand if the target needs it.")
+                continue
             en = _on(_txt(e, "Status", "Enable"))
             ts, td, tsv = (_txt(e, k, "Original") for k in ("TranslatedSource", "TranslatedDestination", "TranslatedService"))
             lists = {}
@@ -760,14 +826,13 @@ class _Reader:
     def routes(self):
         for e in self.all("UnicastRoute"):
             d, msk = _txt(e, "DestinationIP"), _txt(e, "Netmask")
-            if _txt(e, "IPFamily").lower() == "ipv6" or ":" in d:
-                self.note("warn", "routes", f"IPv6 route {d}/{msk} not converted (Ark converts IPv4 only).")
-                continue
+            v6 = _txt(e, "IPFamily").lower() == "ipv6" or ":" in d     # IPv6: Netmask holds the prefix length
             if _on(_txt(e, "Blackhole")):
                 self.note("warn", "routes", f"Blackhole route {d}/{msk} not converted; add it by hand.")
                 continue
             try:
-                dst = str(ipaddress.IPv4Network(model.to_cidr(d, msk or "32"), strict=False))
+                dst = str(ipaddress.IPv6Network(f"{d}/{msk or '128'}", strict=False) if v6 else
+                          ipaddress.IPv4Network(model.to_cidr(d, msk or "32"), strict=False))
             except ValueError:
                 self.note("warn", "routes", f"Route {d}/{msk} not converted: bad destination.")
                 continue
@@ -841,6 +906,7 @@ def _lst(container, item, names):
     return E(container, [E(item, x) for x in names]) if names else None
 
 
+ROUTING_FILE = "sophos-routing.txt"     # OSPF / BGP as console commands: Entities.xml has no dynamic routing
 OPTIONS = {"iface_disabled", "keep_names", "nat_mode", "skip:interfaces", "skip:objects"}   # what write() honours (migrate.live)
 LEVEL = {"manual": "Error", "unsupported": "Error", "disabled": "Error", "partial": "Warning", "changed": "Warning"}
 EXISTS = "already on the target (compare delta): not written again"
@@ -873,6 +939,7 @@ class _Writer:
                       "vpn": set(), "vpnprof": {x.lower() for x in VPN_POLICIES}}
         self.tunnels, self.keyed = {}, []   # IPsec: source tunnel -> (connection, remote networks); tunnels with a typed key
         self.host_type = {}           # Sophos network name -> IP | Network | IPRange | FQDN | group
+        self.fam = {}                 # Sophos network name -> 4 | 6 | 0 (FQDN): a Sophos rule/group holds one family
         self.by_ip = {}               # "10.0.0.1" -> existing IPHost name of HostType IP
         self.net, self.svc = {}, {}   # model name -> [Sophos names] | ANY | None
         self.tainted = set()
@@ -964,6 +1031,7 @@ class _Writer:
                                      "port forward; each one passes traffic only where a rule allows its public address and port.")
         self.routes()
         self.shadow()
+        dyn = self.routing()
         if self.renames:
             self.note("info", "names", f"Renamed {len(self.renames)} object(s) to fit Sophos name rules (no commas, "
                                        "'#', '/', quotes; 50 chars for services, 60 for others; built-in names avoided): "
@@ -980,8 +1048,11 @@ class _Writer:
         st.update(self.stats)
         marks = [{"file": "Entities.xml", "line": k, "level": g.group(1).lower(), "text": g.group(2)}
                  for k, ln in enumerate(xml.split("\n"), 1) for g in [re.match(r"\s*<!-- Ark: (Error|Warning): (.*) -->$", ln)] if g]
+        marks += [{"file": ROUTING_FILE, "line": k, "level": "warning", "text": ln[11:]}
+                  for k, ln in enumerate(dyn.split("\n"), 1) if ln.startswith("! Warning: ")]
         return {"files": [{"name": "Entities.xml", "content": xml, "kind": "import"},
-                          {"name": "sophos-import.tar", "content": tar_bytes(data), "kind": "import"}],
+                          {"name": "sophos-import.tar", "content": tar_bytes(data), "kind": "import"}] +
+                         ([{"name": ROUTING_FILE, "content": dyn, "kind": "script"}] if dyn else []),
                 "notes": self.notes, "stats": st, "ledger": self.ledger, "renames": self.rn, "marks": marks,
                 "vpn_keys": list(self.keyed)}            # tunnels whose typed key is in the output (names only)
 
@@ -1067,7 +1138,8 @@ class _Writer:
                     self.lost("interface", name, "interfaces", "warn", f"'{name}' ({i.get('description') or kind}) is not created "
                               f"on Sophos: create {port} by hand"
                               + (f" (members {', '.join(i['members'])})" if kind == "aggregate" and i.get("members") else "")
-                              + (f" with {i['ip']}" if i.get("ip") else "") + f". Rules still use its zone {zone}.",
+                              + (f" with {' and '.join(x for x in (i.get('ip'), i.get('ip6')) if x)}" if i.get("ip") or
+                                 i.get("ip6") else "") + f". Rules still use its zone {zone}.",
                               tag="Interface", target=port)
                 continue
             down = not self.off and not i.get("enabled", True)      # never switch on what the source had down
@@ -1086,8 +1158,8 @@ class _Writer:
                     chg.append(f"VLAN tag {i['vlan']} becomes {vid}")
                 tag, el = "VLAN", self.put("VLAN", E(
                     "VLAN", E("Zone", zone), E("Interface", parent), E("Hardware", hw), E("Name", hw),
-                    E("InterfaceStatus", state), E("VLANID", str(vid)), ipv4, E("IPv6Configuration", "Disable"),
-                    E("IPv6Assignment", "Static"), E("Status", "Disabled"), transactionid=""))
+                    E("InterfaceStatus", state), E("VLANID", str(vid)), ipv4, self.ipv6(i, "IPv6Prefix", part),
+                    E("Status", "Disabled"), transactionid=""))
                 self.if_port[name] = hw
                 if not self.hush:
                     vlan_on.setdefault(parent, []).append(hw)
@@ -1097,8 +1169,7 @@ class _Writer:
                     chg.append(f"VLAN (tag {i.get('vlan')}) on untagged port {port}")
                 tag, el = "Interface", self.put("Interface", E(
                     "Interface", E("Hardware", port), E("Name", port), E("InterfaceStatus", state), E("NetworkZone", zone),
-                    ipv4, E("IPv6Configuration", "Disable"), E("IPv6Assignment", "Static"),
-                    E("InterfaceSpeed", "Auto Negotiate"), E("AutoNegotiation", "Enable"), E("FEC", "Off"),
+                    ipv4, self.ipv6(i, "Prefix", part), E("InterfaceSpeed", "Auto Negotiate"), E("AutoNegotiation", "Enable"), E("FEC", "Off"),
                     E("BreakoutMembers", "0"), E("BreakoutSource", ""), E("MTU", "1500"),
                     E("MSS", E("OverrideMSS", "Disable"), E("MSSValue", "1460")), E("Status", "Disabled"),
                     E("MACAddress", "Default"), transactionid=""))
@@ -1153,7 +1224,9 @@ class _Writer:
         self.zmembers = zmembers
         for i in self.m["interfaces"]:
             if i["name"] not in self.ifmap:
-                self.row("interface", i["name"], "skipped", "left out in the port map")
+                self.row("interface", i["name"], "skipped", "loopback: Sophos has no loopback interface, so it was left "
+                         "out of the port map (BGP sessions sourced from it need another interface)"
+                         if i["kind"] == "loopback" else "left out in the port map")
         for z in self.m["zones"]:
             got = sorted({self.if_zone[x] for x in z["interfaces"] if x in self.if_zone})
             self.hush = sel
@@ -1179,6 +1252,23 @@ class _Writer:
                 self.note("warn", "interfaces", f"'{i['name']}': address '{i['ip']}' is not IPv4; written without an address.")
                 return [E("IPv4Configuration", "Disable")], [f"address {i['ip']} is not IPv4: written without it"]
         return [E("IPv4Configuration", "Disable")], []
+
+    def ipv6(self, i, prefix_tag, part):
+        """Static IPv6 from the model's ip6 -> IPv6 elements (API: IPv6Address + Prefix on Interface, IPv6Prefix on VLAN),
+        else IPv6 off. Addresses Sophos refuses (link-local, multicast, the subnet's own address) are left out."""
+        v = str(i.get("ip6") or "").strip()
+        if v:
+            try:
+                x = ipaddress.IPv6Interface(v)
+                if x.ip.is_link_local or x.ip.is_multicast or x.ip.is_unspecified or x.ip.is_loopback or \
+                        x.ip == x.network.network_address and x.network.prefixlen < 127:
+                    raise ValueError("not a usable interface address")
+                return [E("IPv6Configuration", "Enable"), E("IPv6Assignment", "Static"), E("IPv6Address", str(x.ip)),
+                        E(prefix_tag, str(x.network.prefixlen))]
+            except ValueError as ex:
+                self.note("warn", "interfaces", f"'{i['name']}': IPv6 address {v} not written ({ex}); add it by hand.")
+                part.append(f"IPv6 address {v} not written ({ex})")
+        return [E("IPv6Configuration", "Disable"), E("IPv6Assignment", "Static")]
 
     # ---- addresses and services ----
     def objects(self, kind, lst, table, fn):
@@ -1208,33 +1298,33 @@ class _Writer:
         try:
             if t == "any":
                 return self.anyobj(src, "address", nm)
-            if t in ("host", "subnet", "range") and ":" in v:
-                raise ValueError("IPv6 (Ark writes IPv4 only)")
+            f = 6 if t in ("host", "subnet", "range") and ":" in v else 4      # IPv6: Subnet = prefix length (Host.tmpl)
+            IP, NET = (ipaddress.IPv6Address, ipaddress.IPv6Network) if f == 6 else (ipaddress.IPv4Address, ipaddress.IPv4Network)
             if t == "subnet":
-                net = ipaddress.IPv4Network(v, strict=False)
+                net = NET(v, strict=False)
                 if net.prefixlen == 0:
                     return self.anyobj(src, "address", nm)
-                if net.prefixlen == 32:
+                if net.prefixlen == net.max_prefixlen:
                     t, v = "host", str(net.network_address)
             if t == "host":
-                ip = str(ipaddress.IPv4Address(v.split("/")[0]))
+                ip = str(IP(v.split("/")[0]))
                 s, rn = self.name("net", "address", nm)
-                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"), E("IPAddress", ip),
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", f"IPv{f}"), E("IPAddress", ip),
                        E("HostType", "IP"), transactionid="")
                 self.host_type[s] = "IP"
                 self.by_ip.setdefault(ip, s)
             elif t == "subnet":
                 s, rn = self.name("net", "address", nm)
-                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                       E("IPAddress", str(net.network_address)), E("Subnet", str(net.netmask)), E("HostType", "Network"),
-                       transactionid="")
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", f"IPv{f}"),
+                       E("IPAddress", str(net.network_address)), E("Subnet", str(net.netmask if f == 4 else net.prefixlen)),
+                       E("HostType", "Network"), transactionid="")
                 self.host_type[s] = "Network"
             elif t == "range":
-                lo, hi = [ipaddress.IPv4Address(x.strip()) for x in v.split("-")]
+                lo, hi = [IP(x.strip()) for x in v.split("-")]
                 if lo > hi:
                     raise ValueError("start after end")
                 s, rn = self.name("net", "address", nm)
-                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"), E("StartIPAddress", str(lo)),
+                el = E("IPHost", E("Name", s), E("Description", desc), E("IPFamily", f"IPv{f}"), E("StartIPAddress", str(lo)),
                        E("EndIPAddress", str(hi)), E("HostType", "IPRange"), transactionid="")
                 self.host_type[s] = "IPRange"
             elif t == "fqdn":
@@ -1258,52 +1348,58 @@ class _Writer:
                       tag, line=a.get("line"))
             return None
         self.put(tag, el)
+        self.fam[s] = f if tag == "IPHost" else 0
         if src:
             self.row("address", nm, "changed" if rn else "converted", rn or "", "", s, a.get("line"), tag, el)
         return [s]
 
     def addr_group(self, g):
-        nm, ip, fq, miss = g["name"], [], [], []
-        for leaf in model.flatten(nm, self.agroups):
+        nm, by, miss, fa = g["name"], {4: [], 6: [], 0: []}, [], []
+        leaves = model.flatten(nm, self.agroups)
+        for leaf in leaves:
             r = ANY if leaf == ANY else self.net.get(leaf) if leaf in self.addr else None
+            if r == ANY and len(self.fany(leaf)) == 1 and not all(self.fany(x) for x in leaves):
+                fa.append(leaf)                    # 0.0.0.0/0 or ::/0 beside real members: rules get that family's Any
+                continue
             if r == ANY:
                 return self.anyobj(True, "addr_group", nm)
             if not r:
                 miss.append(leaf)
                 continue
             for s in r:
-                (fq if self.host_type.get(s) == "FQDN" else ip).append(s)
-        ip, fq = list(dict.fromkeys(ip)), list(dict.fromkeys(fq))
+                by[0 if self.host_type.get(s) == "FQDN" else self.fam.get(s, 4)].append(s)
         if miss:
             self.tainted.add(nm)
             self.note("warn", "addresses", f"Group '{nm}': member(s) {', '.join(miss)} not converted, written without them.")
-        if not ip and not fq:
+        if not any(by.values()):
             self.gone[nm] = "no member could be converted"
             self.lost("addr_group", nm, "addresses", "warn", f"Group '{nm}' not written: no member could be converted "
                       "(Sophos groups cannot be empty).", action="Create its members on the Sophos box, then the group.",
                       tag="IPHostGroup", line=g.get("line"))
             return None
-        out, els, why, desc = [], [], [], (g.get("comment") or "")[:255]
-        if ip:
-            s, rn = self.name("net", "addr_group", nm)
-            els.append(("IPHostGroup", E("IPHostGroup", E("Name", s), E("Description", desc), E("IPFamily", "IPv4"),
-                                         _lst("HostList", "Host", ip), transactionid="")))
-            self.host_type[s] = "group"
+        out, said, els, why, desc = [], [], [], [], (g.get("comment") or "")[:255]
+        for f, what, suffix in ((4, "IPv4", ""), (6, "IPv6", "_v6"), (0, "FQDN", "_fqdn")):   # one family per Sophos group
+            mem = list(dict.fromkeys(by[f]))
+            if not mem:
+                continue
+            s, rn = self.name("net", "addr_group", nm + (suffix if out else ""))
+            els.append(("IPHostGroup", E("IPHostGroup", E("Name", s), E("Description", desc), E("IPFamily", what),
+                                         _lst("HostList", "Host", mem), transactionid="")) if f else
+                       ("FQDNHostGroup", E("FQDNHostGroup", E("Name", s), E("Description", desc),
+                                           _lst("FQDNHostList", "FQDNHost", mem), transactionid="")))
+            self.host_type[s], self.fam[s] = "group", f
             out.append(s)
+            said.append(f"{what} group {s}")
             why += [rn] if rn else []
-        if fq:
-            s, rn = self.name("net", "addr_group", nm + ("_fqdn" if ip else ""))
-            els.append(("FQDNHostGroup", E("FQDNHostGroup", E("Name", s), E("Description", desc),
-                                           _lst("FQDNHostList", "FQDNHost", fq), transactionid="")))
-            self.host_type[s] = "group"
-            out.append(s)
-            why += [rn] if rn else []
-            if ip:
-                self.note("info", "addresses", f"Group '{nm}' mixes IP and FQDN members: written as IP group "
-                                               f"'{out[0]}' and FQDN group '{s}' (Sophos keeps them apart).")
-                why.append(f"split into IP group {out[0]} and FQDN group {s}")
+        if len(out) > 1:
+            self.note("info", "addresses", f"Group '{nm}' mixes IPv4, IPv6 and FQDN members: written as "
+                                           f"{' and '.join(said)} (a Sophos group holds one kind).")
+            why.append(f"split into {' and '.join(said)}")
         if any(x in self.agroups for x in g["members"]):
             why.append("nested groups flattened (Sophos groups cannot nest)")
+        if fa:
+            why.append(f"member(s) {', '.join(fa)} (every address of one IP family) not kept in the group: rules that "
+                       "use it match that family's Any instead")
         for t, e in els:
             self.put(t, e)
         self.row("addr_group", nm, "partial" if miss else "changed" if why else "converted",
@@ -1680,6 +1776,12 @@ class _Writer:
             fail = lambda msg, level="error", st="unsupported": self.lost(
                 "nat", nm, "nat", level, msg + (f" Not carried: {', '.join(gone)}." if gone else ""), "manual" if gone else st,
                 "Create this NAT rule on the Sophos box by hand.", "NATRule", line=n.get("line"))
+            v6 = [x for x in map(n.get, ("orig_src", "orig_dst", "trans_src", "trans_dst"))
+                  if x not in ("", None, ANY, "interface") and 6 in (self.families([x]) or ())]
+            if v6:
+                fail(f"{tag} is IPv6 NAT (NAT66 / NPTv6 / NAT64; {', '.join(v6)}): not converted, IPv6 NAT is noted only.",
+                     "warn", "manual")
+                continue
             ins, outs = self.ports_for(n.get("in_if")), self.ports_for(n.get("out_if"))
             if ins == [] or outs == []:
                 fail(f"{tag} not converted: its interface ({n.get('in_if') if ins == [] else n.get('out_if')}) is not "
@@ -1806,6 +1908,22 @@ class _Writer:
         return "ip:" + name if model.classify(str(name))[0] == "host" else ""
 
     # ---- rules ----
+    def fany(self, name):
+        """IP families whose every address a name covers (0.0.0.0/0 -> {4}, ::/0 -> {6}; a group: of its leaves)."""
+        return {model.family(a) for x in model.flatten(name, self.agroups) for a in [self.addr.get(x) or {}]
+                if a.get("type") == "subnet" and str(a.get("value")).endswith("/0") and model.family(a)}
+
+    def families(self, names):
+        """IP families an address list matches: None = any; FQDN, geo and unknown names count as IPv4."""
+        out = set()
+        for x in names or [ANY]:
+            for leaf in model.flatten(x, self.agroups):
+                a = self.addr.get(leaf)
+                if leaf == ANY or a is not None and a.get("type") == "any":
+                    return None
+                out.add(6 if model.family(a if a is not None else leaf) == 6 else 4)
+        return out
+
     def refs(self, names, table, rule=None):
         """-> (Sophos names or ANY, missing names, tainted names)."""
         out, miss, bad = [], [], []
@@ -1815,6 +1933,9 @@ class _Writer:
             r = table.get(x)
             if r is None and rule is not None and x in self.vip:     # FortiGate-style: policy names the VIP
                 r = self.vip[x][0]
+            if r == ANY and table is self.net and len(self.fany(x)) == 1 and all(
+                    self.fany(y) for y in model.flatten(x, self.agroups)):
+                continue                           # Any of ONE family: rules() gives only that family's rule Any
             if r == ANY:
                 return ANY, [], []
             if not r:
@@ -1867,13 +1988,25 @@ class _Writer:
                 src, dst, svc = src or ANY, dst or ANY, svc or ANY
             if b1 or b2 or b3:
                 why.append("groups written without some members: " + ", ".join(b1 + b2 + b3))
-            excl = []
-            for key, val, cont, item in (("src_negate", src, "SourceNetworks", "Network"), ("dst_negate", dst, "DestinationNetworks", "Network")):
+            sf, df = self.families(r.get("src")), self.families(r.get("dst"))
+            fams = sorted(sf & df if sf is not None and df is not None else sf or df or {4})
+            fq = [x for k in ("src", "dst") for y in r.get(k) or [] for x in model.flatten(y, self.agroups)
+                  if (self.addr.get(x) or {}).get("type") == "fqdn"]
+            fq = f"Sophos FQDN hosts resolve IPv4 only, so IPv6 traffic for {', '.join(dict.fromkeys(fq))} is not " \
+                 "matched" if fq and 6 in (sf or set()) | (df or set()) else ""
+            if not fams:
+                why.append(fq + ": nothing is left to match" if fq else
+                           "its source and destination are of different IP families (IPv4 / IPv6): it matches nothing")
+                fams = [4]
+            elif fq:
+                part.append(fq)
+            neg = {}
+            for key, val, cont in (("src_negate", src, "SourceNetworks"), ("dst_negate", dst, "DestinationNetworks")):
                 if r.get(key):
                     if val == ANY:
                         why.append(f"negated '{cont}' of any matches nothing")
                     else:
-                        excl.append(_lst(cont, item, val))
+                        neg[cont] = val
             if r.get("src_negate"):
                 src = ANY
             if r.get("dst_negate"):
@@ -1906,48 +2039,69 @@ class _Writer:
             dwhy = ("written disabled: " if src_on else "disabled in the source; before enabling: ") + "; ".join(why) if why else ""
             act = {"accept": "Accept", "reject": "Reject"}.get(r.get("action"), "Drop")
             zones = (_lst("SourceZones", "Zone", sorted(zs or [])), _lst("DestinationZones", "Zone", sorted(zd or [])))
-            el = self.put("FirewallRule", E(
-                "FirewallRule", E("Name", n), E("Description", _desc(ref, dwhy, r.get("comment") or "")),
-                E("Status", "Enable" if enabled else "Disable"), E("Position", "After" if prev else "Top"),
-                E("PolicyType", "Network"), E("After", E("Name", prev)) if prev else None,
-                E("NetworkPolicy", E("Action", act), E("LogTraffic", "Enable" if r.get("log") else "Disable"), *zones,
-                  None if src == ANY else _lst("SourceNetworks", "Network", src),
-                  None if dst == ANY else _lst("DestinationNetworks", "Network", dst),
-                  None if svc == ANY else _lst("Services", "Service", svc),
-                  E("Exclusions", excl) if excl else None), transactionid=""))
-            prev = n
-            for dn, pub, info in self.pending:         # the rule names the server port of a forward that changes the port
-                say = (f"{tag} allows port forward '{dn}' ({info[0]} {info[1]} on {', '.join(pub)} -> {info[2]} on the "
-                       "server) but names the server port. Sophos matches rules on the public address and port")
-                fsvc = self.nat_svc(info[0], info[1]) if self.linked else None
-                if not fsvc or fsvc == ANY:
-                    self.note("warn", "rules", say + f", so this rule does not pass the forwarded traffic: add a rule for "
-                                                     f"destination {', '.join(pub)} with {info[0]} {info[1]} by hand.")
-                    part.append(f"does not pass port forward {dn}: add a rule for {', '.join(pub)} {info[0]} {info[1]} by hand")
-                    continue
-                fn, _ = self.name("rule", "rule", f"{n[:54]}_fwd")
-                self.put("FirewallRule", E(
-                    "FirewallRule", E("Name", fn), E("Description", _desc(ref, f"passes port forward {dn} (NAT strategy linked)", "")),
-                    E("Status", "Enable" if enabled else "Disable"), E("Position", "After"), E("PolicyType", "Network"),
-                    E("After", E("Name", prev)),
-                    E("NetworkPolicy", E("Action", "Accept"), E("LogTraffic", "Enable" if r.get("log") else "Disable"),
-                      *zones, None if src == ANY else _lst("SourceNetworks", "Network", src),
-                      _lst("DestinationNetworks", "Network", pub), _lst("Services", "Service", fsvc)), transactionid=""))
-                prev = fn
-                self.dnat_used.add(dn)
-                self.note("info", "rules", say + f": Ark added rule '{fn}' right after it for destination {', '.join(pub)} "
-                                                 f"with {info[0]} {info[1]} (NAT strategy linked).")
-                chg.append(f"rule {fn} added after it to pass port forward {dn}")
-            self.emitted.append({"name": n, "rule": r, "enabled": enabled, "zs": zs, "zd": zd, "os": os_, "od": od,
-                                 "neg": bool(excl), "block": act != "Accept", "el": el, "who": f"{rid} '{label}'", "ref": ref})
-            if r.get("nat") and not self.linked_nat(r, n, enabled, src, dst, svc, bool(excl), tag):
-                part.append(f"source NAT pool {r.get('pool')} not written")
+            first, made, v4 = len(self.emitted), [], None
+            fa = {k: set().union(*(self.fany(x) for x in r.get(k) or [])) for k in ("src", "dst")}
+            for f in fams:                             # a Sophos rule holds one IP family: <name>_v6 for the IPv6 half
+                pick = lambda v, k="": ANY if v == ANY or f in fa.get(k, ()) else [x for x in v if (self.fam.get(x) or 4) == f]
+                ps, pd = pick(src, "src") or ANY, pick(dst, "dst") or ANY
+                excl = [_lst(c, "Network", x) for c, v in neg.items() for x in [pick(v)] if x]
+                nn = n if not made else self.name("rule", "rule", f"{n[:57]}_v6")[0]
+                el = self.put("FirewallRule", E(
+                    "FirewallRule", E("Name", nn), E("Description", _desc(ref, dwhy, r.get("comment") or "")),
+                    E("IPFamily", "IPv6") if f == 6 else None,
+                    E("Status", "Enable" if enabled else "Disable"), E("Position", "After" if prev else "Top"),
+                    E("PolicyType", "Network"), E("After", E("Name", prev)) if prev else None,
+                    E("NetworkPolicy", E("Action", act), E("LogTraffic", "Enable" if r.get("log") else "Disable"), *zones,
+                      None if ps == ANY else _lst("SourceNetworks", "Network", ps),
+                      None if pd == ANY else _lst("DestinationNetworks", "Network", pd),
+                      None if svc == ANY else _lst("Services", "Service", svc),
+                      E("Exclusions", excl) if excl else None), transactionid=""))
+                prev = nn
+                made.append(nn)
+                if f == 4:
+                    v4 = (nn, ps, pd, bool(excl))
+                for dn, pub, info in self.pending if f == 4 else ():   # rule names the server port of a port-changing forward
+                    say = (f"{tag} allows port forward '{dn}' ({info[0]} {info[1]} on {', '.join(pub)} -> {info[2]} on the "
+                           "server) but names the server port. Sophos matches rules on the public address and port")
+                    fsvc = self.nat_svc(info[0], info[1]) if self.linked else None
+                    if not fsvc or fsvc == ANY:
+                        self.note("warn", "rules", say + f", so this rule does not pass the forwarded traffic: add a rule for "
+                                                         f"destination {', '.join(pub)} with {info[0]} {info[1]} by hand.")
+                        part.append(f"does not pass port forward {dn}: add a rule for {', '.join(pub)} {info[0]} {info[1]} by hand")
+                        continue
+                    fn, _ = self.name("rule", "rule", f"{nn[:54]}_fwd")
+                    self.put("FirewallRule", E(
+                        "FirewallRule", E("Name", fn), E("Description", _desc(ref, f"passes port forward {dn} (NAT strategy linked)", "")),
+                        E("Status", "Enable" if enabled else "Disable"), E("Position", "After"), E("PolicyType", "Network"),
+                        E("After", E("Name", prev)),
+                        E("NetworkPolicy", E("Action", "Accept"), E("LogTraffic", "Enable" if r.get("log") else "Disable"),
+                          *zones, None if ps == ANY else _lst("SourceNetworks", "Network", ps),
+                          _lst("DestinationNetworks", "Network", pub), _lst("Services", "Service", fsvc)), transactionid=""))
+                    prev = fn
+                    self.dnat_used.add(dn)
+                    self.note("info", "rules", say + f": Ark added rule '{fn}' right after it for destination {', '.join(pub)} "
+                                                     f"with {info[0]} {info[1]} (NAT strategy linked).")
+                    chg.append(f"rule {fn} added after it to pass port forward {dn}")
+                self.emitted.append({"name": nn, "rule": r, "enabled": enabled, "zs": zs, "zd": zd, "os": os_, "od": od,
+                                     "neg": bool(excl), "block": act != "Accept", "el": el, "who": f"{rid} '{label}'",
+                                     "ref": ref, "fam": f})
+            if len(made) > 1:
+                chg.append(f"split into IPv4 rule {made[0]} and IPv6 rule {made[1]} (a Sophos rule holds one IP family)")
+            if r.get("nat"):
+                if v4 is None:
+                    part.append("its source NAT is not written: it is an IPv6 rule (IPv6 NAT is noted only)")
+                elif not self.linked_nat(r, v4[0], enabled, v4[1], v4[2], svc, v4[3], tag):
+                    part.append(f"source NAT pool {r.get('pool')} not written")
+                if v4 and len(made) > 1:
+                    part.append(f"its IPv6 rule {made[1]} has no source NAT (IPv6 NAT is noted only)")
             st = "disabled" if why or not src_on else "partial" if part else "changed" if chg or rn else "converted"
             reason = "disabled in the source" if not src_on else "; ".join(why + part + chg + ([rn] if rn else []))
-            self.emitted[-1]["row"] = self.row(
+            row = self.row(
                 "rule", rid, st, reason, ("Before enabling it: " + "; ".join(why) if not src_on else "Fix it, then enable it.")
-                if why else "Check it on the Sophos box." if part else "", n, r.get("line"), "FirewallRule", el,
-                f"{rid} '{label}'", mark=bool(why or part or chg or rn))
+                if why else "Check it on the Sophos box." if part else "", ", ".join(made), r.get("line"), "FirewallRule",
+                self.emitted[first]["el"], f"{rid} '{label}'", mark=bool(why or part or chg or rn))
+            for x in self.emitted[first:]:
+                x["row"] = row
         if guessed:
             self.note("warn", "rules", f"{len(guessed)} rule(s) got their destination zone from the routing table, not from "
                                        "the source config (ASA ACLs have no destination interface): " + ", ".join(guessed[:30])
@@ -1990,7 +2144,7 @@ class _Writer:
                                            "(time limit); run the rule analysis on the Sophos side for the rest.")
                 break
             for a in R[:j]:
-                if a["block"] == b["block"] or not (cov(a["zs"], b["zs"]) and cov(a["zd"], b["zd"])):
+                if a["block"] == b["block"] or a["fam"] != b["fam"] or not (cov(a["zs"], b["zs"]) and cov(a["zd"], b["zd"])):
                     continue
                 if cov(a["os"], b["os"]) and cov(a["od"], b["od"]):
                     continue                                   # same on the source: not caused by the migration
@@ -2021,21 +2175,22 @@ class _Writer:
             fail = lambda msg: self.lost("route", key, "routes", "warn", msg, action="Add this route on the Sophos box by "
                                          "hand.", tag="UnicastRoute", line=r.get("line"))
             try:
-                net = ipaddress.IPv4Network(str(r.get("dst")), strict=False)
+                net = ipaddress.ip_network(str(r.get("dst")), strict=False)
             except ValueError:
-                fail(f"{tag} not converted: not an IPv4 destination.")
+                fail(f"{tag} not converted: not an IP destination.")
                 continue
             gw = str(r.get("gateway") or "").strip()
-            if gw in ("0.0.0.0",):
+            if gw in ("0.0.0.0", "::"):
                 gw = ""
             if gw:
                 try:
-                    ipaddress.IPv4Address(gw)
+                    if ipaddress.ip_address(gw).version != net.version:
+                        raise ValueError
                 except ValueError:
-                    fail(f"{tag} not converted: gateway '{gw}' is not an IPv4 address.")
+                    fail(f"{tag} not converted: gateway '{gw}' is not an IPv{net.version} address.")
                     continue
             t = self.tunnels.get(r.get("interface"))
-            if t and any(net.subnet_of(x) for x in t[1]):
+            if t and any(net.version == x.version and net.subnet_of(x) for x in t[1]):
                 self.row("route", key, "converted", f"carried by IPsec connection {t[0]} (Sophos routes the remote networks "
                          "of a site-to-site connection itself)", target=t[0], line=r.get("line"))
                 continue
@@ -2048,7 +2203,8 @@ class _Writer:
                 continue
             dist = r.get("distance")
             el = self.put("UnicastRoute", E(
-                "UnicastRoute", E("IPFamily", "IPv4"), E("DestinationIP", str(net.network_address)), E("Netmask", str(net.netmask)),
+                "UnicastRoute", E("IPFamily", f"IPv{net.version}"), E("DestinationIP", str(net.network_address)),
+                E("Netmask", str(net.netmask if net.version == 4 else net.prefixlen)),      # IPv6: prefix (Sophos tool)
                 E("Gateway", gw), E("Interface", "" if gw else ports[0]), E("Distance", "0"),
                 E("AdministrativeDistance", str(dist if isinstance(dist, int) and 0 <= dist <= 255 else 1)),
                 E("Description", (r.get("comment") or "")[:255]), E("Status", "ON" if r.get("enabled", True) else "OFF"),
@@ -2059,6 +2215,132 @@ class _Writer:
         if n:
             self.note("info", "routes", f"{n} static route(s) are imported switched on; a default route takes effect as soon "
                                         "as its interface is up." + (f" {off} disabled on the source are written OFF." if off else ""))
+
+
+    # ---- dynamic routing ----
+    def port(self, x):
+        p = self.ports_for(x) or []
+        return p[0] if len(p) == 1 else None
+
+    def routing(self):
+        """m["ospf"] / m["bgp"] -> console commands (ROUTING_FILE), or "". The XML API and Entities.xml have no OSPF/BGP
+        entity (API index, v19-v22); SFOS takes them on its routing console: Route configuration > Configure unicast
+        routing > OSPF / BGP, Cisco-style commands, saved by 'write' (Command line help > Route configuration)."""
+        by, blocks = {i["name"]: i for i in self.m["interfaces"]}, []
+        rid_ok = lambda x: model.family(str(x or "")) == 4 and str(x) != "0.0.0.0"
+        o = self.m.get("ospf")
+        if o:
+            rid, lines, left = str(o.get("router_id") or ""), [], []
+            if rid and rid_ok(rid):
+                lines.append(f" ospf router-id {rid}")
+            elif rid and rid != "0.0.0.0":               # 0.0.0.0 = not set (the box picks one)
+                left.append(f"router-id {rid} (not an IPv4 address)")
+            for a in o.get("areas") or []:
+                aid = str(a.get("id", ""))
+                if not (aid.isdigit() and int(aid) < 2 ** 32 or model.family(aid) == 4 and "/" not in aid):
+                    left.append(f"area '{aid}' (not an area id)")
+                    continue
+                nets = list(a.get("networks") or [])
+                for x in a.get("interfaces") or []:        # Sophos enables OSPF by network: the interface's subnet
+                    try:
+                        if not self.port(x):
+                            raise ValueError
+                        nets.append(str(ipaddress.IPv4Interface((by.get(x) or {}).get("ip") or "").network))
+                    except ValueError:
+                        left.append(f"interface {x} of area {aid} (not mapped to one Sophos port, or no IPv4 address)")
+                for c in dict.fromkeys(nets):
+                    try:
+                        lines.append(f" network {ipaddress.IPv4Network(str(c), strict=False)} area {aid}")
+                    except ValueError:
+                        left.append(f"network {c} of area {aid} (OSPFv2 takes IPv4 networks; set OSPFv3 up by hand)")
+                typ = str(a.get("type") or "normal").lower()      # optional area key (PAN-OS reader): normal|stub|nssa
+                if typ in ("stub", "nssa"):                       # neighbours must agree on it, or no adjacency forms
+                    lines.append(f" area {aid} {typ}")
+                elif typ != "normal":
+                    left.append(f"area {aid} type {typ}")
+            for x in o.get("passive") or []:
+                (lines.append(f" passive-interface {self.port(x)}") if self.port(x) else
+                 left.append(f"passive interface {x} (not mapped to one Sophos port)"))
+            for x in o.get("redistribute") or []:
+                (lines.append(f" redistribute {x}") if x in ("connected", "static", "rip", "bgp") else
+                 left.append(f"redistribute {x}"))
+            blocks.append(self.dyn("ospf", "OSPF", "2", "router ospf", lines, left))
+        b = self.m.get("bgp")
+        if b:
+            asn, lines, left, v6n, nets, ebgp = str(b.get("asn") or ""), [], [], [], {4: [], 6: []}, False
+            asn_ok = lambda x: str(x).isdigit() and 1 <= int(x) <= 4294967295
+            if not asn_ok(asn):
+                self.lost("bgp", f"AS {asn}", "routes", "warn", f"BGP with AS '{asn}' not written: not an AS number "
+                          "Sophos takes (1-4294967295).", action="Set BGP up on the Sophos console by hand.")
+                b = None
+        if b:
+            rid = str(b.get("router_id") or "")
+            if rid and rid_ok(rid):
+                lines.append(f" bgp router-id {rid}")
+            elif rid and rid != "0.0.0.0":
+                left.append(f"router-id {rid} (not an IPv4 address)")
+            for nb in b.get("neighbors") or []:
+                ip, ra = str(nb.get("ip") or ""), str(nb.get("remote_as") or "")
+                if not model.family(ip) or "/" in ip or not asn_ok(ra):
+                    left.append(f"neighbor {ip or '?'} (remote AS '{ra}')")
+                    continue
+                lines.append(f" neighbor {ip} remote-as {ra}")
+                d = re.sub(r"[^\w.\-:@()+/]+", "_", str(nb.get("description") or "")).strip("_")[:80]
+                lines += [f" neighbor {ip} description {d}"] if d else []
+                us = str(nb.get("update_source") or "")
+                if us:
+                    p = us if model.family(us) and "/" not in us else self.port(us)
+                    (lines.append(f" neighbor {ip} update-source {p}") if p else
+                     left.append(f"update-source {us} of neighbor {ip} (not mapped to one Sophos port)"))
+                mh = nb.get("ebgp_multihop")
+                if mh is True or isinstance(mh, int) and not isinstance(mh, bool) and 1 <= mh <= 255:
+                    lines.append(f" neighbor {ip} ebgp-multihop" + ("" if mh is True else f" {mh}"))
+                lines += [f" neighbor {ip} shutdown"] if nb.get("shutdown") else []
+                v6n += [ip] if model.family(ip) == 6 else []
+                ebgp = ebgp or ra != asn
+            if ebgp:   # SFOS 22+ (FRR) sends nothing to an eBGP peer without a policy unless this is off (avanet KB)
+                lines.insert(1 if lines[:1] and "router-id" in lines[0] else 0, " no bgp ebgp-requires-policy")
+            for c in b.get("networks") or []:
+                try:
+                    n = ipaddress.ip_network(str(c), strict=False)
+                    nets[n.version].append(str(n))
+                except ValueError:
+                    left.append(f"network {c}")
+            red = [x for x in b.get("redistribute") or [] if x in ("connected", "static", "ospf", "rip")]
+            left += [f"redistribute {x}" for x in b.get("redistribute") or [] if x not in red]
+            # Sophos help, Configure BGP: networks per address family; an IPv6 neighbor is activated in ipv6 unicast only
+            for af, body in (("ipv4", [f"  network {x}" for x in nets[4]] + [f"  redistribute {x}" for x in red] +
+                                       [f"  no neighbor {x} activate" for x in v6n]),
+                             ("ipv6", [f"  network {x}" for x in nets[6]] + [f"  neighbor {x} activate" for x in v6n])):
+                lines += [f" address-family {af} unicast"] + body + [" exit"] if body else []
+            if not any(" remote-as " in x for x in lines):
+                left.append("no neighbor was written, so BGP peers with nobody")
+            blocks.append(self.dyn("bgp", f"AS {asn}", "3", f"router bgp {asn}", lines, left))
+        if not blocks:
+            return ""
+        self.note("warn", "routes", f"Dynamic routing is in {ROUTING_FILE}, not in the import: Sophos takes OSPF/BGP only on "
+                                    "its console. Paste it there, set authentication keys by hand (never carried), and "
+                                    "allow 'Dynamic routing' in Administration > Device access for the zones facing the peers.")
+        return ("! Ark: Sophos Firewall dynamic routing. Entities.xml cannot hold OSPF or BGP: paste each block on the console\n"
+                "! (SFOS 22 and older: menu 3 Route configuration > 1 Configure unicast routing > 2 OSPF / 3 BGP;\n"
+                "! SFOS 23: menu 3 > 1 opens router# directly, skip 'enable'). Authentication keys are never carried: add\n"
+                "! them by hand. Allow 'Dynamic routing' in Device access for the zones facing peers.\n"
+                "! 'no bgp ebgp-requires-policy' is for SFOS 22+ (FRR); older firmware may call it unknown: ignore that.\n"
+                + "".join(blocks))
+
+    def dyn(self, kind, name, menu, head, lines, left):
+        """One console block + its ledger row (partial: commands to paste, not part of the import) + a note for what is
+        left out."""
+        if left:
+            label = name if name.upper().startswith(kind.upper()) else f"{kind.upper()} {name}"
+            self.note("warn", "routes", f"{label}: not carried to Sophos: " + "; ".join(left) + ".")
+        self.row(kind, name, "partial", f"written as console commands in {ROUTING_FILE} (the Sophos import cannot hold "
+                 f"{kind.upper()})" + ("; left out: " + "; ".join(left) if left else ""),
+                 f"Paste the {kind.upper()} block of {ROUTING_FILE} on the Sophos console (3 > 1 > {menu})"
+                 + (" and add what was left out by hand." if left else "."), ROUTING_FILE)
+        return (f"!\n! ---- {kind.upper()}: console menu 3 > 1 > {menu} ----\n" + "".join(
+            "! Warning: not carried: " + x + "\n" for x in left) + "enable\nconfigure terminal\n" + head + "\n" +
+            "".join(x + "\n" for x in lines) + "exit\nend\nwrite\n")
 
 
 # =====================================================================================================================
@@ -2087,6 +2369,11 @@ def check(xml_text, ports=(), known=()):
 
     def need(kind, have, names, who):
         prob.extend(f"{who}: unknown {kind} '{x}'" for x in names if x not in have)
+
+    fam = {}                                             # IPHost / IPHostGroup -> IPv4 | IPv6: never mixed in one entity
+
+    def mix(f, names, who):
+        prob.extend(f"{who}: '{x}' is {fam[x]}, not {f}" for x in names if fam.get(x, f) != f)
 
     for e in root:
         n = _txt(e, "Name")
@@ -2126,8 +2413,12 @@ def check(xml_text, ports=(), known=()):
         elif e.tag in ("IPHost", "FQDNHost"):
             (hosts_fq if e.tag == "FQDNHost" else hosts_ip).add(n)
             nets.add(n)
+            if e.tag == "IPHost":
+                fam[n] = _txt(e, "IPFamily") or "IPv4"
         elif e.tag == "IPHostGroup":
             need("IP host", hosts_ip, _items(e, "HostList", "Host"), who)
+            mix(_txt(e, "IPFamily") or "IPv4", _items(e, "HostList", "Host"), who)
+            fam[n] = _txt(e, "IPFamily") or "IPv4"
             nets.add(n)
         elif e.tag == "FQDNHostGroup":
             need("FQDN host", hosts_fq, _items(e, "FQDNHostList", "FQDNHost"), who)
@@ -2147,12 +2438,16 @@ def check(xml_text, ports=(), known=()):
                     continue
                 need("zone", zones | {"LOCAL"}, _items(base, "SourceZones", "Zone") + _items(base, "DestinationZones", "Zone"), who)
                 need("network", nets, _items(base, "SourceNetworks", "Network") + _items(base, "DestinationNetworks", "Network"), who)
+                mix(_txt(e, "IPFamily") or "IPv4", _items(base, "SourceNetworks", "Network") +
+                    _items(base, "DestinationNetworks", "Network"), who)
                 need("service", svcs, _items(base, "Services", "Service"), who)
             rules.add(n)
         elif e.tag == "NATRule":
             if _txt(e, "LinkedFirewallrule") != "None":
                 need("rule", rules, [_txt(e, "LinkedFirewallrule")], who)
             need("network", nets, _items(e, "OriginalSourceNetworks", "Network") + _items(e, "OriginalDestinationNetworks", "Network"), who)
+            mix(_txt(e, "IPFamily") or "IPv4", _items(e, "OriginalSourceNetworks", "Network") + _items(
+                e, "OriginalDestinationNetworks", "Network") + [_txt(e, "TranslatedSource"), _txt(e, "TranslatedDestination")], who)
             need("service", svcs, _items(e, "OriginalServices", "Service"), who)
             need("port", ports, _items(e, "InboundInterfaces", "Interface") + _items(e, "OutboundInterfaces", "Interface"), who)
             need("network", nets | {"Original", "MASQ"}, [_txt(e, "TranslatedSource")], who)

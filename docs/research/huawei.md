@@ -71,9 +71,9 @@ member (Ark writes its own object, e.g. `HTTP_2`).
 
 ## Not converted (noted)
 Virtual systems (only root), VRFs (`ip binding vpn-instance`, `vpn-instance` routes), secondary addresses, NULL0 routes,
-IPv6, MAC addresses, non-contiguous wildcards, application/URL/category matching (rule disabled), time-range
+IPv6 NAT (NAT66 / NPTv6 / NAT64), OSPFv3, ICMPv6 type matching (writer), MAC addresses, non-contiguous wildcards, application/URL/category matching (rule disabled), time-range
 definitions (rules disabled on targets that cannot recreate them), users and user groups, security profiles, HRP,
-dynamic routing, policy-based routing, IPsec templates (dial-up) and manual SAs, bidirectional NAT in one nat-policy rule,
+route policies / prefix lists / communities / peer groups / BGP and OSPF authentication, policy-based routing, IPsec templates (dial-up) and manual SAs, bidirectional NAT in one nat-policy rule,
 nat server port ranges and address ranges (writer), FQDN/domain-set and country objects (writer).
 
 ## Open questions
@@ -95,3 +95,60 @@ already carries its own such rules, so none are added.
 Sources added in the review pass: Alibaba Cloud, "Configure IPsec-VPN connections through next-gen USG series firewall
 devices of Huawei" (https://help.aliyun.com/en/vpn/sub-product-ipsec-vpn/configure-ipsec-vpn-connections-through-next-gen-usg-series-firewall-devices-of-huawei);
 Huawei Cloud VPN FAQ for USG6600 (https://support.huaweicloud.com/intl/en-us/vpn_faq/vpn_faq_00120.html).
+
+## IPv6, BGP and OSPF (2026-12-05)
+Huawei's own support.huawei.com / info.support.huawei.com pages still answer 403 or a JavaScript shell to fetches, so
+what is "confirmed" below was seen in a fetched page; "snippet" = seen only in a search-result summary of the Huawei page.
+
+| Object | Syntax Ark reads and writes | Status |
+|---|---|---|
+| IPv6 forwarding | system view `ipv6` (writer puts it first when any IPv6 line follows) | VRP common (blog below); not confirmed on USG |
+| Interface | ` ipv6 enable` / ` ipv6 address 2001:db8::1 64` (reader also takes `A/LEN`) -> Iface `ip6` | VRP common (blog); `auto`, `eui-64`, link-local and a second address are noted |
+| Address set | ` address N 2001:db8:: 64` / ` address N range A B`; one set may hold IPv4 and IPv6 entries, so nothing is split | secondary source (CSDN: "an address object may hold IPv4, IPv6 and MAC addresses"); entry form from memory, matches `ipv6 address A LEN` |
+| Rule | `  source-address 2001:db8:: 64` inline, or an address-set holding IPv6; one rule may match both families | snippet (Huawei NAT64 CLI example: security-policy rule with an IPv6 source prefix; `display security-policy rule` lists IPv6 source/destination) |
+| ICMPv6 service | reader: `protocol icmpv6 [icmpv6-type T C]` or `protocol 58`; writer: `service N protocol 58` (all ICMPv6) | from memory; the type keyword is not confirmed, so typed ICMPv6 services are not written (unsupported row) |
+| Static route | `ipv6 route-static DST LEN [IF] [NEXTHOP] [preference N] [description T]` | snippet (S600-E command reference) + blog example `ipv6 route-static 2001:db8:2:: 48 2001:db8:0:1::2` |
+| BGP | `bgp ASN` / ` router-id A` / ` peer IP as-number N` / ` peer IP connect-interface IF` / ` ipv4-family unicast` / `  network A MASK` / `  peer IP enable` | confirmed on USG (Huawei Cloud S2C VPN guide, fixture `extra/hwcloud-bgp-tunnel.cfg`) |
+| BGP extras | ` peer IP description T`, ` peer IP ebgp-max-hop [N]`, ` peer IP ignore` (shutdown), `  import-route direct|static|ospf 1`, ` ipv6-family unicast` / `  network A LEN` / `  peer IPv6 enable` | VRP router references from memory; ipv6-family seen in the blog; not confirmed on USG (the writer says so in the ledger) |
+| OSPF | `ospf 1 [router-id A]` / ` import-route direct|static|bgp` / ` silent-interface IF` / ` area A` / `  network A WILDCARD`; interface ` ospf enable N area A` (read only) | VRP common (switch/router references via search); not confirmed on USG |
+
+Writer choices:
+- OSPF area interfaces are written as `network <interface IPv4 address> 0.0.0.0` (the classic form) rather than
+  interface `ospf enable`, which is not confirmed on USG.
+- The model has one `redistribute` list: BGP `import-route` is written under ipv4-family only (never more than the
+  source), with a ledger note when IPv6 families exist.
+- Huawei security policy also filters traffic to the box. Huawei's "Firewall Security Policy Essentials" (snippet,
+  "How to configure security policies to allow OSPF") uses Local <-> interface-zone rules with service ospf. For a
+  non-Huawei source the writer adds `ark_ospf_in/_out` (protocol 89) and `ark_bgp_in/_out` (tcp 179 with the neighbor
+  addresses) to the top of the security policy, as it does for IKE/ESP; a Huawei source carries its own.
+- Passwords/keys (`peer X password cipher`, `ospf authentication-mode ... cipher`) are never read; notes and the
+  unparsed list cut such lines after the keyword.
+- Ledger rows: kind `bgp` named by the AS number, kind `ospf` named by the router-id (or `ospf`).
+- Policy NAT of a dual-stack rule (rule nat=True holding IPv4 and IPv6 addresses) is written as a nat-policy rule
+  for its IPv4 part only: a mixed address group gets an IPv4-only copy `<name>_v4` (ledger `changed`). A side with
+  IPv6 addresses only would need NAT66, which is noted, not written (ledger `partial`).
+- Second look (2026-12-05, later): searches for the USG `address` (address-set view) and `service` (service-set
+  view) command pages with IPv6 / icmpv6 parameters found only other Huawei product lines (S-series, NE40E,
+  CloudEngine) and H3C; hedex pages redirect to the support.huawei.com login. Open questions 8-10 stay open.
+
+Sources (2026-12-05):
+- Huawei Cloud, S2C VPN with a USG in BGP mode: https://support.huaweicloud.com/intl/en-us/admin-vpn/s2cvpn_admin_usg_00011.html
+- VRP IPv6 commands (blog, generic VRP routers/switches): https://oneuptime.com/blog/post/2026-03-20-ipv6-huawei-network-equipment/view
+- `ipv6 route-static` (S600-E V200R020C10 command reference, snippet): https://support.huawei.com/enterprise/en/doc/EDOC1100197525/e1db490b/ipv6-route-static
+- Security policies to allow OSPF (snippet): https://support.huawei.com/enterprise/en/doc/EDOC1100172313/59798fc7/how-to-configure-security-policies-to-allow-ospf
+- NAT64 CLI example with an IPv6 security-policy rule (snippet): https://info.support.huawei.com/hedex/api/pages/EDOC1100149308/AEJ0713J/17/resources/admin/sec_admin_cgn_nat64_0019.html
+- Address objects hold IPv4, IPv6 and MAC (CSDN, secondary): https://blog.csdn.net/i12344/article/details/137892738
+
+Open questions (IPv6 / routing):
+8. Exact IPv6 address-set entry form on V500/V600 (`address 0 2001:db8:: 64` vs `... mask 64`) and the ICMPv6 type keyword.
+9. Is the system-view `ipv6` command needed (or present) on USG6000E/F?
+10. `peer X ignore`, `ebgp-max-hop`, `ipv6-family unicast` and `silent-interface` on USG firmware (all standard VRP).
+
+## Review fixes (2026-12-05)
+- OSPF area type: `area A` view `stub [no-summary]` / `nssa [...]` is read into the area `type` (extra options noted) and
+  written back as `stub` / `nssa` in the area view. VRP syntax from the Huawei S-series / AR command references (USG
+  pages still not reachable): [S1720-S6720 V200R011C10 OSPF commands](https://support.huawei.com/enterprise/en/doc/EDOC1000178165/753f0155/ospf-configuration-commands),
+  [NetEngine 8000 OSPF configuration](https://support.huawei.com/enterprise/en/doc/EDOC1100279274/849e256b/ospf-configuration). Not confirmed on USG firmware.
+- `import-route X route-policy P` (BGP and OSPF) is no longer carried: written without its route-policy it would import
+  every X route. It goes to `lost` (ledger `partial` on every target). `import-route` with only cost / type keeps the protocol.
+- A `bgp` section where no peer is written is `partial` ("peers with nobody").

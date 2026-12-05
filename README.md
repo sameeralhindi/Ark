@@ -18,6 +18,11 @@ It runs on one Windows PC as `Ark.exe` (own window and tray icon). Backups hold 
 | **Support matrix** | Before converting: what carries over for this pair (supported / partial / manual / not supported) and how much of each is in *your* file. |
 | **Interface mapping** | Old interface &rarr; new port, Sophos zone or FortiGate zone. Every reference follows in one pass (swaps are safe). Management-port lock, auto-create zones, import/export mapping, hard checks before you continue. |
 | **Clean-up** | Duplicate object finder and merge (with undo), unreferenced objects, rule analysis: shadowed, redundant, disabled, expired, overlapping, never hit; merge suggestions (info only); before / after per rule (right-click a rule). |
+| **IPv6 and routing** | IPv6 addresses, groups, rules, interface addresses and static routes on every vendor (split per family where the target needs it); a basic BGP and OSPFv2 section (neighbors, networks, areas, passive interfaces, redistribution; interfaces through the map). NAT66/NPTv6, route-maps and passwords: notes only. |
+| **Equivalence check** | Review > Equivalence: sampled flows from the rules' own addresses and ports are decided first-match on the source and on Ark's output read back; every flow decided differently is listed (sampled, not exhaustive). Also in the post report and per file in a batch. |
+| **Capacity** | Type the new box's model on the Map page (prefilled from its backup): counts are checked against the vendor's published limits; over a limit is an action-required item on Review. |
+| **Projects** | Header > Project: save the whole migration (both files, map, options, decisions, merges, renames, hit counts) in one `.arkproj`, encrypted for this Windows user (optional password); open it later to carry on. Typed VPN keys are never saved. |
+| **Bulk rename** | Summary > Addresses / Services > Rename: prefix, suffix, replace, regex or case for many objects, with a preview; every reference follows; undo. |
 | **Hit counts** | Paste the old box's counters (ASA `show access-list`, FortiGate `diagnose firewall iprope show 100004` / REST JSON / policy CSV, PAN-OS `show rule-hit-count`): Hits column and never-hit rules. |
 | **VDOMs / contexts** | Multi-VDOM FortiGate: pick the VDOM to convert on Home. ASA system config: contexts listed (load each context's own config). |
 | **Options** | Carry over by section, discard unreferenced objects, keep rule names, interfaces imported off, NAT linked/safe, first policy id, fallback port. |
@@ -70,7 +75,9 @@ Real customer backups go in `samples\` (ignored by git); tests use them when pre
 
 - A converted config is not supported by Fortinet or Sophos. Test it on the new box before it goes into service.
 - Encrypted secrets: FortiGate &rarr; FortiGate copies them unchanged (they load when private-data-encryption is off). Across vendors they cannot be carried: re-enter them (the VPN key worksheet helps).
-- Security profiles, dial-up and any/any route-based VPNs, HA, dynamic routing and admin accounts are listed for manual work, not converted.
+- Security profiles, dial-up and any/any route-based VPNs, HA and admin accounts are listed for manual work, not converted. Dynamic routing: basic BGP / OSPFv2 only (Sophos exports hold no routing; OSPFv3, RIP, route-maps by hand).
+- The equivalence check samples flows: no difference found does not prove the rule bases are the same. NAT, users and schedules are not simulated.
+- Projects use Windows DPAPI: a project opens only for the same Windows user on the same PC.
 - Multi-VDOM FortiGate backups: FortiGate &rarr; FortiGate converts every VDOM through files A/B (CLI scripts cover single-VDOM); to another vendor, one VDOM at a time.
 
 Created by Sameer Alhindi. Not affiliated with Fortinet, Sophos or Cisco; product names are trademarks of their owners.

@@ -202,7 +202,16 @@ class Support(unittest.TestCase):
                                          (s, t, f)) if (s, t, f) not in support._OVR else None
         c = support.asa_counts("router ospf 1\nntp server 192.0.2.1\ncrypto dynamic-map DYN 10 set ikev1 transform-set T\n"
                                "crypto dynamic-map DYN 10 set pfs\naaa-server R (inside) host 10.0.0.9\n")
-        self.assertEqual((c["Dynamic routing (OSPF/BGP)"], c["NTP"], c["Dial-up VPN"], c["LDAP/RADIUS servers"], c["SNMP"]), (1, 1, 1, 1, 0))
+        self.assertEqual((c["NTP"], c["Dial-up VPN"], c["LDAP/RADIUS servers"], c["SNMP"]), (1, 1, 1, 0))
+        self.assertEqual([f for f, _, _ in support.SUPPORT[("huawei", "asa")]][-3:], ["IPv6", "BGP", "OSPF"])
+        self.assertEqual((st("sophos", "fortigate", "BGP"), st("asa", "paloalto", "IPv6"), st("fortigate", "fortigate", "OSPF")),
+                         (support.M, support.S, support.S))           # Sophos exports hold no routing; FGT -> FGT copies it
+        m = model.empty("asa")
+        m["addresses"] = [model.addr("v6", "subnet", "2001:db8::/64"), model.addr("v4", "host", "10.0.0.1")]
+        m["bgp"] = {"asn": 65010, "router_id": "", "neighbors": [{"ip": "192.0.2.1"}, {"ip": "2001:db8::2"}], "networks": [],
+                    "redistribute": []}
+        c = support.model_counts(m)
+        self.assertEqual((c["IPv6"], c["BGP"], c["OSPF"]), (1, 2, 0))
 
     def test_supported_rows_are_backed_by_fixtures(self):
         """Every Supported cross-vendor row with a writer stat must be written from at least one fixture."""
@@ -585,7 +594,8 @@ class Endpoints(unittest.TestCase):
             self.assertEqual(info["zones"], migrate.ZONES[v])
             ports = [r["port"] for r in info["default"].values() if r["port"]]   # no backup: the vendor's own port names
             self.assertTrue(ports and len(ports) == len(set(ports)), v)
-            self.assertTrue({p.split(".")[0] for p in ports} <= {p["name"] for p in info["target"]["ports"]}, v)
+            self.assertTrue({p.split(".")[0] for p in ports if not p.lower().startswith("loopback")}     # new loopbacks
+                            <= {p["name"] for p in info["target"]["ports"]}, v)
             self.assertTrue(any(r["count"] for r in json.loads(self.ok("GET", f"/api/support?src=huawei&tgt={v}"))["rows"]))
             mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "opts": {}}))
             self.assertTrue(mig["files"] and mig["ledger"], v)
@@ -754,7 +764,7 @@ class Endpoints(unittest.TestCase):
         paste = show_access_list(DC, lambda acl, line: 0 if (acl, line) == ("OUTSIDE_IN", 6) else 10 * line + 1)
         h = json.loads(self.ok("POST", "/api/hitcounts", paste.encode(), raw=True))
         m = self.app.STATE["src_model"]
-        self.assertEqual((h["matched"], h["unmatched"]), (len(m["rules"]), 1))      # OUTSIDE_IN line 8 is IPv6: no rule
+        self.assertEqual((h["matched"], h["unmatched"]), (len(m["rules"]), 0))      # OUTSIDE_IN line 8 (IPv6) is a rule now
         self.assertEqual((h["rules"]["OUTSIDE_IN:6"], h["rules"]["OUTSIDE_IN:2"]), (0, 21))   # parent count, not a child's
         st, _ = self.call("POST", "/api/hitcounts", b"nothing here", raw=True)
         self.assertEqual(st, 400)
@@ -781,7 +791,7 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(json.loads(self.ok("GET", "/api/download/report.json"))["hits"]["OUTSIDE_IN:6"], 0)
         rows = {r["feature"]: r for r in json.loads(self.ok("GET", "/api/support?src=asa&tgt=fortigate"))["rows"]}
         self.assertEqual(rows["Firewall rules"]["count"], len(m2["rules"]))
-        self.assertEqual(rows["Dynamic routing (OSPF/BGP)"]["count"], 0)
+        self.assertEqual((rows["BGP"]["count"], rows["OSPF"]["count"], rows["IPv6"]["count"]), (0, 0, 1))   # one IPv6 object
         self.load("source", FIX("fortigate", "fgt72-small.conf"))                    # FortiGate source: refused
         for method, path, body in (("POST", "/api/hitcounts", paste.encode()), ("GET", "/api/routes", None),
                                    ("POST", "/api/routes", {"extra_routes": []})):
@@ -1001,6 +1011,296 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(st, 400)
         z = zipfile.ZipFile(io.BytesIO(self.ok("GET", "/api/download/all.zip")))
         self.assertEqual(sum(n.endswith(".conf") for n in z.namelist()), 2)
+
+    # ---- IPv6, dynamic routing and trust features (2026-12-05) ----------------------------------------------------
+    V6 = FIX("fortigate", "extra", "ark-synthetic-ipv6-bgp-ospf.conf")
+
+    def test_ipv6_routing_summary_and_support(self):
+        """FortiGate summary carries the model's BGP / OSPF / IPv6 routes; model summaries carry ip6 and routing;
+        the support panel counts IPv6, BGP and OSPF in the loaded file."""
+        s = self.load("source", self.V6)["summary"]
+        self.assertTrue(s["routing"]["bgp"]["neighbors"] and s["routing"]["ospf"]["areas"] and s["routing"]["routes6"])
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["summary"]["routing"], s["routing"])
+        self.ok("POST", "/api/target-vendor", {"vendor": "sophos"})
+        rows = {r["feature"]: r for r in json.loads(self.ok("GET", "/api/support?src=fortigate&tgt=sophos"))["rows"]}
+        self.assertTrue(rows["IPv6"]["count"] and rows["BGP"]["count"] and rows["OSPF"]["count"])
+        self.assertEqual(rows["BGP"]["status"], support.P)
+        self.assertNotIn("REDACTED", json.dumps(s["routing"]))                   # the fixture's BGP password is never read
+        m = self.load("source", FIX("asa", "asa920-synthetic-ipv6-routing.cfg"))["msummary"]
+        self.assertTrue(m["bgp"] and m["ospf"] and any(r["ip6"] for r in m["rows"]))
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        used = {r["name"] for r in info["rows"] if r["used"]}
+        self.assertTrue({n["update_source"] for n in m["bgp"]["neighbors"] if n.get("update_source")} <= used)
+
+    def test_equivalence_and_capacity(self):
+        """/api/equivalence after a run (both paths), /api/capacity, capacity notes in the review gate and the reports."""
+        import limits
+        self.load("source", FIX("fortigate", "fgt72-small.conf"))
+        self.ok("POST", "/api/target-vendor", {"vendor": "paloalto"})
+        st, out = self.call("POST", "/api/equivalence", {})
+        self.assertEqual(st, 400, out)                                               # convert first
+        for bad in ({"model": 5}, {"model": "x" * 61}, {"model": "a\nb"}):
+            self.assertEqual(self.call("POST", "/api/capacity", bad)[0], 400, bad)
+        cap = json.loads(self.ok("POST", "/api/capacity", {"model": "PA-1410"}))
+        self.assertEqual((cap["vendor"], cap["model"]), ("paloalto", "PA-1410"))
+        self.assertTrue(any(r["item"] == "policies" and r["limit"] == 10000 and r["level"] == "ok" for r in cap["rows"]))
+        old = limits.LIMITS["paloalto"]
+        limits.LIMITS["paloalto"] = {"ARKTINY": {"policies": 1, "source": "test limit"}, **old}
+        try:
+            info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+            mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "opts": {}, "model": "ARK-TINY"}))
+        finally:
+            limits.LIMITS["paloalto"] = old
+        self.assertTrue(any(r["item"] == "policies" and r["level"] == "error" for r in mig["capacity"]))
+        n = [x for x in mig["notes"] if x.get("area") == "capacity"]
+        self.assertTrue(n and n[0]["level"] == "error" and "over its limit of 1" in n[0]["msg"], n)
+        self.assertEqual(json.loads(self.ok("GET", "/api/session"))["tgt_model_name"], "ARK-TINY")
+        q = json.loads(self.ok("POST", "/api/equivalence", {}))
+        self.assertEqual((q["label"], q["target"]), ("sampled, not exhaustive", "paloalto"))
+        self.assertGreater(q["checked"], 20)
+        for d in q["differences"]:
+            self.assertEqual(set(d), {"flow", "before", "after"})
+            self.assertNotEqual(d["before"]["action"] == "accept", d["after"]["action"] == "accept")
+        rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
+        for t in ("Equivalence check", "sampled, not exhaustive", "Capacity of the new box", "test limit"):
+            self.assertIn(t, rep)
+        rj = json.loads(self.ok("GET", "/api/download/report.json"))
+        self.assertEqual(rj["equivalence"]["checked"], q["checked"])
+        self.assertTrue(rj["capacity"])
+        json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "opts": {}}))   # a new run: the check is gone
+        self.assertIsNone(json.loads(self.ok("GET", "/api/download/report.json"))["equivalence"])
+        self.load("source", FIX("fortigate", "fgt72-small.conf"))                  # FortiGate to FortiGate: file B is checked
+        t = self.load("target", self.V6)
+        mapping = {p["name"]: p["name"] for p in t["target"]["ports"]}
+        self.ok("POST", "/api/convert", {"mapping": mapping, "model": "FGT60F"})
+        q = json.loads(self.ok("POST", "/api/equivalence", {}))
+        self.assertGreater(q["checked"], 0)
+        self.assertEqual(q["target"], "fortigate")
+
+    def test_bulk_rename(self):
+        """/api/rename (preview, apply) and /api/rename/undo; applied names reach the conversion and survive an ASA re-read."""
+        self.load("source", FIX("huawei", "usg6650-synthetic-full.cfg"))
+        self.ok("POST", "/api/target-vendor", {"vendor": "sophos"})
+        m = self.app.STATE["src_model"]
+        before = [a["name"] for a in m["addresses"]]
+        for bad in ({"kind": "bogus", "mode": "prefix", "a": "x"}, {"kind": "address", "mode": "zz", "a": "x"},
+                    {"kind": "address", "mode": "prefix"}, {"kind": "address", "mode": "regex", "a": "("},
+                    {"kind": "address", "mode": "upper", "only": "x"}, [1]):
+            self.assertEqual(self.call("POST", "/api/rename", bad)[0], 400, bad)
+        pv = json.loads(self.ok("POST", "/api/rename", {"kind": "address", "mode": "prefix", "a": "AX_", "preview": True}))
+        self.assertTrue(pv["map"] and not pv["applied"])
+        self.assertEqual([a["name"] for a in self.app.STATE["src_model"]["addresses"]], before)   # preview changes nothing
+        j = json.loads(self.ok("POST", "/api/rename", {"kind": "address", "mode": "prefix", "a": "AX_"}))
+        self.assertEqual(j["map"], pv["map"])
+        self.assertEqual(j["renames"][-1]["kind"], "address")
+        self.assertTrue(all(a["name"].startswith("AX_") for a in j["msummary"]["addresses"] if a["name"] in pv["map"].values()))
+        info = json.loads(self.ok("POST", "/api/mapinfo", {}))
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": info["default"], "opts": {"discard_unref": False}}))
+        self.assertIn(next(iter(pv["map"].values())), mig["files"][0]["preview"])           # the new name is written
+        j = json.loads(self.ok("POST", "/api/rename/undo", {}))
+        self.assertEqual(set(j["map"]), set(pv["map"].values()))
+        self.assertEqual([a["name"] for a in self.app.STATE["src_model"]["addresses"]], before)
+        self.assertEqual(self.call("POST", "/api/rename/undo", {})[0], 400)            # nothing renamed left
+        self.load("source", DC)                                                        # ASA: a re-read replays the rename
+        self.ok("POST", "/api/target-vendor", {"vendor": "fortigate"})
+        j = json.loads(self.ok("POST", "/api/rename", {"kind": "service", "mode": "suffix", "a": "_S"}))
+        self.assertTrue(j["map"])
+        self.ok("POST", "/api/routes", {"extra_routes": [{"dst": "10.60.0.20/32", "gateway": "10.50.0.254", "interface": "inside"}]})
+        names2 = {s["name"] for s in self.app.STATE["src_model"]["services"]}
+        self.assertTrue(set(j["map"].values()) <= names2)
+        self.assertEqual(len(self.app.STATE["merge_hist"]), 1)
+        self.load("source", FIX("fortigate", "fgt72-small.conf"))                     # FortiGate to FortiGate: refused
+        self.load("target", self.V6)
+        self.assertEqual(self.call("POST", "/api/rename", {"kind": "address", "mode": "upper"})[0], 400)
+
+    def test_project_save_open(self):
+        """/api/project/save and /api/project/open: files, renames, hit counts, model name and page choices come back;
+        typed VPN keys never go in; clear messages for a missing / wrong password and for a file that is not a project."""
+        self.assertEqual(self.call("POST", "/api/project/save", {})[0], 400)            # nothing loaded
+        self.load("source", DC)
+        self.ok("POST", "/api/target-vendor", {"vendor": "paloalto"})
+        self.ok("POST", "/api/capacity", {"model": "PA-1420"})
+        self.ok("POST", "/api/hitcounts", show_access_list(DC, lambda acl, line: 10 * line + 1).encode(), raw=True)
+        mp = json.loads(self.ok("POST", "/api/rename", {"kind": "address", "mode": "suffix", "a": "_r"}))["map"]
+        self.ok("POST", "/api/routes", {"extra_routes": [{"dst": "10.60.0.20/32", "gateway": "10.50.0.254", "interface": "inside"}]})
+        ui = {"ifmap": {"inside": {"port": "ethernet1/2", "zone": "trust"}}, "decisions": {"OUTSIDE_IN:6": "skip"},
+              "resolved": {"k": {"choice": "accept", "note": ""}}, "tmodel": "PA-1420", "vpnKeys": {"t": "Never-Saved-Key-99"}}
+        self.assertEqual(self.call("POST", "/api/project/save", {"password": 5})[0], 400)
+        blob = self.ok("POST", "/api/project/save", {"password": "pw-123", "ui": ui})
+        self.assertTrue(blob.startswith(b"ARKPROJ1P"))
+        import project
+        self.assertNotIn("Never-Saved-Key-99", json.dumps(project.load(blob, "pw-123"), default=str))
+        hits = {str(r["id"]): r["hits"] for r in self.app.STATE["src_model"]["rules"] if r.get("hits") is not None}
+        self.ok("POST", "/api/clear", {})
+        b64 = base64.b64encode(blob).decode()
+        for body, word in (({"data": b64}, "password"), ({"data": b64, "password": "nope"}, "Wrong password"),
+                           ({"data": base64.b64encode(b"hello").decode()}, "not an Ark project"), ({"data": "%%"}, "not an Ark project"),
+                           ({}, "base64")):
+            st, out = self.call("POST", "/api/project/open", body)
+            self.assertEqual(st, 400, body)
+            self.assertIn(word, json.loads(out)["error"])
+        j = json.loads(self.ok("POST", "/api/project/open", {"data": b64, "password": "pw-123"}))
+        self.assertEqual(j["ui"], {k: v for k, v in ui.items() if k != "vpnKeys"})
+        s = j["session"]
+        self.assertEqual((s["src_vendor"], s["tgt_vendor"], s["tgt_model_name"]), ("asa", "paloalto", "PA-1420"))
+        self.assertEqual(s["hits"], hits)
+        self.assertTrue(set(mp.values()) <= {a["name"] for a in s["msummary"]["addresses"]})
+        m = self.app.STATE["src_model"]
+        self.assertEqual(m["read_opts"]["extra_routes"][0]["dst"], "10.60.0.20/32")    # reader options come back
+        self.assertEqual(json.loads(self.ok("POST", "/api/rename/undo", {}))["map"], {b: a for a, b in mp.items()})
+        plain = self.ok("POST", "/api/project/save", {})                               # no password: this user only
+        self.assertTrue(plain.startswith(b"ARKPROJ1-"))
+        self.ok("POST", "/api/project/open", {"data": base64.b64encode(plain).decode()})
+
+    def test_review_round_app(self):
+        """Review fixes (2026-12-05): merge undo never takes back a rename; FortiGate to FortiGate capacity counts every
+        VDOM; old FortiOS headers ('5.02') load; project ui opts keep migration options only; a project that fails to
+        read keeps the loaded session; an empty output gets its own equivalence message."""
+        self.load("source", DC)
+        self.ok("POST", "/api/target-vendor", {"vendor": "fortigate"})
+        d = analyze.duplicates(self.app.STATE["src_model"])[0]
+        self.ok("POST", "/api/merge", {"sets": [{"kind": d["kind"], "keep": d["keep"], "remove": [n for n in d["names"] if n != d["keep"]]}]})
+        mp = json.loads(self.ok("POST", "/api/rename", {"kind": "address", "mode": "prefix", "a": "N_"}))["map"]
+        st, out = self.call("POST", "/api/merge/undo", {})
+        self.assertEqual(st, 400)
+        self.assertIn("rename", json.loads(out)["error"])
+        s = json.loads(self.ok("GET", "/api/session"))
+        self.assertEqual((s["last_op"], len(s["renames_done"])), ("rename", 1))         # nothing was undone
+        self.assertTrue(set(mp.values()) <= {a["name"] for a in self.app.STATE["src_model"]["addresses"]})
+        self.ok("POST", "/api/rename/undo", {})
+        self.assertEqual(json.loads(self.ok("POST", "/api/merge/undo", {}))["merged"], len(d["names"]) - 1)
+        # project: opts keep migration options only; a damaged project keeps the session
+        blob = self.ok("POST", "/api/project/save", {"ui": {"opts": {"iface_disabled": False, "x": "Typed-Secret-77"}}})
+        j = json.loads(self.ok("POST", "/api/project/open", {"data": base64.b64encode(blob).decode()}))
+        self.assertEqual(j["ui"], {"opts": {"iface_disabled": False}})
+        import project
+        bad = project.save({"ark": 1, "src": {"name": "x.conf", "raw": b"#config-version=FG100E-7.0.12-FW-build0523-230807:opmode=0:vdom=0\nconfig firewall policy\n    edit 1\n        set srcintf\n"}})
+        was = self.app.STATE["src_name"]
+        orig = self.app.migrate.read
+        self.app.migrate.read = lambda *a, **k: (_ for _ in ()).throw(ValueError("reader failed"))
+        try:
+            self.assertEqual(self.call("POST", "/api/project/open", {"data": base64.b64encode(bad).decode()})[0], 400)
+        finally:
+            self.app.migrate.read = orig
+        self.assertEqual((self.app.STATE["src_name"], self.app.STATE["src_vendor"]), (was, "asa"))   # session kept
+        # FortiGate to FortiGate: the capacity check counts every VDOM the engine copies
+        self.load("source", FIX("fortigate", "fgt72-hq-vdom.conf"))
+        self.load("target", self.V6)
+        vd = migrate.module("fortigate").vdoms(raw(FIX("fortigate", "fgt72-hq-vdom.conf")))
+        total = sum(len(migrate.read("fortigate", raw(FIX("fortigate", "fgt72-hq-vdom.conf")).decode(), "x", {"vdom": v})["rules"]) for v in vd)
+        rows = json.loads(self.ok("POST", "/api/capacity", {"model": "FGT60F"}))["rows"]
+        self.assertGreater(len(vd), 1)
+        self.assertEqual(next(r["count"] for r in rows if r["item"] == "policies"), total)
+        # FortiOS 5 / 7.04-style two-part versions in the first line
+        for f in (FIX("fortigate", "extra", "fwf60d-old-full.conf"), FIX("fortigate", "fgt74-vigil-demo.conf")):
+            self.assertEqual(self.load("source", f)["vendor"], "fortigate", f)
+        # an empty output: its own message, not "convert first"
+        self.load("source", FIX("asa", "extra", "batfish-acl-object.cfg"))
+        self.ok("POST", "/api/target-vendor", {"vendor": "paloalto"})
+        mig = json.loads(self.ok("POST", "/api/migrate", {"ifmap": {}, "opts": {}}))
+        if not (mig["files"] and mig["files"][0].get("preview")):
+            st, out = self.call("POST", "/api/equivalence", {})
+            self.assertEqual(st, 400)
+            self.assertIn("output is empty", json.loads(out)["error"])
+
+class ReviewRound(unittest.TestCase):
+    """Conversion fixes from the 2026-12-05 review (IPv6 / BGP / OSPF round)."""
+    V6 = FIX("fortigate", "extra", "ark-synthetic-ipv6-bgp-ospf.conf")
+    HW = FIX("huawei", "usg6000e-synthetic-ipv6-routing.cfg")
+
+    def conv(self, path, tgt, opts=None, text=None):
+        data = raw(path) if text is None else text.encode()
+        v = migrate.detect(data)
+        m = migrate.read(v, data if v in migrate.BYTES_IN else data.decode("utf-8", "replace"), os.path.basename(path))
+        ifm = migrate.default_ifmap(m, tgt, [], suggest=True)
+        return m, ifm, migrate.run(m, tgt, ifm, opts or {})
+
+    def led(self, out, kind, name):
+        return next(x for x in out["ledger"] if x["kind"] == kind and x["name"] == name)
+
+    def test_asa_dual_stack_nat_and_fqdn_family(self):
+        m, ifm, out = self.conv(self.V6, "asa")
+        s = out["files"][0]["content"]
+        self.assertIn("nat (inside,outside) after-auto source dynamic LAN4 interface\n", s)      # IPv4 part of rule 1
+        self.assertIn("IPv4 part only", self.led(out, "rule", "1")["reason"])
+        self.assertIn("deny ip object web6 object updates6 inactive", s)                          # FQDN is fqdn v4
+        r4 = self.led(out, "rule", "4")
+        self.assertEqual(r4["status"], "disabled")
+        self.assertIn("fqdn v4", r4["reason"])
+        self.assertTrue(any("Rule 4" in n["msg"] and "may now pass" in n["msg"] for n in out["notes"]))
+        self.assertTrue(any("other vendors: the IPv4 part at most" in n["msg"] for n in out["notes"]))
+        m, ifm, out = self.conv(self.V6, "sonicwall")
+        r4 = self.led(out, "rule", "4")
+        self.assertIn("FQDN updates6 is an IPv4 object", r4["reason"])
+        self.assertIn("may now pass", r4["reason"])
+
+    def test_loopbacks_mapped_by_default(self):
+        m = migrate.read("fortigate", raw(self.V6).decode(), "v6")
+        want = {"fortigate": "lo0", "paloalto": "loopback.1", "huawei": "LoopBack0", "asa": "Loopback0", "sophos": "", "sonicwall": ""}
+        for t, port in want.items():
+            self.assertEqual(migrate.default_ifmap(m, t, [], suggest=True)["lo0"]["port"], port, t)
+        for t in ("fortigate", "paloalto", "huawei", "asa"):
+            m, ifm, out = self.conv(self.V6, t)
+            s = out["files"][0]["content"]
+            self.assertIn("10.255.255.1", s, t)                                                    # the loopback is written
+            nb = [x for x in out["ledger"] if x["kind"] == "bgp" and x["name"] == "neighbor 10.255.255.2"]
+            self.assertTrue(all(x["status"] == "converted" for x in nb), (t, nb))
+        for t in ("sophos", "sonicwall"):
+            m, ifm, out = self.conv(self.V6, t)
+            self.assertIn("has no loopback interface", self.led(out, "interface", "lo0")["reason"])
+        q = migrate.equivalence(m, "paloalto", self.conv(self.V6, "paloalto")[2]["files"],
+                                migrate.default_ifmap(m, "paloalto", [], suggest=True), 2000)
+        self.assertEqual(q["differences"], [])                                                     # loopback: own zone
+
+    def test_filtered_redistribution_left_out(self):
+        hw = migrate.read("huawei", raw(self.HW), "hw")
+        self.assertEqual(hw["bgp"]["redistribute"], ["connected"])                             # route-policy STATIC-OUT
+        fgt = raw(self.V6).decode().replace('config redistribute "static"\n        set status enable',
+                                             'config redistribute "static"\n        set status enable\n        set route-map "RM-OUT"')
+        asa_txt = raw(FIX("asa", "asa920-synthetic-ipv6-routing.cfg")).decode().replace(" redistribute static subnets",
+                                                                                      " redistribute static subnets route-map RM")
+        for path, text, proto, src_v in ((self.V6, fgt, "bgp", "fortigate"), (FIX("asa", "asa920-synthetic-ipv6-routing.cfg"), asa_txt, "ospf", "asa")):
+            m = migrate.read(src_v, text, "x")
+            self.assertNotIn("static", m[proto]["redistribute"], src_v)
+            self.assertIn("static", m[proto]["lost"], src_v)
+        for t in ("fortigate", "asa", "paloalto", "sonicwall"):
+            m, ifm, out = self.conv(self.HW, t)
+            row = next(x for x in out["ledger"] if x["kind"] == "bgp" and x["name"] == "AS 65010")
+            self.assertEqual(row["status"], "partial", t)
+            self.assertIn("STATIC-OUT", row["reason"], t)
+        s = self.conv(self.HW, "asa")[2]["files"][0]["content"]
+        self.assertNotIn("redistribute static", s[s.index("router bgp"):s.index("router ospf")])   # BGP: never unfiltered
+
+    def test_ospf_area_type_and_bgp_without_neighbors(self):
+        for t, line in (("fortigate", "set type stub"), ("asa", " area 0.0.0.1 stub"), ("huawei", "  stub")):
+            m, ifm, out = self.conv(self.HW, t)
+            s = out["files"][0]["content"]
+            self.assertIn(line, s, t)
+            back = migrate.read(t, s if t != "huawei" else s.encode(), "back")
+            self.assertEqual([a.get("type") for a in back["ospf"]["areas"] if a["id"] == "0.0.0.1"], ["stub"], t)
+        m, ifm, out = self.conv(self.V6, "asa")                                   # passive-interface internal1
+        self.assertIn("no passive-interface for OSPFv2", " ".join(n["msg"] for n in out["notes"]))
+        hq = FIX("fortigate", "fgt72-hq-vdom.conf")
+        for t in ("asa", "huawei", "paloalto", "sophos", "sonicwall"):
+            m, ifm, out = self.conv(hq, t)
+            rows = [x for x in out["ledger"] if x["kind"] == "bgp" and x["name"] in ("AS 65000", "65000")]
+            self.assertTrue(rows and all(x["status"] == "partial" and "peers with nobody" in x["reason"] for x in rows), t)
+
+    def test_equivalence_asa_shutdown_and_interior_samples(self):
+        m, ifm, out = self.conv(self.V6, "asa")                                 # interfaces written shut down (default)
+        self.assertIn("\n shutdown\n", out["files"][0]["content"])
+        q = migrate.equivalence(m, "asa", out["files"], ifm, 2000)
+        self.assertEqual(q["differences"], [])
+        self.assertTrue(any("taken as up" in x for x in q["skipped"]))
+        import simulate                                                          # a /64 narrowed inside: still seen
+        a = model.empty("fortigate")
+        a["interfaces"] = [model.iface("p1", ip="10.0.0.1/24"), model.iface("p2", ip="10.1.0.1/24")]
+        a["addresses"] = [model.addr("n6", "subnet", "2001:db8::/64")]
+        a["rules"] = [model.rule(1, src_if=["p1"], dst_if=["p2"], dst=["n6"], action="accept")]
+        b = copy.deepcopy(a)
+        b["addresses"] = [model.addr("n6", "subnet", "2001:db8::/64"), model.addr("hole", "subnet", "2001:db8:0:0:7000::/66")]
+        b["rules"].insert(0, model.rule(0, src_if=["p1"], dst_if=["p2"], dst=["hole"], action="deny"))
+        self.assertTrue(simulate.equivalence(a, b, 500)["differences"])
 
 
 if __name__ == "__main__":

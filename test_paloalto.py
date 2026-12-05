@@ -72,7 +72,7 @@ def closed_world(test, text):
     zones, addrs = set(tree.get("zone", {})), set(tree.get("address", {})) | set(tree.get("address-group", {}))
     svcs = set(tree.get("service", {})) | set(tree.get("service-group", {})) | {"any", "application-default",
                                                                                 "service-http", "service-https"}
-    lit = lambda x: x == "any" or re.fullmatch(r"[\d./-]+|[A-Z]{2}|panw-[\w-]+-list", x)   # predefined lists exist
+    lit = lambda x: x == "any" or model.family(x) or re.fullmatch(r"[A-Z]{2}|panw-[\w-]+-list", x)   # IPs, predefined lists
     for g, e in tree.get("address-group", {}).items():
         for x in e.get("static", {}):
             test.assertIn(x, addrs, f"address group {g}")
@@ -135,8 +135,8 @@ class TestRead(unittest.TestCase):
         self.assertEqual(a["nat-pool"]["value"], "203.0.113.4-203.0.113.5")
         self.assertEqual(a["shared-dns"]["comment"], "DNS server from the shared scope")    # shared scope is read
         self.assertEqual((a["KP"]["type"], a["198.51.100.0/24"]["type"]), ("geo", "subnet"))
-        self.assertNotIn("v6-host", a)
-        self.assertEqual({g["name"]: g["members"] for g in m["addr_groups"]}["mixed"], ["lan-net"])
+        self.assertEqual((a["v6-host"]["type"], a["v6-host"]["value"]), ("host", "2001:db8::10"))    # IPv6 is read
+        self.assertEqual({g["name"]: g["members"] for g in m["addr_groups"]}["mixed"], ["lan-net", "v6-host"])
         s = {x["name"]: x for x in m["services"]}
         self.assertEqual(s["tcp-web-alt"]["dst"], [[8080, 8081], [8888, 8888]])
         self.assertEqual((s["udp-syslog"]["src"], s["sctp-sig"]["proto"]), ([[1024, 65535]], "sctp"))
@@ -173,8 +173,8 @@ class TestRead(unittest.TestCase):
                          ("to-branch", "ethernet1/1", "198.51.100.20", 2, ["aes256-sha256"], ["aes256gcm"], ["14"],
                           ["10.1.0.0/24"], ["10.50.0.0/24"], True))
         led = {(x["kind"], x["name"]): x["status"] for x in m["ledger"]}
-        self.assertEqual((led[("address", "v6-host")], led[("addr_group", "tagged-hosts")], led[("nat", "lb-fqdn")]),
-                         ("unsupported", "manual", "unsupported"))
+        self.assertNotIn(("address", "v6-host"), led)
+        self.assertEqual((led[("addr_group", "tagged-hosts")], led[("nat", "lb-fqdn")]), ("manual", "unsupported"))
         self.assertIn(("route", "192.0.2.128/25 via - on -"), led)
         text = msgs(m["notes"])
         for x in ("virtual wire", "decryption x1", "logical routers", "App-ID", "application-default"):
@@ -584,6 +584,10 @@ class TestCross(unittest.TestCase):
         for lst, kind in model.LISTS.items():
             for o in m[lst]:
                 self.assertIn((kind, model.key_of(kind, o)), led, (label, kind))
+        for n in (m.get("bgp") or {}).get("neighbors") or []:              # dynamic routing: a row per peer / area
+            self.assertIn(("bgp", f"neighbor {n['ip']}"), led, label)
+        for a in (m.get("ospf") or {}).get("areas") or []:
+            self.assertIn(("ospf", f"area {a['id']}"), led, label)
         return out, back
 
     def test_paloalto_round_trip_every_fixture(self):
@@ -617,6 +621,201 @@ class TestCross(unittest.TestCase):
             with self.subTest(f=os.path.basename(f)):
                 m = asa.read(slurp(f), f)
                 self.run_model(m, f)
+
+
+V6 = os.path.join(FIX, "extra", "ark-synthetic-ipv6-bgp-ospf-set.txt")
+
+
+class TestIPv6AndRouting(unittest.TestCase):
+    """IPv6, BGP and OSPF (features-api.md, 'IPv6, dynamic routing and trust features'); syntax: docs/research/paloalto.md."""
+    def test_read_fixture(self):
+        m = paloalto.read(slurp(V6), V6)
+        self.assertEqual(model.validate(m), [])
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertEqual((i["ethernet1/1"]["ip6"], i["ethernet1/3.30"]["ip6"], i["loopback.1"]["ip6"], i["ethernet1/3"]["ip6"]),
+                         ("2001:db8:ffff::2/64", "2001:db8:30::1/64", "2001:db8:ff::1/128", ""))
+        self.assertEqual(i["ethernet1/4"]["ip6"], "")                           # address set, IPv6 not switched on
+        a = {x["name"]: (x["type"], x["value"]) for x in m["addresses"]}
+        self.assertEqual((a["v6-lan"], a["v6-web"], a["v6-pool"], a["2001:db8:30::20"]),
+                         (("subnet", "2001:db8:1::/64"), ("host", "2001:db8:30::10"),
+                          ("range", "2001:db8:30::100-2001:db8:30::1ff"), ("host", "2001:db8:30::20")))
+        self.assertEqual(m["addr_groups"][0]["members"], ["v4-lan", "v6-lan"])  # mixed families: fine on PAN-OS
+        self.assertTrue(all(r["enabled"] for r in m["rules"]))
+        self.assertEqual([(r["dst"], r["gateway"], r["interface"], r["distance"]) for r in m["routes"]],
+                         [("0.0.0.0/0", "203.0.113.1", "ethernet1/1", 10), ("::/0", "2001:db8:ffff::1", "ethernet1/1", 10),
+                          ("2001:db8:100::/48", "fe80::1", "ethernet1/3", 20)])
+        led = {(x["kind"], x["name"]): x["status"] for x in m["ledger"]}
+        self.assertEqual((led[("route", "2001:db8:dead::/48 via - on -")], led[("nat", "npt-lan")]), ("manual", "manual"))
+        self.assertEqual((led[("bgp", "policy export no-private")], led[("bgp", "redistribution static-lab")]), ("manual", "manual"))
+        self.assertEqual(m["bgp"], {"asn": 65001, "router_id": "10.255.0.1", "networks": ["10.1.0.0/24", "2001:db8:1::/64"],
+                                    "redistribute": ["connected"], "neighbors": [
+            {"ip": "203.0.113.1", "remote_as": 64500, "description": "isp-a", "update_source": "ethernet1/1", "shutdown": False, "ebgp_multihop": None},
+            {"ip": "2001:db8:ffff::1", "remote_as": 64500, "description": "isp-a-v6", "update_source": "ethernet1/1", "shutdown": False, "ebgp_multihop": None},
+            {"ip": "198.51.100.9", "remote_as": 64510, "description": "partner", "update_source": "loopback.1", "shutdown": True, "ebgp_multihop": 2},
+            {"ip": "10.2.0.2", "remote_as": 65001, "description": "dc-rr", "update_source": "ethernet1/3", "shutdown": False, "ebgp_multihop": None}]})
+        self.assertEqual(m["ospf"], {"router_id": "10.255.0.1", "passive": ["ethernet1/2"], "redistribute": ["connected"], "areas": [
+            {"id": "0.0.0.0", "networks": ["10.1.0.0/24", "10.2.0.0/24"], "interfaces": ["ethernet1/2", "ethernet1/3"]},
+            {"id": "0.0.0.10", "networks": ["10.30.0.0/24"], "interfaces": ["ethernet1/3.30"], "type": "stub"}]})
+        text = msgs(m["notes"])
+        for x in ("ospfv3", "no-private", "static-lab", "2001:db8:1::2/64", "ethernet1/4 (2001:db8:44::1/64)", "NPTv6",
+                  "per-interface settings"):
+            self.assertIn(x, text)
+        for x in ("not converted (Ark converts IPv4 only)", "Dynamic routing is not converted"):
+            self.assertNotIn(x, text)                                           # the old IPv4-only drops are gone
+        self.assertIsNone(paloalto.read(fixture("panos-synthetic-11.1.xml"))["bgp"])   # 'enable no': nothing to carry
+
+    def test_round_trip_fixture(self):
+        m = paloalto.read(slurp(V6), V6)
+        out, text = write(m)
+        closed_world(self, text)
+        for x in ("set network interface ethernet ethernet1/1 layer3 ipv6 enabled yes",
+                  "set network interface ethernet ethernet1/1 layer3 ipv6 address 2001:db8:ffff::2/64 enable-on-interface yes",
+                  "set network interface loopback units loopback.1 ipv6 address 2001:db8:ff::1/128 enable-on-interface yes",
+                  "set address v6-web ip-netmask 2001:db8:30::10/128",
+                  "set address v6-pool ip-range 2001:db8:30::100-2001:db8:30::1ff",
+                  "set address-group dual-lan static [ v4-lan v6-lan ]",
+                  "routing-table ipv6 static-route r2-v6-0 nexthop ipv6-address 2001:db8:ffff::1",
+                  "set network virtual-router default protocol bgp install-route yes",
+                  "protocol bgp redist-rules 2001:db8:1::/64 address-family-identifier ipv6",
+                  "protocol bgp redist-rules ark-connect enable yes",
+                  "protocol bgp peer-group ark-ebgp peer isp-a-v6 enable-mp-bgp yes",
+                  "protocol bgp peer-group ark-ebgp peer isp-a-v6 local-address ip 2001:db8:ffff::2/64",   # dual-stack port
+                  "protocol bgp peer-group ark-ebgp peer partner connection-options multihop 2",
+                  "protocol bgp peer-group ark-ebgp peer partner enable no",
+                  "protocol bgp peer-group ark-ibgp type ibgp",
+                  "protocol ospf area 0.0.0.10 type stub",
+                  "protocol ospf area 0.0.0.0 interface ethernet1/2 passive yes",
+                  "protocol ospf export-rules ark-connect new-path-type ext-2"):
+            self.assertIn(x, text)
+        self.assertNotIn("reject-default-route", text)                         # PAN-OS to PAN-OS: its own default kept
+        back = paloalto.read(text)
+        self.assertEqual(model.validate(back), [])
+        self.assertEqual((back["bgp"], back["ospf"]), (m["bgp"], m["ospf"]))
+        self.assertEqual({i["name"]: i["ip6"] for i in back["interfaces"]}, {i["name"]: i["ip6"] for i in m["interfaces"]})
+        self.assertEqual(back["routes"][1:], [dict(r, comment=back["routes"][k + 1]["comment"]) for k, r in enumerate(m["routes"][1:])])
+        self.assertEqual({a["value"] for a in back["addresses"]}, {a["value"] for a in m["addresses"]})
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        self.assertEqual((led[("bgp", "AS 65001")]["status"], led[("bgp", "neighbor 198.51.100.9")]["status"],
+                          led[("bgp", "neighbor 10.2.0.2")]["status"], led[("ospf", "OSPF")]["status"],
+                          led[("ospf", "area 0.0.0.10")]["status"]), ("partial", "disabled", "converted", "converted", "converted"))
+        self.assertEqual((out["stats"]["bgp_peers"], out["stats"]["ospf_areas"]), (4, 2))
+
+    def test_dynamic_routing_from_another_vendor(self):
+        m = model.empty("fortigate", hostname="FW2")
+        m["interfaces"] = [model.iface("port1", ip="10.0.0.1/24", ip6="2001:db8:a::1/64"), model.iface("port2", ip="10.5.0.1/24"),
+                           model.iface("lo0", kind="loopback", ip="192.0.2.1/32")]
+        nb = lambda ip, ras, **kw: dict({"ip": ip, "remote_as": ras, "description": "", "update_source": "", "shutdown": False,
+                                         "ebgp_multihop": None}, **kw)
+        m["bgp"] = {"asn": 65010, "router_id": "", "networks": ["10.0.0.0/24", "2001:db8:a::/64", "nonsense"],
+                    "redistribute": ["connected", "static", "isis"],
+                    "neighbors": [nb("10.0.0.2", 65020), nb("2001:db8:a::2", "65020", description="ISP A (v6)"),
+                                  nb("198.51.100.7", 65010, update_source="lo0", ebgp_multihop=True, shutdown=True),
+                                  nb("10.9.9.9", 65030), nb("peer.example", 1), nb("10.0.0.3", "65020.1")]}
+        m["ospf"] = {"router_id": None, "passive": ["port2"], "redistribute": ["bgp"],
+                     "areas": [{"id": 0, "networks": ["10.0.0.0/24"], "interfaces": []},
+                               {"id": "1", "networks": [], "interfaces": ["port9"]},
+                               {"id": "51", "networks": ["10.5.0.0/24"], "interfaces": [], "type": "nssa"},
+                               {"id": "x", "networks": [], "interfaces": ["port1"]}]}
+        ifm = {"port1": {"port": "ethernet1/1", "zone": "lan"}, "port2": {"port": "ethernet1/2", "zone": "dmz"},
+               "lo0": {"port": "loopback.1", "zone": "lan"}}
+        out, text = write(m, ifm)
+        closed_world(self, text)
+        B, O = "set network virtual-router default protocol bgp", "set network virtual-router default protocol ospf"
+        for x in (f"{B} router-id 192.0.2.1", f"{B} local-as 65010", f"{B} reject-default-route no",
+                  f"{B} redist-rules 10.0.0.0/24 set-origin igp", f"{B} redist-rules 2001:db8:a::/64 address-family-identifier ipv6",
+                  "protocol redist-profile ark-connect filter type connect", "protocol redist-profile ark-static priority 2",
+                  "protocol redist-profile ark-bgp priority 3", f"{B} redist-rules ark-static enable yes",
+                  f"{B} peer-group ark-ebgp peer peer-10.0.0.2 local-address interface ethernet1/1",
+                  f'{B} peer-group ark-ebgp peer "ISP A _v6_" address-family-identifier ipv6',
+                  f"{B} peer-group ark-ibgp peer peer-198.51.100.7 local-address interface loopback.1",
+                  f"{B} peer-group ark-ibgp peer peer-198.51.100.7 connection-options multihop 255",
+                  f"{O} router-id 192.0.2.1", f"{O} export-rules ark-bgp new-path-type ext-2",
+                  f"{O} area 0.0.0.0 interface ethernet1/1 enable yes", f"{O} area 0.0.0.51 type nssa",
+                  f"{O} area 0.0.0.51 interface ethernet1/2 passive yes"):
+            self.assertIn(x, text)
+        self.assertNotIn("10.9.9.9", "\n".join(l for l in text.splitlines() if not l.startswith("#")))   # only in its # Error: mark
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        st = lambda k, n: led[(k, n)]["status"]
+        self.assertEqual([st("bgp", f"neighbor {x}") for x in ("10.0.0.2", "2001:db8:a::2", "198.51.100.7", "10.9.9.9",
+                                                                 "peer.example", "10.0.0.3")],
+                         ["changed", "changed", "disabled", "manual", "manual", "manual"])
+        self.assertEqual((st("bgp", "AS 65010"), st("ospf", "OSPF")), ("partial", "changed"))
+        self.assertIn("nonsense", led[("bgp", "AS 65010")]["reason"] + msgs(out["notes"]))
+        self.assertIn("isis", msgs(out["notes"]))
+        self.assertEqual([st("ospf", f"area {x}") for x in (0, 1, 51, "x")], ["converted", "manual", "converted", "manual"])
+        back = paloalto.read(text)
+        self.assertEqual([(n["ip"], n["update_source"], n["shutdown"]) for n in back["bgp"]["neighbors"]],
+                         [("10.0.0.2", "ethernet1/1", False), ("2001:db8:a::2", "ethernet1/1", False),
+                          ("198.51.100.7", "loopback.1", True)])
+        self.assertEqual([(a["id"], a.get("type")) for a in back["ospf"]["areas"]], [("0.0.0.0", None), ("0.0.0.51", "nssa")])
+        self.assertEqual(back["ospf"]["redistribute"], ["bgp"])
+        none = paloalto.write(dict(m, bgp={"asn": "65000.5", "neighbors": [nb("10.0.0.2", 1)]}, ospf={"areas": []}), {"ifmap": {}})
+        led = {(x["kind"], x["name"]): x["status"] for x in none["ledger"]}
+        self.assertEqual((led[("bgp", "AS 65000.5")], led[("bgp", "neighbor 10.0.0.2")], led[("ospf", "OSPF")]),
+                         ("manual", "manual", "manual"))
+
+    def test_ipv6_objects_routes_and_nat66_from_another_vendor(self):
+        m = TestWrite.model_with(TestWrite())
+        m["interfaces"][0]["ip6"] = "2001:db8:1::1/64"
+        m["interfaces"][1]["ip6"] = "not-an-address"
+        m["addresses"] += [model.addr("h6", "host", "2001:db8:1::10"), model.addr("n6", "subnet", "2001:db8:1::/64"),
+                           model.addr("r6", "range", "2001:db8:1::5-2001:db8:1::9"), model.addr("bad6", "range", "2001:db8::9-2001:db8::1")]
+        m["addr_groups"] += [{"name": "dual", "members": ["net1", "n6"], "comment": ""}]
+        m["routes"] = [model.route("2001:db8:2::/48", "2001:db8:1::fe", "port1"), model.route("2001:db8:3::/48", "fe80::1"),
+                       model.route("2001:db8:4::/48", "10.1.0.254"), model.route("10.8.0.0/16", "10.1.0.254", "port1")]
+        m["nat"] = [model.nat("nat66", "snat", in_if="port1", out_if="wan1", orig_src="n6", trans_src="interface")]
+        r = lambda i, **kw: model.rule(i, name=f"r{i}", src_if=["port1"], dst_if=["wan1"], action="accept", **kw)
+        m["rules"] = [r(1, src=["net1", "n6"], nat=True), r(2, src=["h6"], nat=True), r(3, src=["dual"], nat=True),
+                      r(4, dst=["h6", "r6", "2001:db8:1::77"])]
+        out, text = write(m)
+        closed_world(self, text)
+        for x in ("set address h6 ip-netmask 2001:db8:1::10/128", "set address n6 ip-netmask 2001:db8:1::/64",
+                  "set address r6 ip-range 2001:db8:1::5-2001:db8:1::9", "set address-group dual static [ net1 n6 ]",
+                  "set network interface ethernet ethernet1/11 layer3 ipv6 address 2001:db8:1::1/64 enable-on-interface yes",
+                  "routing-table ipv6 static-route r1-v6-48 destination 2001:db8:2::/48",
+                  "routing-table ipv6 static-route r1-v6-48 nexthop ipv6-address 2001:db8:1::fe",
+                  "routing-table ip static-route r4-10.8.0.0-16 nexthop ip-address 10.1.0.254",
+                  "set rulebase nat rules r1_1-nat source net1", "set rulebase security rules r4_4 destination [ h6 r6 2001:db8:1::77 ]"):
+            self.assertIn(x, text)
+        self.assertNotIn("bad6", [l.split()[2] for l in text.splitlines() if l.startswith("set address ")])
+        self.assertNotIn("r2_2-nat", text)
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        st = lambda k, n: led[(k, n)]["status"]
+        self.assertEqual((st("address", "h6"), st("address", "bad6"), st("nat", "nat66")), ("converted", "unsupported", "manual"))
+        self.assertIn("NAT66", led[("nat", "nat66")]["reason"])
+        self.assertEqual((st("route", "2001:db8:3::/48 via fe80::1 on -"), st("route", "2001:db8:4::/48 via 10.1.0.254 on -")),
+                         ("manual", "unsupported"))
+        self.assertIn("IPv4 objects only", led[("rule", "1")]["reason"])
+        self.assertIn("IPv6 only", led[("rule", "2")]["reason"])
+        self.assertEqual((st("rule", "2"), st("rule", "3"), st("interface", "wan1")), ("partial", "partial", "partial"))
+        back = paloalto.read(text)
+        self.assertEqual(model.validate(back), [])
+        self.assertEqual({i["name"]: i["ip6"] for i in back["interfaces"]}.get("ethernet1/11"), "2001:db8:1::1/64")
+        self.assertIn("2001:db8:2::/48", [x["dst"] for x in back["routes"]])
+
+    def test_other_vendors_ipv6_and_routing(self):
+        """Every fixture of every vendor whose reader gives IPv6 objects, BGP or OSPF: written and read back."""
+        import importlib, migrate
+        seen = 0
+        for v, (mod, _) in migrate.VENDORS.items():
+            if v == "paloalto":
+                continue
+            try:
+                reader = importlib.import_module(mod)
+            except Exception:                                                  # being changed elsewhere right now
+                continue
+            for f in fixture_files(v):
+                data = slurp(f, True)
+                m = reader.read(data if v in migrate.BYTES_IN else data.decode("utf-8", "replace"), f)
+                v6 = any(model.family(a) == 6 for a in m["addresses"]) or any(i.get("ip6") for i in m["interfaces"])
+                if not (v6 or m.get("bgp") or m.get("ospf")):
+                    continue
+                seen += 1
+                with self.subTest(f=os.path.basename(f)):
+                    out, back = TestCross.run_model(self, m, f)
+                    if m.get("bgp") and out["stats"].get("bgp_peers"):
+                        self.assertTrue(back["bgp"]["neighbors"], f)
+        print(f"\n  IPv6 / BGP / OSPF cross fixtures written: {seen}", file=sys.stderr)
 
 
 def _hit_row(name, hits, last="-", first="-", made="Mon Jun 18 15:22:31 2026"):

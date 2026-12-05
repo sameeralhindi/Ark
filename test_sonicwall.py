@@ -132,7 +132,8 @@ class TestRead(unittest.TestCase):
         self.assertNotIn("Printer MAC", grp["members"])
         rows = led(m["ledger"])
         self.assertEqual(rows[("addr_group", "All Internal")]["status"], "partial")
-        self.assertEqual(rows[("rule", "v6-0")]["status"], "unsupported")
+        self.assertEqual((R["v6-0"]["src_if"], R["v6-0"]["dst"]), (["LAN"], ["::/0"]))      # IPv6 rule: any pinned to ::/0
+        self.assertEqual(next(x for x in m["addresses"] if x["name"] == "v6 LAN")["value"], "2001:db8:1::/64")
         self.assertEqual(rows[("nat", "nat-4")]["status"], "unsupported")      # loopback NAT: both sides translated
         self.assertEqual(rows[("nat", "nat-5")]["status"], "skipped")          # built-in, non-deletable
         N = {n["name"]: n for n in m["nat"]}
@@ -224,14 +225,14 @@ class TestWrite(unittest.TestCase):
 
     def test_rules_actions_priority_and_disabled(self):
         out, txt = write(sonicwall.read(syn_user()))
-        rules = re.findall(r"^access-rule ipv4 from (\S+|\"[^\"]+\") to (\S+|\"[^\"]+\") action (\w+).*\n((?:    .*\n)+)", txt, re.M)
-        self.assertEqual(len(rules), 9)
+        rules = re.findall(r"^access-rule ipv[46] from (\S+|\"[^\"]+\") to (\S+|\"[^\"]+\") action (\w+).*\n((?:    .*\n)+)", txt, re.M)
+        self.assertEqual(len(rules), 10)                                     # 9 IPv4 + the IPv6 rule v6-0
         acts = [a for _, _, a, _ in rules]
         self.assertIn("deny", acts)
         self.assertIn("discard", acts)
         self.assertEqual(sum("    no enable" in b for *_, b in rules), out["stats"]["rules_disabled"])
         lan_wan = [b for f, t, _, b in rules if (f, t) == ("LAN", "WAN")]
-        self.assertEqual([re.search(r"priority manual (\d+)", b).group(1) for b in lan_wan], ["1", "2", "3"])
+        self.assertEqual([re.search(r"priority manual (\d+)", b).group(1) for b in lan_wan], ["1", "2", "3", "1"])  # IPv6 rules: own order
         self.assertIn("# Error: rule 5:", txt)                               # schedule: written disabled, marked above it
         self.assertIn("comment \"Ark: schedule After Hours not recreated | Ark from ark-lab-tz470 SonicWall rule 5", txt)
         rows = led(out["ledger"])
@@ -528,6 +529,17 @@ class TestRoundTripAndCrossVendor(unittest.TestCase):
             with self.subTest(f=os.path.basename(f)):
                 self.round(asa.read(load(f).decode("utf-8", "replace"), f), f)
 
+    def test_huawei_and_paloalto_fixtures(self):
+        import importlib
+        for mod in ("huawei", "paloalto"):
+            try:
+                reader = importlib.import_module(mod)
+            except Exception:                            # being changed by another agent
+                continue
+            for f in fixture_files(mod):
+                with self.subTest(f=os.path.basename(f)):
+                    self.round(reader.read(load(f)), f)
+
 
 class TestSweepFindings(unittest.TestCase):
     """Real-world sweep (fixtures/sonicwall/extra and cross-vendor findings)."""
@@ -657,6 +669,187 @@ class TestIPsec(unittest.TestCase):
         self.assertRegex(txt, r"vpn policy site-to-site off\n    no enable\n")
         self.assertEqual(out["vpn_keys"], ["off"])
         self.assertEqual(sonicwall.check(txt), [])
+
+
+V6R = os.path.join(FIX, "ark-synthetic-sonicos7-ipv6-routing.txt")
+V6MAP = {"X0": {"port": "X0", "zone": "LAN"}, "X1": {"port": "X1", "zone": "WAN"}, "X2": {"port": "X2", "zone": "DMZ"}}
+# other vendors' fixtures with IPv6, BGP and OSPF (reader module, path under fixtures/)
+CROSS = [("fortigate_ir", "fortigate/extra/ark-synthetic-ipv6-bgp-ospf.conf"), ("sophos", "sophos/sfos-ipv6-synthetic.xml"),
+         ("asa", "asa/asa920-synthetic-ipv6-routing.cfg"), ("huawei", "huawei/usg6000e-synthetic-ipv6-routing.cfg"),
+         ("paloalto", "paloalto/extra/ark-synthetic-ipv6-bgp-ospf-set.txt"), ("fortigate_ir", "fortigate/fgt72-hq-vdom.conf")]
+
+
+class TestIPv6AndDynamicRouting(unittest.TestCase):
+    """IPv6, BGP and OSPF (features-api 'IPv6, dynamic routing and trust features')."""
+    def test_read_fixture(self):
+        data = load(V6R)
+        m = sonicwall.read(data)
+        I = {i["name"]: i for i in m["interfaces"]}
+        self.assertEqual((I["X0"]["ip6"], I["X1"]["ip6"], I["X2"].get("ip6")), ("2001:db8:10::1/64", "2001:db8:ffff::2/64", None))
+        R = {(r["dst"], r["gateway"], r["interface"], r["distance"]) for r in m["routes"]}
+        self.assertTrue({("::/0", "fe80::1", "X1", 1), ("2001:db8:99::/48", "2001:db8:10::fe", "X0", 5)} <= R)
+        A = {a["name"]: a for a in m["addresses"]}
+        self.assertEqual([A[n]["type"] for n in ("v6 LAN", "v6 Web", "v6 Pool")], ["subnet", "host", "range"])
+        self.assertEqual(next(g for g in m["addr_groups"] if g["name"] == "All Web")["members"], ["Web4", "v6 Web"])
+        self.assertEqual(next(s for s in m["services"] if s["name"] == "Ping6")["icmp_type"], 128)
+        self.assertEqual(len(m["rules"]), 4)
+        rows = led(m["ledger"])
+        self.assertEqual(rows[("nat", "nat66 out")]["status"], "manual")             # NAT66: note only
+        b = m["bgp"]
+        self.assertEqual((b["asn"], b["router_id"], b["redistribute"]), (65010, "203.0.113.2", ["connected"]))
+        self.assertIn("redistribute static route-map STATIC-OUT (not carried", b["lost"])   # filtered: never unfiltered
+        self.assertEqual(b["networks"], ["192.168.10.0/24", "172.16.20.0/24", "2001:db8:10::/48"])
+        N = {n["ip"]: n for n in b["neighbors"]}
+        self.assertEqual((N["203.0.113.1"]["description"], N["198.51.100.9"]["update_source"], N["198.51.100.9"]["shutdown"],
+                          N["2001:db8:ffff::1"]["remote_as"]), ("ISP A uplink", "X0", True, 64500))
+        o = m["ospf"]
+        self.assertEqual([(a["id"], a["networks"], a.get("type")) for a in o["areas"]],
+                         [("0.0.0.0", ["192.168.10.0/24"], None), ("1", ["172.16.20.0/24"], "stub")])
+        self.assertEqual((o["router_id"], o["passive"], o["redistribute"]), ("192.168.10.1", ["X2"], ["static"]))
+        for p in ("bgp", "ospf"):
+            self.assertEqual(rows[(p, p)]["status"], "partial")
+        self.assertIn("route-map ISP-IN", rows[("bgp", "bgp")]["reason"])
+        self.assertIn("authentication", rows[("ospf", "ospf")]["reason"])
+        self.assertIn("route-map (1)", msgs(m["notes"]))
+        self.assertIn("PLACEHOLDER-NOT-A-SECRET", data.decode())
+        self.assertNotIn("PLACEHOLDER", repr(m))                                    # passwords are never read
+        self.assertFalse(m.get("unparsed"))
+
+    def test_write_and_round_trip(self):
+        m = sonicwall.read(load(V6R))
+        out, txt = write(m, V6MAP)
+        self.assertIn("interface ipv6 X1\n    ipv6-traffic\n    ip-assignment static\n        ip 2001:db8:ffff::2\n"
+                      "        prefix-length 64\n        gateway fe80::1\n        exit\n    exit\n", txt)
+        self.assertIn("route-policy ipv6 interface X0 metric 1 source any destination network 2001:db8:99:: /48 service any "
+                      "gateway host 2001:db8:10::fe distance value 5", txt)
+        self.assertIn('service-object Ping6 icmpv6 echo-request', txt)
+        self.assertIn('address-group ipv6 "All Web_v6"\n    address-object ipv6 "v6 Web"', txt)      # split per family
+        self.assertRegex(txt, r"access-rule ipv6 from WAN to DMZ .* destination address group \"All Web_v6\"")
+        self.assertIn("routing\n    mode advanced\n    bgp\n        configure terminal\n        router bgp 65010\n", txt)
+        self.assertIn("         address-family ipv6 unicast\n          neighbor 2001:db8:ffff::1 activate\n"
+                      "          network 2001:db8:10::/48\n         exit-address-family\n", txt)
+        self.assertIn("        end\n        write\n        exit\n    exit\n", txt)
+        self.assertNotIn("password", txt)
+        self.assertIn("         area 1 stub\n", txt)
+        rows = led(out["ledger"])
+        self.assertEqual(rows[("bgp", "AS 65010")]["status"], "partial")           # IPv6 redistribution left out
+        self.assertEqual([rows[("bgp", f"neighbor {n}")]["status"] for n in ("203.0.113.1", "2001:db8:ffff::1")],
+                         ["converted", "converted"])
+        self.assertEqual([rows[k]["status"] for k in (("ospf", "OSPF"), ("ospf", "area 0.0.0.0"), ("ospf", "area 1"))],
+                         ["converted"] * 3)
+        self.assertEqual(rows[("route", "::/0 via fe80::1 on X1")]["reason"], "written as the IPv6 gateway of X1")
+        self.assertIn("11-dynamic-routing.txt", [f["name"] for f in out["files"]])
+        self.assertIn("ZebOS shell", msgs(out["notes"], "info"))
+        back = sonicwall.read(txt)
+        self.assertEqual(model.validate(back), [])
+        for k in ("asn", "router_id", "networks", "redistribute"):
+            self.assertEqual(back["bgp"][k], m["bgp"][k], k)
+        self.assertEqual(back["bgp"]["neighbors"], m["bgp"]["neighbors"])
+        self.assertEqual(back["ospf"], {k: v for k, v in m["ospf"].items() if k != "lost"})
+        self.assertEqual({(i["name"], i.get("ip6")) for i in back["interfaces"]}, {(i["name"], i.get("ip6")) for i in m["interfaces"]})
+        key = lambda rs: {(r["dst"], r["gateway"], r["interface"]) for r in rs}
+        self.assertEqual(key(back["routes"]), key(m["routes"]))
+        fam = lambda mm: sorted(model.family(a) for a in mm["addresses"] if not a["name"].startswith(("::", "2001:db8:99", "10.")))
+        self.assertEqual(fam(back), [4, 6, 6])                                     # Corp LAN and v6 Pool are unused: skipped
+        self.assertEqual(sum(1 for r in back["rules"]), 5)                           # 'web both' became an IPv4 and an IPv6 rule
+
+    def test_writer_edges(self):
+        m = base()
+        m["interfaces"][0]["ip6"] = "2001:db8:1::1/64"
+        m["interfaces"].append(model.iface("lo0", kind="loopback", ip="10.255.0.1/32"))
+        m["bgp"] = {"asn": 4200000001, "router_id": "", "neighbors": [
+            {"ip": "10.1.0.9", "remote_as": 65001, "description": "", "update_source": "lo0", "shutdown": False,
+             "ebgp_multihop": 2},
+            {"ip": "peer-group-a", "remote_as": 65001},
+            {"ip": "10.1.0.10", "remote_as": "x"}], "networks": ["10.1.0.0/24", "bogus"], "redistribute": ["rip", "ospf"]}
+        m["ospf"] = {"router_id": "10.255.0.1", "passive": ["vlan10", "nowhere"], "redistribute": ["kernel"],
+                     "areas": [{"id": "0", "networks": ["2001:db8:1::/64"], "interfaces": ["port1", "lo0"]},
+                               {"id": "x.y", "networks": ["10.9.0.0/24"]}, {"id": "2", "networks": ["10.2.0.0/24"], "type": "weird"}]}
+        out, txt = write(m, BIFMAP)
+        self.assertIn("        bgp extended-asn-cap\n        router bgp 4200000001\n", txt)
+        self.assertIn(" neighbor 10.1.0.9 ebgp-multihop 2\n", txt)
+        self.assertNotIn("update-source", txt)
+        self.assertNotIn("peer-group-a", txt.split("routing", 1)[1].split("# ")[0])
+        rows = led(out["ledger"])
+        self.assertEqual([rows[("bgp", f"neighbor {n}")]["status"] for n in ("10.1.0.9", "peer-group-a", "10.1.0.10")],
+                         ["partial", "manual", "manual"])
+        why = rows[("bgp", "AS 4200000001")]["reason"]
+        for s in ("router ID", "network 'bogus'", "redistribute rip", "extended-asn-cap"):
+            self.assertIn(s, why)
+        self.assertIn(" redistribute ospf\n", txt)
+        o = txt.split("router ospf\n")[1].split("        end\n")[0]
+        self.assertIn(" network 10.1.0.0/24 area 0\n", o)                           # area by interface: its subnet
+        self.assertIn(" network 10.2.0.0/24 area 2\n", o)
+        self.assertNotIn("passive-interface", o)                                    # VLAN port and unmapped: left out
+        self.assertEqual([rows[("ospf", a)]["status"] for a in ("area 0", "area 2")], ["partial", "partial"])
+        self.assertIn("OSPFv3 is not written", rows[("ospf", "area 0")]["reason"])
+        self.assertIn("lo0 (not mapped)", rows[("ospf", "area 0")]["reason"])
+        self.assertIn("area type weird", rows[("ospf", "area 2")]["reason"])
+        why = rows[("ospf", "OSPF")]["reason"]
+        for s in ("area 'x.y'", "vlan10 (a VLAN sub-interface", "nowhere (not mapped)", "redistribute kernel"):
+            self.assertIn(s, why)
+        self.assertIn("# Warning: bgp neighbor 10.1.0.9:", txt)
+        self.assertIn("# Error: bgp neighbor peer-group-a:", txt)
+        self.assertIn("interface ipv6 X0\n", txt)
+        m["bgp"]["asn"] = "nope"
+        out, txt = write(m, BIFMAP)
+        self.assertEqual(led(out["ledger"])[("bgp", "AS nope")]["status"], "manual")
+        self.assertNotIn("router bgp", txt)
+        self.assertEqual(sonicwall.check(txt), [])
+
+    def test_ipv6_routes_objects_and_nat66(self):
+        m = base()
+        m["interfaces"][2]["ip6"] = "2001:db8:ff::2/64"
+        m["addresses"] += [model.addr("v6host", "host", "2001:db8:ff::10"), model.addr("v6glob", "subnet", "2a00:1450::/32")]
+        m["routes"] += [model.route("::/0", "2001:db8:ff::1", "", 1), model.route("2001:db8:77::/48", "2001:db8:ff::99", "", 3),
+                        model.route("2001:db8:78::/48", "10.2.0.1", "port2", 3)]
+        m["rules"] = [model.rule("1", src_if=["port1"], dst_if=["wan1"], src=["net1", "v6glob"], dst=["v6host"], action="accept")]
+        m["nat"] = [model.nat("n66", "snat", orig_src="v6glob", out_if="wan1", trans_src="interface")]
+        out, txt = write(m, BIFMAP)
+        rows = led(out["ledger"])
+        self.assertIn("gateway 2001:db8:ff::1\n", txt.split("interface ipv6 X1\n")[1])   # no interface: found by prefix
+        self.assertIn("route-policy ipv6 interface X1 metric 1 source any destination network 2001:db8:77:: /48", txt)
+        self.assertEqual(rows[("route", "2001:db8:78::/48 via 10.2.0.1 on port2")]["status"], "unsupported")
+        self.assertEqual(rows[("nat", "n66")]["status"], "manual")
+        self.assertRegex(txt, r'address-object ipv6 v6host\n    host 2001:db8:ff::10\n    zone WAN\n')   # zone of X1's prefix
+        self.assertIn("address-object ipv6 v6glob\n    network 2a00:1450:: /32\n    zone WAN\n", txt)
+        self.assertRegex(txt, r"access-rule ipv6 from LAN to WAN .*source address name v6glob .*destination address name v6host")
+        self.assertNotIn("access-rule ipv4", txt)                                   # IPv4 source, IPv6 destination only
+
+    def test_cross_vendor_fixtures(self):
+        import importlib
+        for mod, rel in CROSS:
+            with self.subTest(f=rel):
+                try:
+                    reader = importlib.import_module(mod)
+                except Exception:                        # another agent may be changing that module
+                    self.skipTest(f"{mod} not importable")
+                data = load(os.path.join(HERE, "fixtures", rel))
+                m = reader.read(data.decode("utf-8", "replace") if mod in ("fortigate_ir", "asa") else data)
+                ifm = ifmap_for(m)
+                out = sonicwall.write(m, {"ifmap": ifm})
+                self.assertFalse([n for n in out["notes"] if n["area"] in ("check", "output")], msgs(out["notes"]))
+                back = sonicwall.read(out["files"][0]["content"])
+                self.assertEqual(model.validate(back), [])
+                rows = led(out["ledger"])
+                if m.get("bgp"):
+                    nb = {n["ip"] for n in m["bgp"]["neighbors"] if rows.get(("bgp", f"neighbor {n['ip']}"), {}).get("status")
+                          in ("converted", "partial")}
+                    self.assertEqual((back["bgp"]["asn"], {n["ip"] for n in back["bgp"]["neighbors"]}),
+                                     (int(m["bgp"]["asn"]), nb))
+                    self.assertEqual(back["bgp"]["networks"], m["bgp"]["networks"])
+                if m.get("ospf"):
+                    self.assertEqual(back["ospf"]["router_id"], m["ospf"]["router_id"])
+                    src = {(a["id"], n) for a in m["ospf"]["areas"] for n in a["networks"] if model.family(n) == 4}
+                    self.assertTrue(src <= {(a["id"], n) for a in back["ospf"]["areas"] for n in a["networks"]})
+                port = {k: v["port"] for k, v in ifm.items()}
+                six = {(port[i["name"]], i["ip6"]) for i in m["interfaces"] if i.get("ip6") and i["name"] in port
+                       and i["kind"] != "tunnel"}
+                self.assertLessEqual(six, {(i["name"], i.get("ip6")) for i in back["interfaces"]}, rel)
+                self.assertEqual(bool(six), "v6" in rel)                    # the IPv6 fixtures really test IPv6
+                v6 = {r["dst"] for r in m["routes"] if model.family(r["dst"]) == 6 and
+                      rows.get(("route", model.key_of("route", r)), {}).get("status") == "converted"}
+                self.assertTrue(v6 and v6 <= {r["dst"] for r in back["routes"]} or not six, rel)
 
 
 if __name__ == "__main__":

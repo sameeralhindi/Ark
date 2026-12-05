@@ -5,3 +5,4 @@
 - viewer-100f-vdom.conf: https://github.com/TehMaat/Network-Config-Viewer/blob/3044cdb598a1b1fb7fb1172e2de52cb8517dbe84/samples/fortigate/fgt-hq-100f-fortios-7.2-vdom.conf
 - fwf60d-old-full.conf: https://github.com/estevE11/os-python1/blob/83164ff1bd944b4364f0039a8aaa93a59cf98f54/FWF60D.conf (old FortiWiFi 60D, full-config)
 - lab-enterprise-hq-full.conf: https://github.com/AmrFUE/Fortinet-Enterprise-Network-Security/blob/0a1c7f0d911b1f2756c480e275595edfd7fc70e6/FWs-SW%20Backups/Main-HQ_7-0_0304_202610122020.conf (7.0 full-config lab backup)
+- ark-synthetic-ipv6-bgp-ospf.conf: written for Ark (not a device export) from the FortiOS 7.4 docs cited in docs/research/fortigate.md: IPv6 interfaces/address6/addrgrp6/policies/static6, vip6 (NAT66), BGP (IPv4+IPv6 neighbors, network6, redistribute), OSPF, ospf6. RFC 5737/1918/3849 addresses; the BGP password is the literal REDACTED.

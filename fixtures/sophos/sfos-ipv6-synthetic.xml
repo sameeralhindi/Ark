@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC test fixture (not a real export): dual-stack Sophos Firewall. IPv6 element names from the Sophos XML API
+     (Interface: IPv6Address + Prefix; VLAN: IPv6Address + IPv6Prefix; Alias: IPv6 + Prefix; IPFamily on IPHost,
+     IPHostGroup, FirewallRule, NATRule, UnicastRoute) and Sophos's migration tool (Host.tmpl, UnicastRoute.tmpl: for IPv6
+     the Subnet / Netmask element holds the prefix length). Sources: docs/research/sophos.md. -->
+<Configuration APIVersion="2105.1" IPS_CAT_VER="0">
+  <Interface transactionid="">
+    <Hardware>Port1</Hardware><Name>Port1</Name><InterfaceStatus>ON</InterfaceStatus>
+    <NetworkZone>LAN</NetworkZone>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>Static</IPv4Assignment>
+    <IPAddress>10.1.0.1</IPAddress><Netmask>255.255.255.0</Netmask>
+    <IPv6Configuration>Enable</IPv6Configuration><IPv6Assignment>Static</IPv6Assignment>
+    <IPv6Address>2001:db8:1::1</IPv6Address><Prefix>64</Prefix>
+    <MTU>1500</MTU><Status>Disabled</Status><MACAddress>Default</MACAddress>
+  </Interface>
+  <Interface transactionid="">
+    <Hardware>Port2</Hardware><Name>Port2</Name><InterfaceStatus>ON</InterfaceStatus>
+    <NetworkZone>WAN</NetworkZone>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>Static</IPv4Assignment>
+    <IPAddress>203.0.113.2</IPAddress><Netmask>255.255.255.248</Netmask>
+    <IPv6Configuration>Enable</IPv6Configuration><IPv6Assignment>DHCP</IPv6Assignment>
+    <MTU>1500</MTU><Status>Disabled</Status><MACAddress>Default</MACAddress>
+  </Interface>
+  <VLAN transactionid="">
+    <Zone>DMZ</Zone><Interface>Port1</Interface><Hardware>Port1.20</Hardware><Name>Port1.20</Name>
+    <InterfaceStatus>ON</InterfaceStatus><VLANID>20</VLANID>
+    <IPv4Configuration>Enable</IPv4Configuration><IPv4Assignment>Static</IPv4Assignment>
+    <IPAddress>10.20.0.1</IPAddress><Netmask>255.255.255.0</Netmask>
+    <IPv6Configuration>Enable</IPv6Configuration><IPv6Assignment>Static</IPv6Assignment>
+    <IPv6Address>2001:db8:20::1</IPv6Address><IPv6Prefix>64</IPv6Prefix>
+    <Status>Disabled</Status>
+  </VLAN>
+  <Alias transactionid="">
+    <Interface>Port1</Interface><Name>Port1:6</Name><IPFamily>IPv6</IPFamily>
+    <IPv6>2001:db8:1::10</IPv6><Prefix>64</Prefix>
+  </Alias>
+  <IPHost transactionid="">
+    <Name>LAN4</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <IPAddress>10.1.0.0</IPAddress><Subnet>255.255.255.0</Subnet><HostType>Network</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>LAN6</Name><Description>LAN prefix</Description><IPFamily>IPv6</IPFamily>
+    <IPAddress>2001:db8:1::</IPAddress><Subnet>64</Subnet><HostType>Network</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>WEB6</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <IPAddress>2001:db8:20::80</IPAddress><HostType>IP</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>DNS6</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <IPAddress>2001:db8:20::53</IPAddress><HostType>IP</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>POOL6</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <StartIPAddress>2001:db8:20::100</StartIPAddress><EndIPAddress>2001:db8:20::1ff</EndIPAddress><HostType>IPRange</HostType>
+  </IPHost>
+  <IPHost transactionid="">
+    <Name>LIST6</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <ListOfIPAddresses>2001:db8:30::1,2001:db8:31::/48</ListOfIPAddresses><HostType>IPList</HostType>
+  </IPHost>
+  <IPHostGroup transactionid="">
+    <Name>SRV6</Name><Description>IPv6 servers</Description><IPFamily>IPv6</IPFamily>
+    <HostList><Host>WEB6</Host><Host>DNS6</Host></HostList>
+  </IPHostGroup>
+  <Services transactionid="">
+    <Name>ICMPv6_Echo</Name><Type>ICMPv6</Type>
+    <ServiceDetails><ServiceDetail><ICMPv6Type>Echo Request</ICMPv6Type><ICMPv6Code>No Code</ICMPv6Code></ServiceDetail></ServiceDetails>
+  </Services>
+  <Services transactionid="">
+    <Name>TCP_443</Name><Type>TCPorUDP</Type>
+    <ServiceDetails><ServiceDetail><SourcePort>1:65535</SourcePort><DestinationPort>443</DestinationPort><Protocol>TCP</Protocol></ServiceDetail></ServiceDetails>
+  </Services>
+  <FirewallRule transactionid="">
+    <Name>LAN4_out</Name><Description></Description><IPFamily>IPv4</IPFamily>
+    <Status>Enable</Status><Position>Top</Position><PolicyType>Network</PolicyType>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Disable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>WAN</Zone></DestinationZones>
+      <SourceNetworks><Network>LAN4</Network></SourceNetworks>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>LAN6_to_web</Name><Description>IPv6 web</Description><IPFamily>IPv6</IPFamily>
+    <Status>Enable</Status><Position>After</Position><PolicyType>Network</PolicyType>
+    <After><Name>LAN4_out</Name></After>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>DMZ</Zone></DestinationZones>
+      <SourceNetworks><Network>LAN6</Network><Network>POOL6</Network></SourceNetworks>
+      <DestinationNetworks><Network>SRV6</Network></DestinationNetworks>
+      <Services><Service>TCP_443</Service><Service>ICMPv6_Echo</Service></Services>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>LAN6_out_any</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <Status>Enable</Status><Position>After</Position><PolicyType>Network</PolicyType>
+    <After><Name>LAN6_to_web</Name></After>
+    <NetworkPolicy>
+      <Action>Accept</Action><LogTraffic>Disable</LogTraffic>
+      <SourceZones><Zone>LAN</Zone></SourceZones><DestinationZones><Zone>WAN</Zone></DestinationZones>
+    </NetworkPolicy>
+  </FirewallRule>
+  <FirewallRule transactionid="">
+    <Name>Lists6</Name><Description></Description><IPFamily>IPv6</IPFamily>
+    <Status>Enable</Status><Position>After</Position><PolicyType>Network</PolicyType>
+    <After><Name>LAN6_out_any</Name></After>
+    <NetworkPolicy>
+      <Action>Drop</Action><LogTraffic>Enable</LogTraffic>
+      <SourceZones><Zone>WAN</Zone></SourceZones>
+      <SourceNetworks><Network>LIST6</Network></SourceNetworks>
+      <DestinationNetworks><Network>Any IPv6</Network></DestinationNetworks>
+    </NetworkPolicy>
+  </FirewallRule>
+  <NATRule transactionid="">
+    <Name>NPT6</Name><Description>prefix translation</Description><IPFamily>IPv6</IPFamily>
+    <Status>Enable</Status><Position>Bottom</Position><LinkedFirewallrule>None</LinkedFirewallrule>
+    <OriginalSourceNetworks><Network>LAN6</Network></OriginalSourceNetworks>
+    <OutboundInterfaces><Interface>Port2</Interface></OutboundInterfaces>
+    <TranslatedSource>MASQ</TranslatedSource><TranslatedDestination>Original</TranslatedDestination>
+    <TranslatedService>Original</TranslatedService><OverrideInterfaceNATPolicy>Disable</OverrideInterfaceNATPolicy>
+  </NATRule>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv4</IPFamily><DestinationIP>0.0.0.0</DestinationIP><Netmask>0.0.0.0</Netmask>
+    <Gateway>203.0.113.1</Gateway><Interface></Interface><Distance>0</Distance><AdministrativeDistance>1</AdministrativeDistance>
+    <Description></Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv6</IPFamily><DestinationIP>::</DestinationIP><Netmask>0</Netmask>
+    <Gateway>2001:db8:ffff::1</Gateway><Interface></Interface><Distance>0</Distance><AdministrativeDistance>1</AdministrativeDistance>
+    <Description>IPv6 default</Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+  <UnicastRoute transactionid="">
+    <IPFamily>IPv6</IPFamily><DestinationIP>2001:db8:40::</DestinationIP><Netmask>48</Netmask>
+    <Gateway></Gateway><Interface>Port1.20</Interface><Distance>0</Distance><AdministrativeDistance>5</AdministrativeDistance>
+    <Description></Description><Status>ON</Status><Blackhole>Disable</Blackhole>
+  </UnicastRoute>
+</Configuration>

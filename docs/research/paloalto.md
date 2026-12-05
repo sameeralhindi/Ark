@@ -80,6 +80,38 @@ All three formats are turned into one tree (`{token: subtree}`), so there is one
   path `layer3/mtu`, `LoopbackInterface`/`TunnelInterface` path `mtu`) and 1500 is the default. Not tried on a device.
 - Name character rules beyond the docs (periods in object names are accepted on real devices, per Batfish samples).
 
+## IPv6, BGP and OSPF (2026-12-05 round)
+| Item | set syntax (virtual router `default`) | Source |
+|---|---|---|
+| IPv6 on a port | `... layer3 ipv6 enabled yes`; `... layer3 ipv6 address 2001:db8::1/64 enable-on-interface yes` (units / loopback / tunnel: `... ipv6 enabled yes`, `... ipv6 address X`) | pan-os-python `Ipv6Address` (`/layer3/ipv6/address`, `enable-on-interface`), `{mode}/ipv6/enabled` |
+| IPv6 objects | same `ip-netmask` / `ip-range` types as IPv4 (one object type for both families; groups and rules mix them) | Address objects page (below) |
+| IPv6 static route | `... routing-table ipv6 static-route R destination D nexthop ipv6-address G interface I` | pan-os-python `StaticRouteV6` (`/routing-table/ipv6/static-route`, nexthop `ipv6-address`/`discard`) |
+| BGP | `protocol bgp enable yes / router-id / local-as / install-route yes / reject-default-route no` | Configure BGP (PAN-OS); Batfish bgp sample |
+| BGP peer | `peer-group G type ebgp|ibgp`; `peer-group G peer P peer-address ip X / peer-as N / local-address interface I / local-address ip A/len / connection-options multihop N / enable yes|no` | pan-os-python `BgpPeerGroup`/`BgpPeer` (`peer-address/ip`, `local-address/interface`, `local-address/ip`, `connection-options/multihop`); Batfish sample |
+| IPv6 peer (MP-BGP) | `... enable-mp-bgp yes`, `address-family-identifier ipv6`, `subsequent-address-family-identifier unicast yes` | Configure a BGP Peer with MP-BGP for IPv4 or IPv6 Unicast; pan-os-python `BgpPeer` |
+| network statement | none on PAN-OS: a redist rule named by the subnet, `redist-rules 10.1.0.0/24 address-family-identifier ipv4|ipv6 enable yes set-origin igp` | Configure BGP (Redist Rules: "IP subnet or a redistribution profile"); Batfish sample |
+| redistribution | `protocol redist-profile P filter type connect|static|ospf|bgp|rip priority N action redist`; BGP `redist-rules P ...`; OSPF `export-rules P new-path-type ext-2` (IPv6 profiles are `redist-profile-ipv6`: not written) | pan-os-python `RedistributionProfile`, `OspfExportRules` |
+| OSPF | `protocol ospf enable yes router-id X`; `area A type normal|stub|nssa`; `area A interface I enable yes [passive yes]` | OSPF Areas tab; Configure OSPF (PAN-OS); Batfish ospf sample |
+
+Decisions: PAN-OS has no OSPF network statement, so the writer enables OSPF on each written port whose IPv4 address
+lies in a source network; OSPFv3 (IPv6 OSPF) is note only both ways; NAT66 / NPTv6 / NAT64 are note only (PAN-OS
+`nat-type nptv6|nat64` rules are not written). A BGP peer on a port with both an IPv4 and an IPv6 address also gets
+`local-address ip` of the peer's family: the docs say "If the interface has more than one IP address, enter the IP
+address" and MP-BGP needs the local address in the peer's family.
+
+Not confirmed: `local-address ip` takes the interface's address entry with its prefix length (as the IKE gateway
+`local-address ip` does in the synthetic XML); not tried on a device. Advanced Routing (logical-router) BGP/OSPF is
+read only, never written.
+
+Sources (this round):
+- Configure BGP (PAN-OS): https://docs.paloaltonetworks.com/ngfw/networking/bgp/configure-bgp/configure-bgp-pan-os
+- BGP Peer Group tab (local address by interface / IP): https://docs.paloaltonetworks.com/pan-os/11-2/pan-os-web-interface-help/network/network-virtual-routers/bgp/bgp-peer-group-tab
+- MP-BGP for IPv4 or IPv6 unicast: https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-networking-admin/bgp/configure-a-bgp-peer-with-mp-bgp-for-ipv4-or-ipv6-unicast
+- OSPF Areas tab (normal / stub / NSSA): https://docs.paloaltonetworks.com/pan-os/10-1/pan-os-web-interface-help/network/network-virtual-routers/ospf/ospf-areas-tab
+- Configure OSPF (PAN-OS): https://docs.paloaltonetworks.com/ngfw/networking/ospf/configure-ospf/configure-ospf-pan-os
+- pan-os-python network.py (paths above): https://github.com/PaloAltoNetworks/pan-os-python/blob/develop/panos/network.py
+- Batfish set samples (real syntax): `fixtures/paloalto/extra/batfish-bgp-export-import-policies.txt`, `batfish-ospf.txt`
+
 ## Sources
 - Customize the CLI / output format: https://docs.paloaltonetworks.com/pan-os/10-2/pan-os-cli-quick-start/get-started-with-the-cli/customize-the-cli
 - Load configuration from a text file (scripting mode, 20-line buffer): https://docs.paloaltonetworks.com/pan-os/10-1/pan-os-cli-quick-start/use-the-cli/load-configurations

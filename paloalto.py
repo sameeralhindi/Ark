@@ -234,6 +234,33 @@ def parse_hitcounts(text):
     return out
 
 
+def _span(v):
+    """host/subnet/range value, IPv4 or IPv6 -> (first, last) address, or None."""
+    try:
+        if "-" in str(v):
+            a, b = (ipaddress.ip_address(x.strip()) for x in str(v).split("-"))
+            return (a, b) if a.version == b.version and a <= b else None
+        n = ipaddress.ip_network(str(v), strict=False)
+        return n.network_address, n.broadcast_address
+    except ValueError:
+        return None
+
+
+def _classify(v):
+    """model.classify that also takes IPv6 literals: '2001:db8::1' host, '2001:db8::/64' subnet, 'a-b' range (::/0 stays
+    a subnet: 'any' would take in IPv4 too)."""
+    v = str(v).strip()
+    if model.family(v) != 6:
+        return model.classify(v)
+    s = _span(v)
+    if not s:
+        return "fqdn", v
+    if "-" in v:
+        return ("host", str(s[0])) if s[0] == s[1] else ("range", f"{s[0]}-{s[1]}")
+    n = ipaddress.IPv6Network(v, strict=False)
+    return ("host", str(n.network_address)) if n.prefixlen == 128 else ("subnet", str(n))
+
+
 def _gone(m, level, area, kind, name, msg, status="unsupported"):
     """A source object the reader does not carry: its note and its ledger row (F1)."""
     note(m, level, area, msg)
@@ -293,6 +320,7 @@ class _Reader:
         self.nats()
         self.routes()
         self.vpns()
+        self.dynamic()
         self.left_out()
 
     # ---- interfaces and zones ----
@@ -314,7 +342,7 @@ class _Reader:
     def interfaces(self):
         net = _get(self.dev, "network")
         prof = _get(net, "profiles", "interface-management-profile")
-        other, second, ae = [], [], {}
+        other, second, ae, off6, odd6 = [], [], {}, [], []
 
         def add(name, e, kind, comment="", **kw):
             ips = [self.value(x) for x in _get(e, "ip")]
@@ -326,10 +354,19 @@ class _Reader:
                     self.note("warn", "interfaces", f"Interface {name}: address {ips[0]} is not IPv4; read without an address.")
                 if len(ips) > 1:
                     second.append(f"{name}: {', '.join(ips[1:])}")
+            v6, ip6 = _get(e, "ipv6"), ""
+            got6 = [self.value(x) for x, s in _get(v6, "address").items() if _val(s, "enable-on-interface") != "no"]
+            eui = [x for x, s in _get(v6, "address").items() if "prefix" in s or "anycast" in s]
+            if got6 and _val(v6, "enabled") != "yes":
+                off6.append(f"{name} ({', '.join(got6)})")
+            elif got6:
+                ok6 = [x for x in got6 if x not in eui and model.family(x) == 6 and "/" in x and _span(x)]
+                ip6 = str(ipaddress.IPv6Interface(ok6[0])) if ok6 else ""
+                odd6.extend(f"{name}: {x}" for x in got6 if x not in ok6[:1])
             pn = _val(e, "interface-management-profile")
             acc = [a for a in ACCESS if _val(prof, pn, a) == "yes"] if pn else []
             mode = "dhcp" if "dhcp-client" in e else "pppoe" if "pppoe" in e else "static"
-            i = model.iface(self.ifn(name), kind=kind, ip=ip, mode=mode, access=acc, description=comment, **kw)
+            i = model.iface(self.ifn(name), kind=kind, ip=ip, mode=mode, access=acc, description=comment, ip6=ip6, **kw)
             if i["name"] != name:
                 i["alias"] = name
             self.m["interfaces"].append(i)
@@ -379,6 +416,13 @@ class _Reader:
         if second:
             self.note("info", "interfaces", "Only the first address of each interface is read; add these secondary "
                                             "addresses on the target by hand: " + "; ".join(second) + ".")
+        if odd6:
+            self.note("warn", "interfaces", "Only the first plain IPv6 address of each interface is read (EUI-64 prefixes, "
+                                            "anycast and extra addresses are not); add these on the target by hand: "
+                                            + "; ".join(odd6) + ".")
+        if off6:
+            self.note("info", "interfaces", "IPv6 addresses set on interfaces where IPv6 is not switched on (no ipv6 enabled yes) "
+                                            "are not read: " + "; ".join(off6) + ".")
 
     def zones(self):
         intra = _val(self.vs, "rulebase", "default-security-rules", "rules", "intrazone-default", "action") or "allow"
@@ -421,26 +465,12 @@ class _Reader:
             if kind == "fqdn" and v:
                 m["addresses"].append(model.addr(n, "fqdn", v, desc))
                 continue
-            if kind in ("ip-netmask", "ip-range") and ":" in v:
-                why = f"IPv6 address {v} (Ark converts IPv4 only)"
-            elif kind == "ip-netmask":
-                try:
-                    net = ipaddress.IPv4Network(v if "/" in v else v + "/32", strict=False)
-                    t, v = model.classify(str(net) if net.prefixlen < 32 else str(net.network_address))
-                    m["addresses"].append(model.addr(n, t, v, desc))
+            if kind in ("ip-netmask", "ip-range"):           # IPv4 or IPv6 (one object type for both on PAN-OS)
+                t, v2 = _classify(v)
+                if t in (("host", "subnet", "any") if kind == "ip-netmask" else ("host", "range")) and (t == "any" or _span(v2)):
+                    m["addresses"].append(model.addr(n, t, v2, desc))
                     continue
-                except ValueError:
-                    why = f"unreadable value '{v}'"
-            elif kind == "ip-range":
-                t, v2 = model.classify(v)
-                try:
-                    lo, hi = (ipaddress.IPv4Address(x) for x in v2.split("-"))
-                    if t == "range" and lo <= hi:
-                        m["addresses"].append(model.addr(n, "range", f"{lo}-{hi}", desc))
-                        continue
-                except ValueError:
-                    pass
-                why = f"unreadable range '{v}'"
+                why = f"unreadable {'value' if kind == 'ip-netmask' else 'range'} '{v}'"
             elif kind == "ip-wildcard":
                 why = f"wildcard mask address {v} (no equivalent on the other vendors)"
             else:
@@ -463,6 +493,11 @@ class _Reader:
                     self.note("warn", "addresses", f"Address group {g['name']}: member {x} left out: {self.why(x)}.")
             g["members"] = keep
 
+    def fams(self, x):
+        """IP families (4, 6, 0) of the leaves of model address/group x."""
+        a, g = {o["name"]: o for o in self.m["addresses"]}, {o["name"]: o for o in self.m["addr_groups"]}
+        return {model.family(a.get(y) or y) for y in model.flatten(x, g)}
+
     def why(self, x):
         return self.unsup.get(x) or "not defined in the export (an external dynamic list, region or predefined object?)"
 
@@ -474,8 +509,8 @@ class _Reader:
             return x
         if x in self.unsup or x in self.addrs or x in self.agrps:
             return None
-        t, v = model.classify(x)
-        if t in ("host", "subnet", "range") or re.fullmatch(r"[A-Z]{2}", x):
+        t, v = _classify(x)
+        if t in ("host", "subnet", "range") and _span(v) or re.fullmatch(r"[A-Z]{2}", x):
             self.m["addresses"].append(model.addr(x, t if t != "fqdn" else "geo", v, "address written in a PAN-OS rule"
                                                   if t != "fqdn" else "country (region) code"))
             return x
@@ -648,8 +683,9 @@ class _Reader:
         m = self.m
         for n, e in _get(self.vs, "rulebase", "nat", "rules").items():
             tag = f"NAT rule {n}"
-            if _val(e, "nat-type") in ("nat64", "nptv6"):
-                _gone(m, "warn", "nat", "nat", n, f"{tag} not converted: {_val(e, 'nat-type')} has no equivalent.")
+            if _val(e, "nat-type") in ("nat64", "nptv6"):     # features-api.md: NAT66/NPTv6/NAT64 are a note only
+                _gone(m, "warn", "nat", "nat", n, f"{tag} not converted: {_val(e, 'nat-type').upper().replace('NPTV6', 'NPTv6')} "
+                      "(IPv6 translation) is carried as a note only; recreate it by hand on the target.", "manual")
                 continue
             if "dynamic-destination-translation" in e:
                 _gone(m, "warn", "nat", "nat", n, f"{tag} not converted: dynamic destination translation (FQDN / session "
@@ -684,6 +720,10 @@ class _Reader:
             bad += [x[1:] for x in (ts, td) if x.startswith("?")]
             if bad:
                 _gone(m, "error", "nat", "nat", n, f"{tag} not converted: unknown object(s) {', '.join(bad)}.", "manual")
+                continue
+            if any(6 in self.fams(x) for x in lists["source"] + lists["destination"] + [ts, td] if x not in ("", ANY, "interface")):
+                _gone(m, "warn", "nat", "nat", n, f"{tag} not converted: it translates IPv6 addresses (NAT66), which is "
+                      "carried as a note only; recreate it by hand on the target.", "manual")
                 continue
             ports, why = self.nat_ports(_val(e, "service"))
             if why:
@@ -731,20 +771,21 @@ class _Reader:
         if len([x for x in tables + lrs if _get(x[1], "routing-table", "ip", "static-route")]) > 1:
             self.note("warn", "routes", "Static routes of several virtual/logical routers are read into one routing table: "
                                         "check overlapping destinations.")
-        v6 = 0
         for where, e in tables + lrs:
-            v6 += len(_get(e, "routing-table", "ipv6", "static-route"))
-            for rn, r in _get(e, "routing-table", "ip", "static-route").items():
+            for fam, rn, r in [(f, rn, r) for f in ("ip", "ipv6") for rn, r in _get(e, "routing-table", f, "static-route").items()]:
                 d = self.value(_val(r, "destination"))
                 nh = _get(r, "nexthop")
-                gw = self.value(_val(nh, "ip-address"))
+                gw = self.value(_val(nh, "ip-address" if fam == "ip" else "ipv6-address"))
                 ifc = self.ifn(_val(r, "interface"))
                 key = model.key_of("route", {"dst": d, "gateway": gw, "interface": ifc})
                 odd = next((k for k in ("next-vr", "next-lr", "discard", "fqdn") if k in nh), "")
+                want = 4 if fam == "ip" else 6
                 try:
-                    dst = str(ipaddress.IPv4Network(d, strict=False))
+                    dst = str(ipaddress.ip_network(d, strict=False))
                     if gw:
-                        gw = str(ipaddress.IPv4Interface(gw).ip)
+                        gw = str(ipaddress.ip_interface(gw).ip)
+                    if {model.family(x) for x in (dst, gw) if x} != {want}:
+                        raise ValueError
                 except ValueError:
                     odd = odd or f"destination/next hop {d} {gw}"
                 if odd or not (gw or ifc):
@@ -755,8 +796,6 @@ class _Reader:
                 met = _val(r, "metric")
                 self.m["routes"].append(model.route(dst, gw, ifc, int(ad) if ad.isdigit() else 10, True,
                                                     " ".join(x for x in (rn, f"metric {met}" if met and met != "10" else "") if x)))
-        if v6:
-            self.note("warn", "routes", f"{v6} IPv6 static route(s) not converted (Ark converts IPv4 only).")
 
     # ---- IPsec (summary) ----
     def vpns(self):
@@ -797,19 +836,138 @@ class _Reader:
             self.note("info", "vpn", f"IPsec tunnel {tn} read as a summary (pre-shared keys and certificates are never "
                                      "taken from the export).")
 
+    # ---- dynamic routing (BGP, OSPFv2) ----
+    def dynamic(self):
+        """m["bgp"] / m["ospf"] (features-api.md) from one virtual router ('protocol bgp|ospf') or logical router VRF
+        (Advanced Routing, 'vrf bgp|ospf'). Keys and passwords (auth-profile) are never read."""
+        net = _get(self.dev, "network")
+        where = [(f"virtual router {vr}", _get(e, "protocol")) for vr, e in _get(net, "virtual-router").items()]
+        where += [(f"logical router {lr} vrf {vn}", v) for lr, e in _get(net, "logical-router").items()
+                  for vn, v in _get(e, "vrf").items()]
+        for p in ("bgp", "ospf"):
+            self.m[p] = None
+            on = [(w, n) for w, n in where if _val(n, p, "enable") == "yes"]
+            if len(on) > 1:
+                self.note("warn", "routes", f"{p.upper()} runs in several routers ({', '.join(w for w, _ in on)}): only "
+                                            f"{on[0][0]} is read (one model holds one routing table; VRFs are not carried).")
+            if on:
+                self.m[p] = getattr(self, p)(*on[0])
+        dyn = [f"{p} ({w})" for w, n in where for p in ("ospfv3", "rip") if _val(n, p, "enable") == "yes"]
+        if dyn:
+            self.note("warn", "routes", "Dynamic routing not converted (Ark carries BGP and OSPFv2 only): " + ", ".join(dyn) + ".")
+
+    def redist(self, node, name):
+        """Redistribution profile -> model route types ['connected', 'static', ...], or [] when it filters on more than
+        the route type (destination, interface, next hop...) or does not redistribute."""
+        p = _get(node, "redist-profile", name)
+        f = _get(p, "filter")
+        if not p or "redist" not in _get(p, "action") or set(f) - {"type"}:
+            return []
+        got = [{"connect": "connected"}.get(t, t) for t in _get(f, "type")]
+        return got if got and all(t in ("connected", "static", "ospf", "bgp", "rip") for t in got) else []
+
+    def left(self, p, where, lost, rows):
+        """One note for what a protocol section does not carry, and a ledger row per item (F1)."""
+        if lost:
+            self.note("warn", "routes", f"{p.upper()} ({where}) is read as a basic section; not carried: " + "; ".join(lost) + ".")
+        for name, why in rows:
+            model.ledger(self.m, p, name, "manual", why, "Recreate it on the target by hand.")
+
+    def bgp(self, where, node):
+        b, lost, rows = _get(node, "bgp"), [], []
+        asn = _val(b, "local-as")
+        out = {"asn": int(asn) if asn.isdigit() else asn, "router_id": _val(b, "router-id"), "neighbors": [],
+               "networks": [], "redistribute": []}
+        auth = []
+        for gn, g in _get(b, "peer-group").items():
+            gt = next(iter(_get(g, "type")), "ebgp")
+            if gt not in ("ebgp", "ibgp"):
+                lost.append(f"peer group {gn} is of type {gt} (confederation)")
+            for pn, p in _get(g, "peer").items():
+                ip = self.value(_val(p, "peer-address", "ip")).split("/")[0]
+                ras = _val(p, "peer-as") or (asn if gt.startswith("ibgp") else "")
+                if not model.family(ip):
+                    lost.append(f"peer {pn}: its peer address is not an IP address")
+                    rows.append((f"neighbor {pn}", "BGP peer without an IP peer address (FQDN?)"))
+                    continue
+                if _val(p, "connection-options", "authentication") or _get(p, "bfd"):
+                    auth.append(pn)
+                mh = _val(p, "connection-options", "multihop")
+                out["neighbors"].append({"ip": ip, "remote_as": int(ras) if ras.isdigit() else ras, "description": pn,
+                                         "update_source": self.ifn(_val(p, "local-address", "interface")),
+                                         "shutdown": _val(g, "enable") == "no" or _val(p, "enable") == "no",
+                                         "ebgp_multihop": int(mh) if mh.isdigit() and int(mh) > 0 else None})
+        if auth:
+            lost.append(f"authentication / BFD of peers {', '.join(auth)} (keys are never read: set them on the target)")
+        for rn, r in _get(b, "redist-rules").items():
+            if _val(r, "enable") == "no":
+                continue
+            if _span(rn) and "/" in rn:                 # a redistribution rule named by a subnet = a network statement
+                out["networks"].append(str(ipaddress.ip_network(rn, strict=False)))
+            elif self.redist(node, rn):
+                out["redistribute"] += [t for t in self.redist(node, rn) if t not in out["redistribute"]]
+            else:
+                lost.append(f"redistribution rule {rn} (its profile filters more than the route type)")
+                rows.append((f"redistribution {rn}", "BGP redistribution profile with filters (a route map on other vendors)"))
+        pol = [f"{k} {x}" for k in ("import", "export", "conditional-advertisement", "aggregation")
+               for x in _get(b, "policy", k, "rules") or _get(b, "policy", k, "address")]
+        if pol:
+            lost.append("route policies " + ", ".join(pol) + " (route maps / prefix lists: note only)")
+            rows += [(f"policy {x}", "BGP policy (route map / prefix list on other vendors)") for x in pol]
+        if where.startswith("logical"):
+            lost.append("Advanced Routing networks, redistribution and routing profiles are not read")
+        self.left("bgp", where, lost, rows)
+        return out
+
+    def ospf(self, where, node):
+        o, lost, rows, tuned = _get(node, "ospf"), [], [], []
+        out = {"router_id": _val(o, "router-id"), "areas": [], "passive": [], "redistribute": []}
+        for an, a in _get(o, "area").items():
+            aid = str(ipaddress.IPv4Address(int(an))) if an.isdigit() and int(an) < 2 ** 32 else an
+            if model.family(aid) != 4 or "/" in aid:
+                lost.append(f"area {an} (not an area id)")
+                rows.append((f"area {an}", "OSPF area with an unreadable id"))
+                continue
+            t = next(iter(_get(a, "type")), "normal")
+            if _val(a, "type", t, "accept-summary") == "no" or "advertise" in _get(a, "type", t, "default-route"):
+                lost.append(f"area {aid}: {t} options (no summaries / default route advertised)")
+            if _get(a, "range") or _get(a, "virtual-link"):
+                lost.append(f"area {aid} ranges / virtual links")
+            ifs, nets = [], []
+            for x, s in _get(a, "interface").items():
+                if _val(s, "enable") == "no":
+                    continue
+                n = self.ifn(x)
+                ifs.append(n)
+                if _val(s, "passive") == "yes":
+                    out["passive"].append(n)
+                if set(s) - {"enable", "passive"}:
+                    tuned.append(x)
+                ip = (self.ifs.get(n) or {}).get("ip")
+                if ip:                                   # PAN-OS enables OSPF per interface: its subnet is the network
+                    nets.append(str(ipaddress.IPv4Interface(ip).network))
+            out["areas"].append(dict({"id": aid, "networks": list(dict.fromkeys(nets)), "interfaces": ifs},
+                                     **({"type": t} if t != "normal" else {})))
+        if tuned:
+            lost.append(f"per-interface settings (metric, timers, link type, BFD, authentication) of {', '.join(tuned)}")
+        for rn in _get(o, "export-rules"):
+            got = self.redist(node, rn)
+            out["redistribute"] += [t for t in got if t not in out["redistribute"]]
+            if not got:
+                lost.append(f"export rule {rn} (its profile filters more than the route type)")
+                rows.append((f"redistribution {rn}", "OSPF export rule with filters (a route map on other vendors)"))
+        if where.startswith("logical"):
+            lost.append("Advanced Routing redistribution profiles are not read")
+        self.left("ospf", where, lost, rows)
+        return out
+
     def left_out(self):
         rb = _get(self.vs, "rulebase")
         other = [f"{k} x{len(_get(v, 'rules'))}" for k, v in rb.items()
                  if k not in ("security", "nat", "default-security-rules") and _get(v, "rules")]
         if other:
             self.note("warn", "rules", "Other rulebases not converted: " + ", ".join(other) + ".")
-        net, ps = _get(self.dev, "network"), ("bgp", "ospf", "ospfv3", "rip")
-        dyn = [f"{p} ({vr})" for vr, e in _get(net, "virtual-router").items() for p in ps
-               if _val(e, "protocol", p, "enable") == "yes"]
-        dyn += [f"{p} ({lr})" for lr, e in _get(net, "logical-router").items() for v in _get(e, "vrf").values() for p in ps
-                if _val(v, p, "enable") == "yes"]
-        if dyn:
-            self.note("warn", "routes", "Dynamic routing is not converted: " + ", ".join(dyn) + ".")
+        net = _get(self.dev, "network")
         for k, what in (("dhcp", "DHCP servers/relays"), ("dns-proxy", "DNS proxy"), ("global-protect", "GlobalProtect")):
             if _get(net, k):
                 self.note("info", "other", f"{what} settings are not converted.")
@@ -828,6 +986,17 @@ PARTS = (("01-interfaces", "interfaces"), ("02-vpn-ipsec", "vpn"), ("03-zones", 
 OMIT = {"interfaces": ("interfaces", "zones"), "objects": ("address", "addr_group", "service", "svc_group")}
 PORT = re.compile(r"(ethernet\d+/\d+|ae\d+)(\.\d{1,4})?|loopback\.\d+|tunnel\.\d+")
 EXISTS = "already on the target (delta export): not written"
+VR = "set network virtual-router default protocol"
+REDIST = {"connected": "connect", "connect": "connect", "static": "static", "ospf": "ospf", "bgp": "bgp", "rip": "rip"}
+
+
+def _area(x):
+    """OSPF area id ('0', 0, '0.0.0.0') -> dotted form, or ''."""
+    s = str(x if x is not None else "").strip()
+    try:
+        return str(ipaddress.IPv4Address(int(s) if s.isdigit() else s))
+    except ValueError:
+        return ""
 
 
 def _q(v):
@@ -874,11 +1043,12 @@ class _Writer:
         self.zones = {z["name"]: z for z in m["zones"]}
         self.by_if = {i["name"]: i for i in m["interfaces"]}
         self.sec = {k: [] for _, k in PARTS}             # section -> [(lines or None, ledger key or None)]
-        self.taken = {k: set() for k in ("a", "s", "zone", "rule", "nat", "vpn", "prof", "route")}
+        self.taken = {k: set() for k in ("a", "s", "zone", "rule", "nat", "vpn", "prof", "route", "bgp")}
         self.taken["a"].add("any")
         self.taken["s"].update({"any", "application-default", "service-http", "service-https"})
-        self.if_port, self.if_zone, self.zname, self.zmem, self.port_ip = {}, {}, {}, {}, {}
+        self.if_port, self.if_zone, self.zname, self.zmem, self.port_ip, self.port_ip6 = {}, {}, {}, {}, {}, {}
         self.aname, self.sname, self.natsvc, self.tainted, self.done, self.geo = {}, {}, {}, set(), {}, {}
+        self.rprof = {}                                  # route type -> redistribution profile name
         self.lmark, self.random = {}, []                 # command line -> marks right above it; tunnels with a random key
         self.extra_routes, self.vendor = [], m.get("vendor", "")
         self.who = " ".join(x for x in (m.get("hostname"), VENDOR.get(self.vendor, self.vendor)) if x)
@@ -914,6 +1084,8 @@ class _Writer:
         self.rules()
         self.nats()
         self.routes()
+        self.bgp_()
+        self.ospf_()
         if self.rn:
             self.say("info", "names", "Renamed for PAN-OS (length, characters or clashes): " +
                      ", ".join(f"{a} -> {b}" for d in self.rn.values() for a, b in list(d.items())[:30]) + ".")
@@ -935,6 +1107,9 @@ class _Writer:
         stats = {sec: sum(1 for l, lk in body if l) for sec, body in self.sec.items()}
         stats = {k: v for k, v in stats.items() if v}
         stats["rules_disabled"] = sum(1 for l, _ in self.sec["rules"] if l for x in l if x.endswith(" disabled yes"))
+        for k, kind, what in (("bgp_peers", "bgp", "neighbor "), ("ospf_areas", "ospf", "area ")):
+            n = sum(1 for l, lk in self.sec["routing"] if l and lk and lk[0] == kind and lk[1].startswith(what))
+            stats.update({k: n} if n else {})
         if not any(l for body in self.sec.values() for l, _ in body):
             self.say("error", "output", "Nothing could be written: map at least one interface.")
         led = []
@@ -1022,7 +1197,7 @@ class _Writer:
                   if self.random else []) + \
                  ["4. validate full, fix what it reports, then commit.", "",
                   "Written for a single-vsys firewall (no 'vsys' prefix) using virtual router 'default'. With Advanced",
-                  "Routing (logical routers) on the target, put the interfaces and static routes into a logical router instead."]
+                  "Routing (logical routers) on the target, put the interfaces, static routes, BGP and OSPF into a logical router instead."]
         return [{"name": main, "content": "".join(f"# {_txt(l, 1000)}\n" for l in head) + "\n" + text, "kind": "script"}] + \
             [{"name": f"{n}.txt", "content": "".join(x + "\n" for x in c), "kind": "script"} for n, c in parts] + \
             [{"name": "README-load-order.txt", "content": "\n".join(readme) + "\n", "kind": "script"}]
@@ -1113,7 +1288,15 @@ class _Writer:
                 self.port_ip[port] = n
             except ValueError:
                 part.append(f"address {i['ip']} is not IPv4: written without it")
-        acc = [a for a in dict.fromkeys(x.lower() for x in i["access"]) if a in ACCESS]
+        if i.get("ip6"):                                 # layer3 ipv6 enabled + address entry (pan-os-python Ipv6Address)
+            try:
+                n6 = ipaddress.IPv6Interface(i["ip6"])
+                n6 = ipaddress.IPv6Interface(f"{n6.ip}/128") if port.startswith("loopback.") else n6
+                lines += [f"{pre} ipv6 enabled yes", f"{pre} ipv6 address {n6.with_prefixlen} enable-on-interface yes"]
+                self.port_ip6[port] = n6
+            except ValueError:
+                part.append(f"IPv6 address {i['ip6']} is not valid: written without it")
+        acc =[a for a in dict.fromkeys(x.lower() for x in i["access"]) if a in ACCESS]
         if "telnet" in acc and self.vendor != "paloalto":
             acc.remove("telnet")
             part.append("telnet management access (cleartext) not enabled")
@@ -1173,15 +1356,19 @@ class _Writer:
         a = self.A.get(x)
         return (a["type"], a.get("value", "")) if a else model.classify(x)
 
+    def fams(self, x):
+        """IP families (4, 6, 0) of the leaves of model address/group x (or of a literal)."""
+        return {model.family(self.A.get(y) or y) for y in model.flatten(x, self.agroups)}
+
     def zone_by_ip(self, x):
         """Zone of the written interface whose subnet holds address x, or None."""
         t, v = self.value(x)
         try:
-            ip = ipaddress.IPv4Address(str(v).split("-")[0].split("/")[0])
+            ip = ipaddress.ip_address(str(v).split("-")[0].split("/")[0])
         except ValueError:
             return None
         for i, p in self.if_port.items():
-            n = self.port_ip.get(p)
+            n = (self.port_ip6 if ip.version == 6 else self.port_ip).get(p)
             if n and ip in n.network:
                 return self.if_zone.get(i)
         return None
@@ -1204,8 +1391,8 @@ class _Writer:
         self.aname[x] = None                             # cycle guard
         a = self.A.get(x)
         if a is None:                                    # PAN-OS takes IPs, subnets and ranges in rules as they are
-            t, v = model.classify(x)
-            self.aname[x] = [v] if t in ("host", "subnet", "range") and fortigate_ir._span(v) else None
+            t, v = _classify(x)
+            self.aname[x] = [v] if t in ("host", "subnet", "range") and _span(v) else None
             return self.aname[x]
         lk, t, v = ("addr_group" if a["type"] == "group" else "address", x), a["type"], a.get("value", "")
         r = None
@@ -1251,8 +1438,10 @@ class _Writer:
                          lk, "unsupported", "Create it on the target by hand.")
                 self.sec["addr_group"].append((None, lk))
         else:
-            kv = {"host": ("ip-netmask", f"{v}/32"), "subnet": ("ip-netmask", v), "range": ("ip-range", v)}.get(t)
-            if kv and not fortigate_ir._span(v):
+            # one address object type for IPv4 and IPv6; groups and rules mix both families (no split needed)
+            kv = {"host": ("ip-netmask", f"{v}/{128 if model.family(v) == 6 else 32}"), "subnet": ("ip-netmask", v),
+                  "range": ("ip-range", v)}.get(t)
+            if kv and not _span(v):
                 kv = None
             if t == "fqdn" and re.fullmatch(r"[A-Za-z0-9][\w.-]*", v or ""):
                 kv = ("fqdn", v)
@@ -1557,6 +1746,9 @@ class _Writer:
 
         def manual(why):
             self.say("warn", "nat", f"{tag} not written: {why}.", lk, "manual", "Create it on the target by hand.")
+        if any(6 in self.fams(n[k]) for k in ("orig_src", "orig_dst", "trans_src", "trans_dst") if n.get(k) not in ("", ANY, "interface", None)):
+            return manual("it translates IPv6 addresses (NAT66 / NPTv6 / NAT64 are carried as a note only; PAN-OS does them "
+                          "with nat-type nptv6 or nat64 rules)")
         frm, miss = self.zones_for([n["in_if"]])
         if frm == [] or miss and kind != "static":
             return manual(f"its interface {n['in_if']} is not mapped")
@@ -1677,6 +1869,18 @@ class _Writer:
         pool = self.aref(r["pool"]) if r.get("pool") and not why else None
         if r.get("pool") and not pool and not why:
             why = f"its source NAT pool {r['pool']} cannot be written"
+        fam = {x: self.fams(x) for x in r["src"] + r["dst"] if x != ANY}
+        s4, d4 = d["src"], d["dst"]
+        if not why and any(6 in f for f in fam.values()):   # NAT66 is a note only: NAT the IPv4 objects of the rule
+            def v4(lst):                                 # [] = only IPv6 objects (refs would turn [] into any)
+                keep = [x for x in lst if x == ANY or 6 not in fam[x]]
+                return self.refs(keep, self.aref)[0] if keep else []
+            s4, d4 = v4(r["src"]), v4(r["dst"])
+            if not s4 or not d4 or any({4, 6} <= f for f in fam.values()):
+                why = "it matches IPv6 only (NAT66 is carried as a note only)" if not (s4 and d4) else \
+                    "its IPv6 addresses are not source-NATed (NAT66 is a note only) and its IPv4 ones are not separate objects"
+            else:
+                self.add(lk, "changed", "its NAT rule matches the rule's IPv4 objects only (NAT66 is a note only)")
         if pool:
             outs = [(None, z) for z in (self.zones_for(r["dst_if"])[0] or [])]
             tr = lambda p: [f"source-translation dynamic-ip-and-port translated-address {_lst(pool)}"]
@@ -1695,7 +1899,7 @@ class _Writer:
         for k, (p, z) in enumerate(outs, 1):
             nn = self.fit("nat", f"{d['name'][:55]}-nat" + (f"{k}" if len(outs) > 1 else ""), "nat")
             made.append(nn)
-            out += self.nat_rule(nn, d["zs"], z, p or "", d["src"], d["dst"], svc, tr(p), d["on"],
+            out += self.nat_rule(nn, d["zs"], z, p or "", s4, d4, svc, tr(p), d["on"],
                                  f"Ark: source NAT of {self.who} rule {r['id']}")
         self.add(lk, "changed", f"its source NAT is written as NAT rule(s) {', '.join(made)}")
         return out
@@ -1711,25 +1915,29 @@ class _Writer:
             tag = f"Route {r['dst']}" + (f" via {r['gateway']}" if r.get("gateway") else "")
             lk = None if r.get("added") else ("route", model.key_of("route", r))
             try:
-                dst = ipaddress.IPv4Network(r["dst"], strict=False)
-                gw = ipaddress.IPv4Address(r["gateway"]) if r.get("gateway") else None
+                dst = ipaddress.ip_network(r["dst"], strict=False)
+                gw = ipaddress.ip_address(r["gateway"]) if r.get("gateway") else None
+                if gw and gw.version != dst.version:
+                    raise ValueError
             except ValueError:
-                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 route.", lk, "unsupported",
+                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 or IPv6 route.", lk, "unsupported",
                          "Add it on the target by hand.")
                 out.append((None, lk))
                 continue
             ports = self.ports_for(r["interface"]) if r.get("interface") else []
+            v6 = dst.version == 6
             why = "it is disabled in the source and PAN-OS static routes cannot be switched off" if not r.get("enabled", True) \
                 else f"its interface {r['interface']} is not mapped to one port" if r.get("interface") and len(ports) != 1 \
-                else "it has no gateway or interface" if not gw and not ports else ""
+                else "it has no gateway or interface" if not gw and not ports \
+                else "its link-local next hop needs an interface" if gw and gw.is_link_local and not ports else ""
             if why:
                 self.say("warn", "route", f"{tag} not written: {why}.", lk, "manual", "Add it on the target by hand if needed.")
                 out.append((None, lk))
                 continue
             dist = r["distance"] if isinstance(r.get("distance"), int) else 10
-            nm = self.fit("route", f"r{k}-{dst.network_address}-{dst.prefixlen}", "route")
-            b = f"set network virtual-router default routing-table ip static-route {_q(nm)}"
-            lines = [f"{b} destination {dst}"] + ([f"{b} nexthop ip-address {gw}"] if gw else []) + \
+            nm = self.fit("route", f"r{k}-v6-{dst.prefixlen}" if v6 else f"r{k}-{dst.network_address}-{dst.prefixlen}", "route")
+            b = f"set network virtual-router default routing-table {'ipv6' if v6 else 'ip'} static-route {_q(nm)}"
+            lines = [f"{b} destination {dst}"] + ([f"{b} nexthop {'ipv6' if v6 else 'ip'}-address {gw}"] if gw else []) + \
                     ([f"{b} interface {ports[0]}"] if ports else [])
             if dist != 10:
                 lines.append(f"{b} admin-dist {min(240, max(10, dist))}")
@@ -1738,6 +1946,169 @@ class _Writer:
             out.append((lines, lk))
             if lk:
                 self.add(lk, "converted", target=nm)
+
+    # ---- BGP / OSPF (basic sections in virtual router default) ----
+    def rid(self, want):
+        """-> (router id, why it changed): the source's, else the first written loopback, else interface IPv4 address."""
+        try:
+            if int(ipaddress.IPv4Address(str(want or "").strip())):
+                return str(ipaddress.IPv4Address(str(want).strip())), ""
+        except ValueError:
+            pass
+        ips = sorted(self.port_ip.items(), key=lambda kv: not kv[0].startswith("loopback."))
+        return (str(ips[0][1].ip), f"router id {want or '(none)'} is not usable: written as {ips[0][1].ip} (the address "
+                f"of {ips[0][0]})") if ips else ("", "")
+
+    def rprofile(self, src):
+        """Shared redistribution profile 'ark-<type>' for one route type, or None (PAN-OS: connect static ospf bgp rip)."""
+        t = REDIST.get(str(src).lower())
+        if t and t not in self.rprof:
+            self.rprof[t] = self.fit("profile", f"ark-{t}", "prof")
+            b = f"{VR} redist-profile {self.rprof[t]}"
+            self.sec["routing"].append(([f"{b} filter type {t}", f"{b} priority {len(self.rprof)}", f"{b} action redist"], None))
+        return self.rprof.get(t)
+
+    def bgp_(self):
+        b, out = self.m.get("bgp"), self.sec["routing"]
+        if not b:
+            return
+        asn = str(b.get("asn") or "").strip()
+        lk, B, nbs = ("bgp", f"AS {asn or '?'}"), f"{VR} bgp", b.get("neighbors") or []
+        rid, chg = self.rid(b.get("router_id"))
+        why = f"its AS number '{asn}' is not a plain (asplain) number" if not re.fullmatch(r"\d+", asn) or \
+            not 0 < int(asn) < 2 ** 32 else "it has no router id and no written IPv4 interface to take one from" if not rid else ""
+        if why:
+            self.say("warn", "routing", f"BGP not written: {why}.", lk, "manual", "Configure BGP on the target by hand.")
+            out.append((None, lk))
+            for n in nbs:
+                self.add(("bgp", f"neighbor {n.get('ip')}"), "manual", "BGP was not written", "Add the peer by hand.")
+            return
+        lines, part, peers, groups = [f"{B} enable yes", f"{B} router-id {rid}", f"{B} local-as {asn}",
+                                      f"{B} install-route yes"], [], [], {}
+        if self.vendor != "paloalto":                    # other vendors accept a default route from a peer
+            lines.append(f"{B} reject-default-route no")
+        for c in b.get("networks") or []:                # PAN-OS has no network statement: a redist rule named by subnet
+            try:
+                n = ipaddress.ip_network(str(c), strict=False)
+            except ValueError:
+                part.append(f"network {c} (not a subnet)")
+                continue
+            r = f"{B} redist-rules {n}"
+            lines += [f"{r} address-family-identifier ipv{n.version}", f"{r} enable yes", f"{r} set-origin igp"]
+        for x in b.get("redistribute") or []:
+            pn = self.rprofile(x)
+            if not pn:
+                part.append(f"redistribution of {x}")
+                continue
+            lines += [f"{B} redist-rules {pn} address-family-identifier ipv4", f"{B} redist-rules {pn} enable yes"]
+        for n in nbs:
+            ip, ras, src = str(n.get("ip") or "").strip(), str(n.get("remote_as") or "").strip(), n.get("update_source") or ""
+            nlk = ("bgp", f"neighbor {n.get('ip')}")
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                a = None
+            conn = [p for p, x in list(self.port_ip.items()) + list(self.port_ip6.items()) if a and x.version == a.version
+                    and a in x.network]
+            ports = self.ports_for(src) if src else conn[:1]
+            nwhy = "its address is not an IP address" if a is None else f"its remote AS '{ras}' is not a plain number" \
+                if not re.fullmatch(r"\d+", ras) else f"its source interface {src} is not mapped to one port" \
+                if src and len(ports) != 1 else "no written interface is in its subnet (PAN-OS needs a local interface)" \
+                if not ports else ""
+            if nwhy:
+                self.say("warn", "routing", f"BGP neighbor {ip}: not written: {nwhy}.", nlk, "manual",
+                         "Add the peer on the target by hand.")
+                peers.append((None, nlk))
+                continue
+            t = "ibgp" if ras == asn else "ebgp"
+            g = groups[t] = groups.get(t) or self.fit("bgp", f"ark-{t}", "bgp")
+            pn = self.fit("bgp", str(n.get("description") or f"peer-{a}").replace(":", "."), "bgp")
+            P = f"{B} peer-group {g} peer {_q(pn)}"
+            pl = [f"{P} peer-address ip {a}", f"{P} peer-as {ras}", f"{P} local-address interface {ports[0]}"]
+            if ports[0] in self.port_ip and ports[0] in self.port_ip6:   # dual-stack port: name the address of the peer's family
+                pl.append(f"{P} local-address ip {(self.port_ip6 if a.version == 6 else self.port_ip)[ports[0]].with_prefixlen}")
+            if a.version == 6:                           # MP-BGP, AFI ipv6 unicast (docs: MP-BGP for IPv6 unicast)
+                pl += [f"{P} enable-mp-bgp yes", f"{P} address-family-identifier ipv6",
+                       f"{P} subsequent-address-family-identifier unicast yes"]
+            mh = n.get("ebgp_multihop")
+            mh = 255 if mh is True else min(255, int(mh)) if str(mh or "").isdigit() and int(mh) else None
+            pl += [f"{P} connection-options multihop {mh}"] if mh else []
+            pl.append(f"{P} enable {'no' if n.get('shutdown') else 'yes'}")
+            peers.append((pl, nlk))
+            self.add(nlk, "disabled" if n.get("shutdown") else "changed" if not src else "converted",
+                     "disabled in the source" if n.get("shutdown") else f"local interface {ports[0]} chosen by its subnet "
+                     "(PAN-OS peers name a local interface)" if not src else "", target=pn)
+        lines += [f"{B} peer-group {g} {x}" for t, g in groups.items() for x in (f"type {t}", "enable yes")]
+        if b.get("redistribute") and any(model.family(n.get("ip")) == 6 for n in nbs):
+            part.append("redistribution towards IPv6 peers (only IPv4 redistribution profiles are written)")
+        out.append((lines, lk))
+        out += peers
+        if not any(p for p, _ in peers):
+            part.append("no neighbor was written, so BGP peers with nobody")
+        if part:
+            self.say("warn", "routing", "BGP written without: " + "; ".join(part) + ".", lk, "partial",
+                     "Add these on the target by hand.")
+        self.add(lk, "changed" if chg else "converted", chg, target=f"virtual router default, AS {asn}")
+        self.say("info", "routing", "BGP is written as a basic section (virtual router default, peer groups ark-ebgp / "
+                 "ark-ibgp, install-route yes" + (", reject-default-route no" if self.vendor != "paloalto" else "") +
+                 "). Route maps, prefix lists, communities and authentication are not carried: add them on the target.")
+
+    def ospf_(self):
+        o, out = self.m.get("ospf"), self.sec["routing"]
+        if not o:
+            return
+        lk, O = ("ospf", "OSPF"), f"{VR} ospf"
+        rid, chg = self.rid(o.get("router_id"))
+        passive = {p for x in o.get("passive") or [] for p in self.ports_for(x)}
+        areas, used, part = [], set(), []
+        for a in o.get("areas") or []:
+            aid, alk, miss, ports = _area(a.get("id")), ("ospf", f"area {a.get('id')}"), [], []
+            for x in a.get("interfaces") or []:
+                p = self.ports_for(x)
+                (ports.extend(p) if p else miss.append(f"interface {x} (not mapped)"))
+            for c in a.get("networks") or []:            # PAN-OS enables OSPF per interface: the ports inside the network
+                try:
+                    net = ipaddress.IPv4Network(str(c), strict=False)
+                except ValueError:
+                    miss.append(f"network {c} (not an IPv4 subnet)")
+                    continue
+                hit = [p for p, ip in self.port_ip.items() if ip.ip in net]
+                (ports.extend(hit) if hit else miss.append(f"network {c} (no written interface in it)"))
+            miss += [f"{p} (already in another area)" for p in dict.fromkeys(ports) if p in used]
+            ports = [p for p in dict.fromkeys(ports) if p not in used]
+            used.update(ports)
+            if not aid or not ports:
+                self.say("warn", "routing", f"OSPF area {a.get('id')} not written: " + ("its id is not an area id" if not aid
+                         else "none of its interfaces or networks is on a written port") + ".", alk, "manual",
+                         "Add the area on the target by hand.")
+                areas.append((None, alk))
+                continue
+            A, typ = f"{O} area {aid}", a.get("type") or "normal"
+            if typ not in ("normal", "stub", "nssa"):
+                miss.append(f"area type {typ} (written as normal)")
+                typ = "normal"
+            areas.append(([f"{A} type {typ}"] + [l for p in ports for l in [f"{A} interface {p} enable yes"] +
+                                                  ([f"{A} interface {p} passive yes"] if p in passive else [])], alk))
+            self.add(alk, "partial" if miss else "converted", "left out: " + ", ".join(miss) if miss else "",
+                     "Check the area on the target." if miss else "", f"area {aid}: {', '.join(ports)}")
+        if not rid or not any(l for l, _ in areas):
+            self.say("warn", "routing", "OSPF not written: " + ("no router id and no written IPv4 interface to take one from"
+                     if not rid else "none of its areas has a written port") + ".", lk, "manual", "Configure OSPF by hand.")
+            out.append((None, lk))
+            out += [(None, alk) for _, alk in areas]
+            return
+        lines = [f"{O} enable yes", f"{O} router-id {rid}"]
+        for x in o.get("redistribute") or []:
+            pn = self.rprofile(x)
+            (lines.append(f"{O} export-rules {pn} new-path-type ext-2") if pn else part.append(f"redistribution of {x}"))
+        out.append((lines, lk))
+        out += areas
+        if part:
+            self.say("warn", "routing", "OSPF written without: " + "; ".join(part) + ".", lk, "partial", "Add it by hand.")
+        self.add(lk, "changed" if chg else "converted", chg, target=f"virtual router default, router id {rid}")
+        self.say("info", "routing", "OSPF is written as a basic section (virtual router default; normal / stub / NSSA "
+                 "areas with default options, interfaces broadcast with default metric and timers). Authentication, "
+                 "costs, timers, summaries and OSPFv3 are not carried: add them on the target.")
 
     # ---- IPsec ----
     def vpns(self):

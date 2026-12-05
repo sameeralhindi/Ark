@@ -326,3 +326,18 @@ def key_of(kind, obj):
     if kind == "route":
         return f"{obj['dst']} via {obj.get('gateway') or '-'} on {obj.get('interface') or '-'}"
     return obj if isinstance(obj, str) else obj["name"]
+
+
+# ---- IP family (IPv6 round, 2026-12-05) -------------------------------------------------------------
+def family(a):
+    """IP family of an address dict (host/subnet/range) or a bare value ('2001:db8::/64', '10.0.0.1-10.0.0.9'):
+    4, 6, or 0 (fqdn / geo / any / group / unknown)."""
+    if isinstance(a, dict):
+        if a.get("type") not in ("host", "subnet", "range"):
+            return 0
+        a = a.get("value")
+    v = str(a or "").strip().split("-")[0].split("/")[0].strip()
+    try:
+        return ipaddress.ip_address(v).version
+    except ValueError:
+        return 0

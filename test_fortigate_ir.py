@@ -67,8 +67,22 @@ def closed_world(tc, text, ports):
         tc.assertTrue(set(e.get("member")) <= names("firewall vip"))
     for e in d.get("system zone", []):
         tc.assertTrue(set(e.get("interface")) <= ifs - zones)
-    for e in d.get("router static", []):
+    for e in d.get("router static", []) + d.get("router static6", []):
         tc.assertIn(e.get1("device"), ifs - zones)
+    a6 = names("firewall address6") | names("firewall addrgrp6") | {"all"}       # FortiGate's own IPv6 namespace
+    for e in d.get("firewall policy", []):
+        tc.assertTrue(set((e.get("srcaddr6") or []) + (e.get("dstaddr6") or [])) <= a6, e.get("srcaddr6"))
+        tc.assertTrue(e.get("srcaddr") or e.get("srcaddr6"), e.name)              # a policy needs one family
+    for e in d.get("firewall addrgrp6", []):
+        tc.assertTrue(set(e.get("member")) <= names("firewall address6") | names("firewall addrgrp6"), e.get("member"))
+    for e in d.get("firewall address6", []):
+        tc.assertLessEqual(len(e.name), 79, e.name)
+    for c in root.children:                      # routing settings blocks: interfaces must be written/mapped ports
+        if c.kind == "config" and c.name in ("router bgp", "router ospf"):
+            for n in c.walk():
+                if n.kind == "line" and n.key in ("update-source", "passive-interface"):
+                    tc.assertTrue({v for v, _ in n.vals} <= ifs - zones, n.vals)
+            tc.assertNotIn("password", fgt.write(c))
     for e in d.get("vpn ipsec phase2-interface", []):
         tc.assertIn(e.get1("phase1name"), names("vpn ipsec phase1-interface"))
     return d
@@ -138,8 +152,8 @@ class ReadFixtures(unittest.TestCase):
         self.assertEqual(r["5"]["users"], ["Engineers"])
         self.assertEqual(r["6"]["schedule"], "business-hours")
         self.assertEqual(r["9"]["action"], "deny")
-        self.assertNotIn("20", r)                        # policy6
-        self.assertTrue(any("IPv6 policies" in x for x in msgs(m["notes"])))
+        self.assertEqual((r["20"]["src"], r["20"]["dst"], r["20"]["services"]), (["all_v6"], ["plc6"], ["MODBUS"]))  # policy6
+        self.assertEqual({a["name"]: a["value"] for a in m["addresses"]}["plc6"], "2001:db8:30::/64")
         self.assertTrue(any("business-hours" in x for x in msgs(m["notes"], "warn")))
         self.assertEqual({i["name"]: i["zone"] for i in m["interfaces"]}, {"port1": "", "port2": "internal-zone", "port3": "internal-zone"})
 
@@ -1273,6 +1287,182 @@ class VdomsAndHitCounts(unittest.TestCase):
         self.assertEqual(F.parse_hitcounts(IPROPE_6X * 2, "root"), {"2": 663, "5": 1})       # the same paste twice
         csv_ = "ID,VDOM,Hit Count\n1,OFFICE,7\n1,root,0\n"
         self.assertEqual(F.parse_hitcounts(csv_, "OFFICE"), {"1": 7})
+
+
+# ---- IPv6, BGP and OSPF (docs/features-api.md "IPv6, dynamic routing and trust features") ---------------------------
+V6 = os.path.join("extra", "ark-synthetic-ipv6-bgp-ospf.conf")      # syntax sources: docs/research/fortigate.md
+
+
+class IPv6AndRouting(unittest.TestCase):
+    def test_read_synthetic(self):
+        m = load(V6)
+        self.assertEqual(model.validate(m), [])
+        self.assertEqual({i["name"]: i.get("ip6", "") for i in m["interfaces"]},
+                         {"wan1": "2001:db8:100::2/64", "internal1": "2001:db8:1::1/64", "dmz": "2001:db8:2::1/64", "lo0": ""})
+        a = {x["name"]: (x["type"], x["value"]) for x in m["addresses"]}
+        self.assertEqual((a["pool6"], a["web6"], a["updates6"]), (("range", "2001:db8:2::100-2001:db8:2::1ff"),
+                         ("host", "2001:db8:2::10"), ("fqdn", "updates.example.com")))
+        self.assertEqual(a["LAN4_v6"], ("subnet", "2001:db8:4::/64"))       # same name as an IPv4 object: renamed
+        g = {x["name"]: x["members"] for x in m["addr_groups"]}
+        self.assertEqual((g["WEB"], g["WEB_v6"]), (["web4"], ["web6", "pool6"]))
+        r = {x["id"]: x for x in m["rules"]}
+        self.assertEqual((r["1"]["src"], r["1"]["dst"], r["1"]["nat"]), (["LAN4", "LAN6", "LAN4_v6"], ["all_v4", "all_v6"], True))
+        self.assertEqual((r["2"]["src"], r["2"]["dst"], r["4"]["dst"], r["4"]["action"]), (["all_v6"], ["WEB_v6"], ["updates6"], "deny"))
+        self.assertEqual([(x["dst"], x["gateway"], x["interface"], x["distance"]) for x in m["routes"]],
+                         [("0.0.0.0/0", "198.51.100.1", "wan1", 10), ("::/0", "2001:db8:100::1", "wan1", 10),
+                          ("2001:db8:50::/48", "2001:db8:2::254", "dmz", 20)])
+        b = m["bgp"]
+        self.assertEqual((b["asn"], b["router_id"], b["networks"], b["redistribute"]),
+                         (65010, "10.255.255.1", ["10.1.0.0/24", "2001:db8:1::/64"], ["connected", "static"]))
+        nb = {n["ip"]: n for n in b["neighbors"]}
+        self.assertEqual(list(nb), ["198.51.100.1", "2001:db8:100::1", "10.255.255.2", "203.0.113.9"])
+        self.assertEqual((nb["10.255.255.2"]["update_source"], nb["203.0.113.9"]["ebgp_multihop"], nb["203.0.113.9"]["shutdown"],
+                          nb["198.51.100.1"]["description"], nb["2001:db8:100::1"]["remote_as"]), ("lo0", 3, True, "ISP-A", 64500))
+        self.assertEqual(m["ospf"], {"router_id": "10.255.255.1", "passive": ["internal1"], "redistribute": ["static"],
+                                     "areas": [{"id": "0.0.0.0", "networks": ["10.1.0.0/24"], "interfaces": []},
+                                               {"id": "0.0.0.1", "networks": ["172.16.0.0/24"], "interfaces": []}]})
+        self.assertNotIn("REDACTED", json.dumps(m))                      # the neighbor password is never read
+        w = msgs(m["notes"], "warn")
+        for s in ("198.51.100.1 uses a password", "route-map-in", "activate disable", "NAT66", "OSPFv3"):
+            self.assertTrue(any(s in x for x in w), s)
+        led = {(x["kind"], x["name"]): x["status"] for x in m["ledger"]}
+        self.assertEqual((led[("nat", "web-nat66")], led[("ospf", "router ospf6")]), ("manual", "manual"))
+
+    def test_read_bgp_ospf_fixtures(self):
+        m = load("fgt72-hq-vdom.conf")
+        self.assertEqual((m["bgp"]["asn"], m["bgp"]["neighbors"], m["bgp"]["networks"]), (65000, [], ["10.10.0.0/16", "172.16.10.0/24"]))
+        led = {(x["kind"], x["name"]) for x in m["ledger"] if x["status"] == "manual"}
+        self.assertTrue({("bgp", "neighbor-group SPOKES-WAN1"), ("bgp", "neighbor-range 1")} <= led, led)
+        self.assertEqual((m["ospf"]["areas"], m["ospf"]["redistribute"]),
+                         ([{"id": "0.0.0.0", "networks": ["10.10.254.0/29", "10.10.99.0/24"], "interfaces": []}], ["connected"]))
+        self.assertTrue(any("default-information-originate" in x for x in msgs(m["notes"], "warn")))
+        b = load(os.path.join("extra", "bf-bgp.conf"))["bgp"]
+        self.assertEqual((b["asn"], [(n["ip"], n["remote_as"], n["update_source"]) for n in b["neighbors"]], b["networks"]),
+                         (1, [("2.2.2.2", 1, "port1"), ("11.11.11.2", 4294967295, "")], ["3.3.3.0/24", "4.4.4.0/24"]))
+        self.assertIsNone(load("fgt72-small.conf")["bgp"])
+
+    def test_round_trip(self):
+        m = load(V6)
+        out = F.write(m, {"ifmap": ident(m), "keep_names": True})
+        text = out["files"][0]["content"]
+        d = closed_world(self, text, [i["name"] for i in m["interfaces"]])
+        self.assertIn("config ipv6\n            set ip6-address 2001:db8:100::2/64\n        end", text)
+        self.assertEqual({e.name for e in d["firewall address6"]}, {"LAN6", "LAN4_v6", "web6", "pool6", "updates6"})
+        self.assertEqual([(e.name, e.get("member")) for e in d["firewall addrgrp6"]], [("WEB_v6", ["web6", "pool6"])])
+        pol = {e.get1("name"): e for e in d["firewall policy"]}
+        self.assertEqual(len(pol), 4)                                     # FortiOS 7 carries both families in one policy
+        self.assertEqual((pol["web-in-dual"].get("dstaddr"), pol["web-in-dual"].get("dstaddr6")), (["WEB"], ["WEB_v6"]))
+        self.assertIsNone(pol["web-in-v6"].get("srcaddr"))                # IPv6 only: no IPv4 address fields
+        self.assertEqual(pol["lan-out-dual"].get1("nat"), "enable")       # FortiGate to FortiGate: same NAT as the source
+        self.assertIn("config network6\n        edit 0\n            set prefix6 2001:db8:1::/64", text)
+        self.assertIn('set passive-interface "internal1"', text)
+        self.assertNotRegex(text, "REDACTED|password")
+        back = F.read(renumber(text))
+        key = lambda r: (r["name"], r["action"], r["src"], r["dst"], r["services"], r["nat"], r["log"])
+        self.assertEqual([key(r) for r in back["rules"]], [key(r) for r in m["rules"]])
+        ad = lambda mm: {(a["name"], a["type"], a["value"]) for a in mm["addresses"]}
+        self.assertEqual(ad(back), ad(m))
+        gr = lambda mm: {g["name"]: g["members"] for g in mm["addr_groups"]}
+        self.assertEqual(gr(back), gr(m))
+        rt = lambda mm: [(x["dst"], x["gateway"], x["interface"], x["distance"]) for x in mm["routes"]]
+        self.assertEqual(rt(back), rt(m))
+        i6 = lambda mm: {i["name"]: i.get("ip6") for i in mm["interfaces"]}
+        self.assertEqual(i6(back), i6(m))
+        self.assertEqual((back["bgp"], back["ospf"]), (m["bgp"], m["ospf"]))
+        led = {(x["kind"], x["name"]): x["status"] for x in out["ledger"]}
+        self.assertEqual((led[("bgp", "AS 65010")], led[("ospf", "OSPF")], led[("addr_group", "WEB_v6")],
+                          led[("route", "::/0 via 2001:db8:100::1 on wan1")]), ("converted",) * 4)
+
+    def test_mixed_families_from_another_vendor(self):
+        m = mk(vendor="asa",
+               interfaces=[model.iface("inside", ip="10.0.0.1/24", ip6="2001:db8:a::1/64"), model.iface("outside", ip="198.51.100.2/24")],
+               addresses=[model.addr("h4", "host", "10.0.0.5"), model.addr("h6", "host", "2001:db8:a::5"),
+                          model.addr("n6", "subnet", "2001:db8:b::/48"), model.addr("web", "fqdn", "example.com")],
+               addr_groups=[{"name": "MIX", "members": ["h4", "h6"], "comment": ""}],
+               rules=[model.rule(1, name="mix-out", src_if=["inside"], dst_if=["outside"], src=["MIX"], action="accept", nat=True),
+                      model.rule(2, name="v4-to-v6", src_if=["inside"], dst_if=["outside"], src=["h4"], dst=["n6"], action="accept"),
+                      model.rule(3, name="fqdn6", src_if=["inside"], dst_if=["outside"], src=["h6"], dst=["web"])],
+               routes=[model.route("2001:db8:c::/48", "2001:db8:a::fe"), model.route("2001:db8:d::/48", "10.0.0.254")])
+        out = F.write(m, {"ifmap": {"inside": {"port": "port1"}, "outside": {"port": "port2"}}, "keep_names": True})
+        text = out["files"][0]["content"]
+        d = closed_world(self, text, ["port1", "port2"])
+        self.assertEqual([(e.name, e.get("member")) for e in d["firewall addrgrp"]], [("MIX", ["h4"])])
+        self.assertEqual([(e.name, e.get("member")) for e in d["firewall addrgrp6"]], [("MIX", ["h6"])])
+        pol = {e.get1("name"): e for e in d["firewall policy"]}
+        self.assertEqual(set(pol), {"mix-out", "mix-out_v6", "fqdn6"})    # NAT only for IPv4: the IPv6 part on its own
+        self.assertEqual((pol["mix-out"].get("srcaddr"), pol["mix-out"].get("srcaddr6"), pol["mix-out"].get1("nat")), (["MIX"], None, "enable"))
+        self.assertEqual((pol["mix-out_v6"].get("srcaddr6"), pol["mix-out_v6"].get("dstaddr6"), pol["mix-out_v6"].get1("nat")), (["MIX"], ["all"], ""))
+        self.assertEqual((pol["fqdn6"].get("dstaddr6"), pol["fqdn6"].get("dstaddr")), (["web"], None))
+        self.assertEqual([e.get1("type") for e in d["firewall address6"] if e.name == "web"], ["fqdn"])
+        self.assertEqual([(e.get1("dst"), e.get1("device")) for e in d["router static6"]], [("2001:db8:c::/48", "port1")])
+        self.assertIn("set ip6-address 2001:db8:a::1/64", text)
+        led = {(x["kind"], x["name"]): x["status"] for x in out["ledger"]}
+        self.assertEqual((led[("addr_group", "MIX")], led[("rule", "1")], led[("rule", "2")],
+                          led[("route", "2001:db8:d::/48 via 10.0.0.254 on -")]), ("changed", "changed", "skipped", "unsupported"))
+
+    def test_routing_from_another_vendor(self):
+        nb = lambda ip, ra, **kw: dict({"ip": ip, "remote_as": ra, "description": "", "update_source": "", "shutdown": False,
+                                        "ebgp_multihop": 0}, **kw)
+        m = mk(vendor="huawei", interfaces=[model.iface("GE0/0/1", ip="10.0.1.1/24"), model.iface("GE0/0/2", ip="10.0.2.1/24"),
+                                            model.iface("LoopBack0", kind="loopback", ip="10.255.0.1/32")],
+               bgp={"asn": "1.10", "router_id": "10.255.0.1", "redistribute": ["connected", "eigrp"],
+                    "neighbors": [nb("10.0.1.2", 65001, description="peer", update_source="LoopBack0", ebgp_multihop=True),
+                                  nb("10.0.2.2", "x"), nb("2001:db8::2", 65002)],
+                    "networks": ["10.0.1.0/24", "2001:db8:1::/64", "bogus"]},
+               ospf={"router_id": "", "passive": ["GE0/0/2", "Vlanif9"], "redistribute": ["static"],
+                     "areas": [{"id": 0, "networks": ["2001:db8:5::/64"], "interfaces": ["GE0/0/1", "GE0/0/9"]},
+                               {"id": "bad", "networks": [], "interfaces": []}]})
+        out = F.write(m, {"ifmap": {"GE0/0/1": {"port": "port1"}, "GE0/0/2": {"port": "port2"}}})
+        text = out["files"][0]["content"]
+        closed_world(self, text, ["port1", "port2"])
+        bgp, ospf = text[text.index("config router bgp"):text.index("config router ospf")], text[text.index("config router ospf"):]
+        self.assertIn("set as 65546", bgp)                                # asdot 1.10 -> asplain
+        self.assertIn('edit "10.0.1.2"\n            set remote-as 65001\n            set description "peer"\n'
+                      '            set ebgp-enforce-multihop enable\n            set ebgp-multihop-ttl 255', bgp)
+        self.assertIn('edit "2001:db8::2"', bgp)
+        self.assertNotIn("10.0.2.2", bgp)
+        self.assertNotIn("update-source", bgp)                            # LoopBack0 is not mapped
+        self.assertIn("set prefix6 2001:db8:1::/64", bgp)
+        self.assertNotIn('redistribute "eigrp"', bgp)                                  # no such FortiOS source
+        self.assertIn("set prefix 10.0.1.0 255.255.255.0\n            set area 0.0.0.0", ospf)
+        self.assertIn('set passive-interface "port2"', ospf)
+        self.assertNotRegex(ospf, r"(?m)^ +set router-id")
+        led = {(x["kind"], x["name"]): x["status"] for x in out["ledger"]}
+        self.assertEqual((led[("bgp", "AS 1.10")], led[("bgp", "neighbor 10.0.1.2")], led[("bgp", "neighbor 10.0.2.2")],
+                          led[("bgp", "neighbor 2001:db8::2")], led[("ospf", "OSPF")], led[("ospf", "area 0.0.0.0")]),
+                         ("partial", "partial", "manual", "converted", "partial", "partial"))
+        w = " ".join(msgs(out["notes"], "warn"))
+        for s in ("update source LoopBack0 is not mapped", "network 'bogus'", "redistribution of 'eigrp'", "OSPFv3",
+                  "interface GE0/0/9 (not mapped)", "passive interface Vlanif9", "area 'bad'", "router ID"):
+            self.assertIn(s, w)
+        self.assertTrue(any("redistribute6" in x for x in msgs(out["notes"], "info")))
+        bad = F.write(mk(bgp={"asn": "0", "neighbors": []}), {"ifmap": {}})
+        self.assertTrue(any("not a valid AS number" in x for x in msgs(bad["notes"], "error")))
+
+    def test_other_vendors_to_fortigate(self):
+        """Every fixture of the other vendors: closed world (IPv6 tables and routing included); BGP/OSPF written."""
+        import migrate
+        seen = {"address6": 0, "bgp": 0, "ospf": 0}
+        for v in migrate.VENDORS:
+            if v == "fortigate":
+                continue
+            for f in fixture_files(v):
+                with open(f, "rb") as h:
+                    data = h.read()
+                m = migrate.read(v, data if v in migrate.BYTES_IN else data.decode("utf-8", "replace"), f)
+                ifmap = ident(m, skip=())
+                out = F.write(m, {"ifmap": ifmap})
+                self.assertFalse([x for x in out["notes"] if x["area"] == "output" and "could not be written" in x["msg"]], f)
+                text = out["files"][0]["content"]
+                d = closed_world(self, text, [x["port"] for x in ifmap.values()])
+                seen["address6"] += len(d.get("firewall address6", []))
+                if m.get("bgp") and F._asplain(m["bgp"].get("asn")):
+                    self.assertIn("config router bgp", text, f)
+                    seen["bgp"] += 1
+                if m.get("ospf"):
+                    self.assertIn("config router ospf", text, f)
+                    seen["ospf"] += 1
+        self.assertTrue(all(seen.values()), seen)
 
 
 if __name__ == "__main__":

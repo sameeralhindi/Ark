@@ -60,7 +60,9 @@ class Conf:
         self.root = fgt.parse(text)
         self.head = fgt.header(self.root)
         if not self.head.get("model"):
-            raise ValueError("This does not look like a FortiGate backup: the first line should start with #config-version=FG...")
+            raise ValueError(f"The first line of this FortiGate backup is not understood: {self.head['raw'][:80]}"
+                             if self.head.get("raw") else "This does not look like a FortiGate backup: the first line "
+                             "should start with #config-version=FG...")
         if self.head.get("vdom") == "1" or any(c.kind == "config" and c.name == "vdom" for c in self.root.children):
             self.multivdom = True
         else:

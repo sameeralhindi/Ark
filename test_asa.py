@@ -385,7 +385,7 @@ class Fixtures(unittest.TestCase):
         out = asa.write(m, {"ifmap": ident_map(m)})["files"][0]["content"]
         self.assertIn("access-list outside_access_in extended permit object-group WEB-SVCS any4 object-group "
                       "DMZ-SERVERS\n", out)                                    # writer maps public back to real
-        self.assertNotIn("OUTSIDE_IN:8", r)                                 # any6 rule
+        self.assertEqual((r["OUTSIDE_IN:8"]["src"], r["OUTSIDE_IN:8"]["dst"]), (["any6"], ["any6"]))   # any6 rule kept
         self.assertEqual(r["PARTNER_IN:2"]["services"], ["ROUTING-PROTOS"])
         self.assertEqual(r["GLOBAL_POLICY:2"]["src_if"], [ANY])
         ids = [x["id"] for x in m["rules"]]
@@ -400,7 +400,8 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(m["rules"][0]["id"], "ACL_GRAY_MGMT_OUT:1")          # outbound ACL first
         self.assertNotIn("ACL_OUTSIDE_IN:4", r)                               # to-the-box 'interface OUTSIDE'
         g = {x["name"]: x for x in m["addr_groups"]}
-        self.assertEqual(len(g["OBJG_FMC"]["members"]), 2)                    # IPv6 members dropped
+        self.assertEqual(len(g["OBJG_FMC"]["members"]), 4)                    # IPv6 members kept (IPv6 round)
+        self.assertIn("2001:c5fc:ffff:2222::31", [a["value"] for a in m["addresses"] if a["name"] in g["OBJG_FMC"]["members"]])
         self.assertEqual(svcdef(m, "tcp_49")["dst"], [[49, 49]])              # tacacs
         self.assertTrue(any("ACL_GRAY_MGMT_OUT" in x and "DISABLED" in x for x in msgs(m, "error")))
 
@@ -485,11 +486,11 @@ class Synthetic(unittest.TestCase):
         a = {x["name"]: x for x in self.m["addresses"]}
         self.assertEqual((a["RNG"]["type"], a["RNG"]["value"]), ("range", "10.1.1.50-10.1.1.60"))
         self.assertEqual((a["FQ"]["type"], a["FQ"]["value"]), ("fqdn", "updates.example.com"))
-        self.assertNotIn("V6", a)
+        self.assertEqual((a["V6"]["type"], a["V6"]["value"]), ("subnet", "2001:db8::/64"))     # IPv6 round
         self.assertEqual(a["DMZ-SRV"]["comment"], "dmz server")
         g = {x["name"]: x for x in self.m["addr_groups"]}
-        self.assertEqual(g["SERVERS"]["members"], ["h_10.1.1.10", "n_172.16.0.0_24", "DMZ-SRV", "NESTED"])
-        self.assertNotIn("ONLY6", g)
+        self.assertEqual(g["SERVERS"]["members"], ["h_10.1.1.10", "n_172.16.0.0_24", "DMZ-SRV", "n_2001_db8___64", "NESTED"])
+        self.assertEqual(g["ONLY6"]["members"], ["n_2001_db8_1___64"])
         self.assertEqual(svcdef(self.m, "DNS-BOTH")["proto"], "tcp-udp")
         self.assertEqual(svcdef(self.m, "PING")["icmp_type"], 8)
         self.assertEqual((svcdef(self.m, "GRE")["proto"], svcdef(self.m, "GRE")["ipproto"]), ("ip", 47))
@@ -534,9 +535,10 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(r["OUTSIDE_IN:20"]["line"], 20)
 
     def test_left_out_with_notes(self):
-        for rid, word in (("OUTSIDE_IN:17", "IPv6"), ("OUTSIDE_IN:18", "own interface"), ("OUTSIDE_IN:22", "IPv6")):
-            self.assertNotIn(rid, self.r)
-            self.assertTrue(any(rid in x and word in x for x in msgs(self.m)), rid)
+        self.assertNotIn("OUTSIDE_IN:18", self.r)                                       # to the box itself
+        self.assertTrue(any("OUTSIDE_IN:18" in x and "own interface" in x for x in msgs(self.m)))
+        self.assertEqual((self.r["OUTSIDE_IN:17"]["src"], self.r["OUTSIDE_IN:17"]["dst"]), (["any6"], ["any6"]))  # IPv6 kept
+        self.assertEqual(self.r["OUTSIDE_IN:22"]["dst"], ["ONLY6"])
         r = self.r["OUTSIDE_IN:23"]                                                      # F5: kept disabled, dst any
         self.assertEqual((r["enabled"], r["dst"]), (False, [ANY]))
         self.assertIn("netmask", r["disabled_why"])
@@ -548,7 +550,7 @@ class Synthetic(unittest.TestCase):
         r = self.r
         self.assertEqual(r["OUTSIDE_IN:3"]["dst_if"], ["inside"])
         self.assertTrue(r["OUTSIDE_IN:3"]["guessed"])
-        self.assertEqual(r["OUTSIDE_IN:5"]["dst_if"], ["inside", "dmz"])                 # group spans two nets
+        self.assertEqual(r["OUTSIDE_IN:5"]["dst_if"], ["inside", "dmz", "outside"])      # two nets + IPv6 via ::/0
         self.assertEqual(r["OUTSIDE_IN:6"]["dst_if"], ["inside", "users", "dmz"])         # any: mode A, no mgmt/spare/self/same level
         self.assertEqual(r["OUTSIDE_IN:21"]["dst_if"], ["inside"])                       # static route
         self.assertEqual(r["INSIDE_IN:2"]["dst_if"], ["inside"])                         # intra-interface permitted
@@ -603,7 +605,8 @@ class Synthetic(unittest.TestCase):
     def test_routes_vpn_misc(self):
         rt = self.m["routes"]
         self.assertEqual([(x["dst"], x["interface"], x["distance"]) for x in rt],
-                         [("0.0.0.0/0", "outside", 1), ("10.9.0.0/16", "inside", 1), ("198.18.0.0/15", "outside", 5)])
+                         [("0.0.0.0/0", "outside", 1), ("10.9.0.0/16", "inside", 1), ("198.18.0.0/15", "outside", 5),
+                          ("::/0", "outside", 1)])
         self.assertEqual(rt[2]["comment"], "track 1")
         self.assertTrue(any("Tunneled" in x for x in msgs(self.m)))
         v = self.m["vpns"][0]
@@ -1309,11 +1312,11 @@ class AsaStage(unittest.TestCase):
     def test_reader_ledger_and_unparsed(self):
         m = asa.read(SYN)
         led = rows(m)
-        for key, st in ((("address", "V6"), "unsupported"), (("addr_group", "ONLY6"), "unsupported"),
-                        (("route", "::/0 via 2001:db8::1 on outside"), "unsupported"),
-                        (("route", "0.0.0.0/0 via 203.0.113.9 on outside"), "manual"),        # tunneled
-                        (("route", "router ospf 1"), "manual"), (("nat", "nat-7"), "manual"),
-                        (("nat", "V6-nat"), "unsupported"), (("rule", "OUTSIDE_IN:17"), "unsupported"),
+        for k in (("address", "V6"), ("addr_group", "ONLY6"), ("route", "::/0 via 2001:db8::1 on outside"),
+                  ("rule", "OUTSIDE_IN:17"), ("route", "router ospf 1")):                  # IPv6 round: read now
+            self.assertNotIn(k, led)
+        for key, st in ((("route", "0.0.0.0/0 via 203.0.113.9 on outside"), "manual"),        # tunneled
+                        (("nat", "nat-7"), "manual"), (("nat", "V6-nat"), "manual"),          # NAT66: note only
                         (("rule", "OUTSIDE_IN:18"), "manual"), (("rule", "OUTSIDE_IN:14"), "manual"),
                         (("other", "some-weird-command"), "ignored"), (("other", "failover"), "ignored")):
             self.assertEqual(led[key]["status"], st, key)
@@ -1838,14 +1841,15 @@ class ReviewRound2(unittest.TestCase):
         acl = {i["name"]: i.get("acl") for i in m["interfaces"]}
         self.assertEqual((acl["outside"], acl["inside"]), (True, False))      # inside: no access-group in the file
 
-    def test_groups_that_lost_ipv6_members_are_partial(self):
+    def test_groups_with_ipv6_members_are_kept(self):
+        """IPv6 round: mixed groups keep their IPv6 members (split per family where the target needs it)."""
         for tgt in ("fortigate", "sophos", "asa"):
             out, _, led = conv(fix("asa95-stig-fw.cfg"), tgt)
-            self.assertEqual(led[("addr_group", "OBJG_GREY_NET")]["status"], "partial", tgt)
-            self.assertIn("IPv6 member", led[("addr_group", "OBJG_GREY_NET")]["reason"], tgt)
-            st = led[("rule", "ACL_GRAY_MGMT_IN:4")]["status"]
-            self.assertIn(st, ("partial", "disabled", "manual", "unsupported"), tgt)
-            self.assertNotEqual(st, "converted", tgt)
+            row = led[("addr_group", "OBJG_GREY_NET")]
+            self.assertIn(row["status"], ("converted", "changed"), tgt)
+            self.assertNotIn("left out", row["reason"], tgt)                       # no member lost
+            self.assertIn(led[("rule", "ACL_GRAY_MGMT_IN:4")]["status"], ("converted", "changed"), tgt)
+        self.assertEqual(row["status"], "converted")                                   # ASA groups mix families
 
     def test_f5_note_does_not_count_option_disabled_rules(self):
         out, _, led = conv(fix("asa95-stig-fw.cfg"), "fortigate", opts={"asa_unref_acls": True})
@@ -2009,6 +2013,226 @@ class MultiContext(unittest.TestCase):
         self.assertEqual(m["hostname"], "CUST-A")
         self.assertFalse([x for x in msgs(m) if "context" in x.lower()])
         self.assertEqual([(r["src_if"], r["action"]) for r in m["rules"]], [(["outside"], "accept")])
+
+
+
+# ---- IPv6, BGP and OSPF (docs/features-api.md "IPv6, dynamic routing and trust features"; docs/research/asa.md) ----
+DUAL = "asa920-synthetic-ipv6-routing.cfg"
+SECRETS = ("FAKEBGPKEY9", "FAKEOSPFKEY1")
+DUAL_MAP = {"wan1": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0},
+            "lan": {"port": "GigabitEthernet0/1", "nameif": "inside", "level": 100}}
+
+
+def dual_model(**bgp):
+    """A non-ASA source (FortiGate-like) with IPv6 and basic BGP/OSPF, some of it beyond what the ASA writer takes."""
+    m = model.empty("fortigate", hostname="fgt-dual")
+    m["interfaces"] = [model.iface("wan1", ip="203.0.113.2/30", ip6="2001:db8:ffff::2/64", role="wan"),
+                       model.iface("lan", ip="10.1.0.1/24", ip6="2001:db8:1::1/64", role="lan")]
+    m["addresses"] = [model.addr("LAN6", "subnet", "2001:db8:1::/64"), model.addr("WEB6", "host", "2001:db8:1::80"),
+                      model.addr("R6", "range", "2001:db8:1::10-2001:db8:1::1f")]
+    m["addr_groups"] = [{"name": "MIX", "members": ["WEB6", "R6"], "comment": ""}]
+    m["services"] = [model.svc("HTTPS", "tcp", [[443, 443]])]
+    m["rules"] = [model.rule("1", name="lan6-out", src_if=["lan"], dst_if=["wan1"], src=["LAN6"], action="accept"),
+                  model.rule("2", name="web6-in", src_if=["wan1"], dst_if=["lan"], dst=["MIX"], services=["HTTPS"],
+                             action="accept")]
+    m["routes"] = [model.route("::/0", "2001:db8:ffff::1", "wan1", 10), model.route("2001:db8:40::/48", "", "lan")]
+    nb = lambda ip, ras, **kw: dict({"ip": ip, "remote_as": ras, "description": "", "update_source": "",
+                                     "shutdown": False, "ebgp_multihop": None}, **kw)
+    m["bgp"] = dict({"asn": 65010, "router_id": "10.255.0.1", "neighbors": [
+        nb("203.0.113.1", 64500, description="isp"), nb("2001:db8:ffff::1", 64500, update_source="wan1", ebgp_multihop=2),
+        nb("10.9.9.9", 65010, update_source="dmz9"), nb("not-an-ip", 1)],
+        "networks": ["10.1.0.0/24", "2001:db8:1::/64"], "redistribute": ["connected", "rip"]}, **bgp)
+    m["ospf"] = {"router_id": "10.255.0.1", "areas": [{"id": "0.0.0.0", "networks": ["10.1.0.0/24", "2001:db8:1::/64"],
+                                                       "interfaces": ["lan"]}], "passive": ["lan"],
+                 "redistribute": ["static", "bgp"]}
+    return m
+
+
+class Ipv6Routing(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = asa.read(fix(DUAL), DUAL)
+        cls.out = asa.write(cls.m, {"ifmap": ident_map(cls.m)})
+        cls.t = cls.out["files"][0]["content"]
+        cls.m2 = asa.read(cls.t)
+
+    def test_reader_ipv6(self):
+        m = self.m
+        self.assertEqual({i["name"]: i["ip6"] for i in m["interfaces"]},
+                         {"outside": "2001:db8:ffff::2/64", "inside": "2001:db8:1::1/64", "dmz": "2001:db8:10::1/64"})
+        a = {x["name"]: x for x in m["addresses"]}
+        self.assertEqual([(a[n]["type"], a[n]["value"]) for n in ("LAN6", "WEB6", "RANGE6")],
+                         [("subnet", "2001:db8:1::/64"), ("host", "2001:db8:10::80"),
+                          ("range", "2001:db8:1::100-2001:db8:1::1ff")])
+        self.assertEqual({model.family(a[x]) for x in {g["name"]: g for g in m["addr_groups"]}["WEB-DUAL"]["members"]},
+                         {4, 6})                                               # ASA groups mix families
+        r = by_id(m)
+        self.assertEqual((r["OUTSIDE_IN:2"]["src"], r["OUTSIDE_IN:2"]["dst"]), (["any6"], ["any6"]))
+        self.assertEqual(svcdef(m, r["OUTSIDE_IN:2"]["services"][0])["proto"], "icmp6")
+        self.assertEqual(a[r["INSIDE_IN:4"]["dst"][0]]["value"], "2001:db8:10::/64")   # inline IPv6 prefix
+        self.assertEqual(r["INSIDE_IN:1"]["dst_if"], ["outside", "dmz"])           # ::/0 and the connected dmz /64
+        self.assertEqual([(x["dst"], x["gateway"], x["interface"], x["distance"]) for x in m["routes"] if ":" in x["dst"]],
+                         [("::/0", "2001:db8:ffff::1", "outside", 1), ("2001:db8:40::/48", "2001:db8:1::fe", "inside", 5)])
+        led = rows(m)
+        self.assertEqual(led[("nat", "LAN6-nat")]["status"], "manual")             # NAT66: note only
+        self.assertIn("NAT66", led[("nat", "LAN6-nat")]["reason"])
+        self.assertEqual(led[("route", "ipv6 router ospf 1")]["status"], "manual")  # OSPFv3: note only
+        self.assertFalse([x for x in msgs(m) if "outside (ipv6 enable" in x])     # implied by the address
+
+    def test_reader_bgp_ospf_and_no_secrets(self):
+        b, o = self.m["bgp"], self.m["ospf"]
+        self.assertEqual((b["asn"], b["router_id"]), (65010, "10.255.0.1"))
+        nb = {n["ip"]: n for n in b["neighbors"]}
+        self.assertEqual(list(nb), ["203.0.113.1", "10.1.0.2", "198.51.100.9", "2001:db8:ffff::1"])
+        self.assertEqual((nb["203.0.113.1"]["remote_as"], nb["203.0.113.1"]["description"]), (64500, "ISP-A transit"))
+        self.assertEqual(nb["10.1.0.2"]["update_source"], "inside")
+        self.assertEqual((nb["198.51.100.9"]["ebgp_multihop"], nb["198.51.100.9"]["shutdown"]), (3, True))
+        self.assertEqual(b["networks"], ["10.1.0.0/24", "2001:db8:1::/64"])
+        self.assertEqual(b["redistribute"], ["connected", "static"])
+        for w in ("password", "route-map ISP-IN", "redistribute static only in address-family ipv4"):
+            self.assertIn(w, b["lost"])
+        self.assertEqual(rows(self.m)[("bgp", "AS 65010")]["status"], "partial")
+        self.assertEqual(o["router_id"], "10.255.0.1")
+        self.assertEqual([(a["id"], a["networks"], a["interfaces"]) for a in o["areas"]],
+                         [("0.0.0.0", ["10.1.0.0/24"], ["inside"]), ("0.0.0.1", ["172.16.10.0/24"], ["dmz"])])
+        self.assertEqual(o["redistribute"], ["static"])
+        self.assertIn("keys are never read", o["lost"])
+        for k in SECRETS:                                                       # never read, never printed
+            self.assertNotIn(k, json.dumps(self.m))
+            self.assertNotIn(k, json.dumps(self.out))
+
+    def test_writer_asa_syntax(self):
+        t = self.t
+        for line in (" ipv6 address 2001:db8:ffff::2/64", "object network WEB6\n host 2001:db8:10::80",
+                     "object network RANGE6\n range 2001:db8:1::100 2001:db8:1::1ff",
+                     "object network LAN6\n subnet 2001:db8:1::/64",
+                     "access-list outside_access_in extended permit object-group WEB-PORTS any object-group WEB-DUAL\n",
+                     "access-list inside_access_in extended permit ip object LAN6 any6\n",
+                     "access-list inside_access_in extended permit ip object LAN4 any4\n",
+                     "ipv6 route outside ::/0 2001:db8:ffff::1 1\n", "ipv6 route inside 2001:db8:40::/48 2001:db8:1::fe 5\n",
+                     "router bgp 65010\n address-family ipv4 unicast\n  bgp router-id 10.255.0.1\n"
+                     "  neighbor 203.0.113.1 remote-as 64500\n  neighbor 203.0.113.1 description ISP-A transit\n"
+                     "  neighbor 203.0.113.1 activate\n",
+                     "  neighbor 10.1.0.2 update-source inside\n", "  neighbor 198.51.100.9 ebgp-multihop 3\n",
+                     "  network 10.1.0.0 mask 255.255.255.0\n",
+                     " address-family ipv6 unicast\n  neighbor 2001:db8:ffff::1 remote-as 64500\n"
+                     "  neighbor 2001:db8:ffff::1 activate\n  network 2001:db8:1::/64\n",
+                     "router ospf 1\n router-id 10.255.0.1\n network 10.1.0.0 255.255.255.0 area 0.0.0.0\n"
+                     " network 172.16.10.0 255.255.255.0 area 0.0.0.1\n redistribute static subnets\n"):
+            self.assertIn(line, t)
+        self.assertNotIn("nat (inside,outside) dynamic interface ipv6", t)       # NAT66 never written
+        led = rows(self.out)
+        self.assertEqual((led[("bgp", "AS 65010")]["status"], led[("ospf", "OSPF")]["status"]), ("partial", "partial"))
+        self.assertEqual(self.out["stats"]["dynamic_routing"], 2)
+        sec = {f["name"]: f["content"] for f in self.out["files"]}
+        self.assertIn("router bgp 65010", next(v for k, v in sec.items() if k.startswith("07-routes")))
+
+    def test_round_trip(self):
+        """ASA -> model -> ASA -> model keeps the IPv6 objects, rules, routes and the basic BGP/OSPF sections."""
+        m, m2 = self.m, self.m2
+        self.assertFalse([x for x in msgs(m2, "error")])
+        self.assertEqual([(i["name"], i["ip6"]) for i in m2["interfaces"]], [(i["name"], i["ip6"]) for i in m["interfaces"]])
+        v6 = lambda mm: sorted(a["value"] for a in mm["addresses"] if model.family(a) == 6)
+        self.assertEqual(v6(m2), v6(m))
+        fam = lambda mm: [(r["action"], sorted({model.family(a) for x in r["src"] + r["dst"] for a in
+                                                 flatten_vals(mm, x)})) for r in mm["rules"]]
+        self.assertEqual(fam(m2), fam(m))
+        self.assertEqual(sorted((r["dst"], r["gateway"], r["interface"]) for r in m2["routes"]),
+                         sorted((r["dst"], r["gateway"], r["interface"]) for r in m["routes"]))
+        strip = lambda d: {k: v for k, v in d.items() if k != "lost"}
+        self.assertEqual(strip(m2["bgp"]), dict(strip(m["bgp"]), redistribute=["connected", "static"]))
+        self.assertEqual(strip(m2["ospf"]), strip(m["ospf"]))
+        self.assertNotIn("lost", m2["ospf"])                                     # what is left is all written
+        again = asa.write(m2, {"ifmap": ident_map(m2)})["files"][0]["content"]
+        dyn = lambda t: [x for x in t[t.index("\nrouter bgp"):].splitlines() if not x.startswith("!")]
+        self.assertEqual(dyn(again), dyn(self.t))                                # second pass: same BGP/OSPF lines
+
+    def test_writer_from_another_vendor(self):
+        out = asa.write(dual_model(), {"ifmap": DUAL_MAP})
+        t, led = out["files"][0]["content"], rows(out)
+        for line in (" ipv6 address 2001:db8:ffff::2/64\n", "ipv6 route outside ::/0 2001:db8:ffff::1 10\n",
+                     "access-list inside_access_in extended permit ip object LAN6 any6\n",
+                     "object-group network MIX\n network-object object WEB6\n network-object object R6\n",
+                     "  neighbor 2001:db8:ffff::1 ebgp-multihop 2\n  neighbor 2001:db8:ffff::1 update-source outside\n",
+                     "  neighbor 10.9.9.9 remote-as 65010\n  neighbor 10.9.9.9 activate\n",
+                     "  network 2001:db8:1::/64\n  redistribute connected\n",
+                     " network 10.1.0.0 255.255.255.0 area 0.0.0.0\n redistribute static subnets\n"
+                     " redistribute bgp 65010 subnets\n"):
+            self.assertIn(line, t)
+        self.assertRegex(t, r"permit object HTTPS any6 object-group MIX\n")       # model any -> any6 (IPv6 dst)
+        cfg = "\n".join(x for x in t.splitlines() if not x.startswith("!"))          # '! Warning:' lines name them
+        for bad in ("redistribute rip", "not-an-ip", "passive-interface", "update-source dmz9", "network 2001:db8:1::/64 area"):
+            self.assertNotIn(bad, cfg)
+        self.assertEqual(led[("route", "2001:db8:40::/48 via - on lan")]["status"], "manual")   # no gateway
+        b, o = led[("bgp", "AS 65010")], led[("ospf", "OSPF")]
+        self.assertEqual((b["status"], o["status"]), ("partial", "partial"))
+        for w in ("redistribute rip", "not-an-ip", "dmz9"):
+            self.assertIn(w, b["reason"])
+        for w in ("passive", "2001:db8:1::/64 (IPv6 is OSPFv3"):
+            self.assertIn(w, o["reason"])
+        self.assertTrue(any("9.3(2)" in n["msg"] and "9.18(2)" in n["msg"] for n in out["notes"]))
+        self.assertFalse(msgs(asa.read(t), "error"))
+
+    def test_what_the_asa_cannot_take_is_not_written(self):
+        out = asa.write(dual_model(asn="65010.70000"), {"ifmap": DUAL_MAP})        # asdot part > 65535
+        t, led = out["files"][0]["content"], rows(out)
+        self.assertNotIn("router bgp", t)
+        self.assertEqual(led[("bgp", "AS 65010.70000")]["status"], "manual")
+        self.assertIn("redistribute bgp (BGP is not written)", led[("ospf", "OSPF")]["reason"])
+        m = dual_model()
+        m["ospf"]["areas"] = [{"id": "0.0.0.0", "networks": ["2001:db8:1::/64"], "interfaces": []}]
+        out = asa.write(m, {"ifmap": DUAL_MAP})
+        self.assertNotIn("router ospf", out["files"][0]["content"])
+        self.assertEqual(rows(out)[("ospf", "OSPF")]["status"], "manual")
+        out = asa.write(dual_model(asn="4200000000"), {"ifmap": DUAL_MAP})            # 4-byte AS: 1-4294967295
+        self.assertIn("router bgp 4200000000\n", out["files"][0]["content"])
+
+    def test_cross_vendor_sources(self):
+        """Other vendors' IPv6/BGP/OSPF fixtures -> ASA: valid output that the ASA reader reads back."""
+        cases = (("huawei", "usg6000e-synthetic-ipv6-routing.cfg"), ("paloalto", "extra/ark-synthetic-ipv6-bgp-ospf-set.txt"),
+                 ("sophos", "sfos-ipv6-synthetic.xml"), ("fortigate", "extra/bf-bgp.conf"), ("fortigate", "fgt72-small.conf"))
+        for vendor, name in cases:
+            path = os.path.join(HERE, "fixtures", vendor, name)
+            if not os.path.exists(path):
+                continue
+            with self.subTest(name):
+                import migrate
+                text = rd(path)
+                src = migrate.read(migrate.detect(text), text, name)
+                out, t, led = conv(text, "asa")
+                back = asa.read(t)
+                self.assertFalse([x for x in msgs(back, "error")], name)
+                if any(i.get("ip6") for i in src["interfaces"]):
+                    self.assertIn(" ipv6 address ", t)
+                for r in src["routes"]:                                           # every IPv6 route: a row
+                    if model.family(r["dst"]) == 6:
+                        self.assertIn(led[("route", model.key_of("route", r))]["status"], ("converted", "manual"), name)
+                if "\nipv6 route " in t:
+                    self.assertTrue(any(model.family(r["dst"]) == 6 for r in back["routes"]), name)
+                if src.get("bgp"):
+                    self.assertTrue(any(k == "bgp" for k, _ in led), name)
+                    if "router bgp" in t:
+                        self.assertTrue({n["ip"] for n in back["bgp"]["neighbors"]} <=
+                                        {n["ip"] for n in src["bgp"]["neighbors"]}, name)
+                if src.get("ospf") and "router ospf" in t:
+                    self.assertTrue(back["ospf"]["areas"], name)
+
+    def test_asa_source_to_other_targets(self):
+        """The dual-stack fixture runs into the other writers without errors; keys never reach any output."""
+        for tgt in ("fortigate", "sophos"):
+            with self.subTest(tgt):
+                out, t, led = conv(fix(DUAL), tgt)
+                blob = json.dumps(out, default=str)
+                self.assertIn("2001:db8:10::80", blob)
+                for k in SECRETS:
+                    self.assertNotIn(k, blob)
+
+
+def flatten_vals(m, name):
+    """Address dicts behind a rule field name (groups flattened; 'any' -> family 0)."""
+    a, _ = model.index(m)
+    groups = {g["name"]: g for g in m["addr_groups"]}
+    return [a.get(x) or x for x in model.flatten(name, groups)]
 
 
 if __name__ == "__main__":

@@ -1,0 +1,139 @@
+firewall-name ark-lab-v6
+interface X0
+    ip-assignment LAN static
+        ip 192.168.10.1 netmask 255.255.255.0
+        exit
+    management https
+    management ping
+    exit
+interface ipv6 X0
+    ipv6-traffic
+    ip-assignment static
+        ip 2001:db8:10::1
+        prefix-length 64
+        exit
+    exit
+interface X1
+    ip-assignment WAN static
+        ip 203.0.113.2 netmask 255.255.255.248
+        gateway 203.0.113.1
+        exit
+    exit
+interface ipv6 X1
+    ipv6-traffic
+    ip-assignment static
+        ip 2001:db8:ffff::2
+        prefix-length 64
+        gateway fe80::1
+        exit
+    exit
+interface X2
+    ip-assignment DMZ static
+        ip 172.16.20.1 netmask 255.255.255.0
+        exit
+    exit
+address-object ipv4 "Corp LAN"
+    network 192.168.10.0 255.255.255.0
+    zone LAN
+    exit
+address-object ipv6 "v6 LAN"
+    network 2001:db8:10:: /64
+    zone LAN
+    exit
+address-object ipv6 "v6 Web"
+    host 2001:db8:20::80
+    zone DMZ
+    exit
+address-object ipv6 "v6 Pool"
+    range 2001:db8:10::100 2001:db8:10::1ff
+    zone LAN
+    exit
+address-object ipv4 "Web4"
+    host 172.16.20.80
+    zone DMZ
+    exit
+address-group ipv6 "v6 Servers"
+    address-object ipv6 "v6 Web"
+    exit
+address-group ipv4 "All Web"
+    address-object ipv4 "Web4"
+    address-object ipv6 "v6 Web"
+    exit
+service-object "Ping6" icmpv6 echo-request
+    exit
+service-object "Web 443" tcp 443 443
+    exit
+access-rule ipv6 from LAN to WAN action allow source address name "v6 LAN" service any destination address any
+    name "v6 out"
+    priority manual 1
+    enable
+    exit
+access-rule ipv6 from WAN to DMZ action allow source address any service name "Web 443" destination address group "v6 Servers"
+    name "v6 web in"
+    priority manual 1
+    logging
+    enable
+    exit
+access-rule ipv4 from WAN to DMZ action allow source address any service name "Web 443" destination address group "All Web"
+    name "web both"
+    priority manual 1
+    enable
+    exit
+access-rule ipv6 from LAN to WAN action allow source address any service name "Ping6" destination address any
+    name "ping6 out"
+    priority manual 2
+    enable
+    exit
+route-policy ipv6 interface X0 metric 1 source any destination network 2001:db8:99:: /48 service any gateway host 2001:db8:10::fe distance value 5
+    name "v6 branch"
+    exit
+route-policy ipv4 interface X2 metric 1 source any destination network 10.50.0.0 255.255.0.0 service any gateway host 172.16.20.254 distance value 10
+    name "v4 lab"
+    exit
+nat-policy ipv6 inbound X0 outbound X1 source name "v6 LAN" translated-source original destination any translated-destination original service any translated-service original
+    name "nat66 out"
+    exit
+routing
+    mode advanced
+    bgp
+        configure terminal
+        router bgp 65010
+         bgp router-id 203.0.113.2
+         neighbor 203.0.113.1 remote-as 64500
+         neighbor 203.0.113.1 description ISP A uplink
+         neighbor 203.0.113.1 password PLACEHOLDER-NOT-A-SECRET
+         neighbor 203.0.113.1 route-map ISP-IN in
+         neighbor 198.51.100.9 remote-as 65010
+         neighbor 198.51.100.9 update-source X0
+         neighbor 198.51.100.9 shutdown
+         neighbor 2001:db8:ffff::1 remote-as 64500
+         network 192.168.10.0/24
+         network 172.16.20.0 mask 255.255.255.0
+         redistribute connected
+         redistribute static route-map STATIC-OUT
+         address-family ipv6 unicast
+          neighbor 2001:db8:ffff::1 activate
+          network 2001:db8:10::/48
+         exit-address-family
+         exit
+        route-map ISP-IN permit 10
+         set local-preference 200
+        ip prefix-list LAN-ONLY seq 5 permit 192.168.10.0/24
+        end
+        write
+        exit
+    ospf
+        configure terminal
+        router ospf
+         ospf router-id 192.168.10.1
+         network 192.168.10.0/24 area 0.0.0.0
+         network 172.16.20.0 255.255.255.0 area 1
+         passive-interface X2
+         redistribute static
+         area 1 stub
+         area 0.0.0.0 authentication message-digest
+         exit
+        end
+        write
+        exit
+    exit

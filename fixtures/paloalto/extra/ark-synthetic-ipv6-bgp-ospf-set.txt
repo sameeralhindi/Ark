@@ -1,0 +1,131 @@
+# Ark synthetic PAN-OS 11.1 set configuration: IPv6, BGP and OSPF (written for Ark, not a device export).
+# Syntax sources: docs/research/paloalto.md (pan-os-python network.py paths, PAN-OS docs for BGP/MP-BGP/redistribution).
+# Addresses are RFC 5737 / RFC 1918 / RFC 3849 (2001:db8::/32). No keys or passwords.
+set deviceconfig system hostname PA-V6-LAB
+set network interface ethernet ethernet1/1 layer3 ip 203.0.113.2/29
+set network interface ethernet ethernet1/1 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/1 layer3 ipv6 address 2001:db8:ffff::2/64 enable-on-interface yes
+set network interface ethernet ethernet1/2 layer3 ip 10.1.0.1/24
+set network interface ethernet ethernet1/2 layer3 ipv6 enabled yes
+set network interface ethernet ethernet1/2 layer3 ipv6 address 2001:db8:1::1/64 enable-on-interface yes
+set network interface ethernet ethernet1/2 layer3 ipv6 address 2001:db8:1::2/64 enable-on-interface yes
+set network interface ethernet ethernet1/3 layer3 ip 10.2.0.1/24
+set network interface ethernet ethernet1/3 layer3 units ethernet1/3.30 tag 30
+set network interface ethernet ethernet1/3 layer3 units ethernet1/3.30 ip 10.30.0.1/24
+set network interface ethernet ethernet1/3 layer3 units ethernet1/3.30 ipv6 enabled yes
+set network interface ethernet ethernet1/3 layer3 units ethernet1/3.30 ipv6 address 2001:db8:30::1/64
+set network interface ethernet ethernet1/4 layer3 ip 10.4.0.1/24
+set network interface ethernet ethernet1/4 layer3 ipv6 address 2001:db8:44::1/64
+set network interface loopback units loopback.1 ip 10.255.0.1/32
+set network interface loopback units loopback.1 ipv6 enabled yes
+set network interface loopback units loopback.1 ipv6 address 2001:db8:ff::1/128
+set network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3 ethernet1/3.30 ethernet1/4 loopback.1 ]
+set network virtual-router default routing-table ip static-route default destination 0.0.0.0/0
+set network virtual-router default routing-table ip static-route default nexthop ip-address 203.0.113.1
+set network virtual-router default routing-table ip static-route default interface ethernet1/1
+set network virtual-router default routing-table ipv6 static-route v6-default destination ::/0
+set network virtual-router default routing-table ipv6 static-route v6-default nexthop ipv6-address 2001:db8:ffff::1
+set network virtual-router default routing-table ipv6 static-route v6-default interface ethernet1/1
+set network virtual-router default routing-table ipv6 static-route v6-lab destination 2001:db8:100::/48
+set network virtual-router default routing-table ipv6 static-route v6-lab nexthop ipv6-address fe80::1
+set network virtual-router default routing-table ipv6 static-route v6-lab interface ethernet1/3
+set network virtual-router default routing-table ipv6 static-route v6-lab admin-dist 20
+set network virtual-router default routing-table ipv6 static-route v6-null destination 2001:db8:dead::/48
+set network virtual-router default routing-table ipv6 static-route v6-null nexthop discard
+set network virtual-router default protocol redist-profile connected-out filter type connect
+set network virtual-router default protocol redist-profile connected-out priority 1
+set network virtual-router default protocol redist-profile connected-out action redist
+set network virtual-router default protocol redist-profile static-lab filter type static
+set network virtual-router default protocol redist-profile static-lab filter destination 10.99.0.0/16
+set network virtual-router default protocol redist-profile static-lab priority 2
+set network virtual-router default protocol redist-profile static-lab action redist
+set network virtual-router default protocol bgp enable yes
+set network virtual-router default protocol bgp router-id 10.255.0.1
+set network virtual-router default protocol bgp local-as 65001
+set network virtual-router default protocol bgp install-route yes
+set network virtual-router default protocol bgp redist-rules 10.1.0.0/24 address-family-identifier ipv4
+set network virtual-router default protocol bgp redist-rules 10.1.0.0/24 enable yes
+set network virtual-router default protocol bgp redist-rules 10.1.0.0/24 set-origin igp
+set network virtual-router default protocol bgp redist-rules 2001:db8:1::/64 address-family-identifier ipv6
+set network virtual-router default protocol bgp redist-rules 2001:db8:1::/64 enable yes
+set network virtual-router default protocol bgp redist-rules connected-out address-family-identifier ipv4
+set network virtual-router default protocol bgp redist-rules connected-out enable yes
+set network virtual-router default protocol bgp redist-rules static-lab enable yes
+set network virtual-router default protocol bgp peer-group isp type ebgp
+set network virtual-router default protocol bgp peer-group isp enable yes
+set network virtual-router default protocol bgp peer-group isp peer isp-a peer-address ip 203.0.113.1
+set network virtual-router default protocol bgp peer-group isp peer isp-a peer-as 64500
+set network virtual-router default protocol bgp peer-group isp peer isp-a local-address interface ethernet1/1
+set network virtual-router default protocol bgp peer-group isp peer isp-a enable yes
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 enable-mp-bgp yes
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 address-family-identifier ipv6
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 subsequent-address-family-identifier unicast yes
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 peer-address ip 2001:db8:ffff::1
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 peer-as 64500
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 local-address interface ethernet1/1
+set network virtual-router default protocol bgp peer-group isp peer isp-a-v6 enable yes
+set network virtual-router default protocol bgp peer-group isp peer partner peer-address ip 198.51.100.9
+set network virtual-router default protocol bgp peer-group isp peer partner peer-as 64510
+set network virtual-router default protocol bgp peer-group isp peer partner local-address interface loopback.1
+set network virtual-router default protocol bgp peer-group isp peer partner connection-options multihop 2
+set network virtual-router default protocol bgp peer-group isp peer partner enable no
+set network virtual-router default protocol bgp peer-group core type ibgp
+set network virtual-router default protocol bgp peer-group core enable yes
+set network virtual-router default protocol bgp peer-group core peer dc-rr peer-address ip 10.2.0.2
+set network virtual-router default protocol bgp peer-group core peer dc-rr peer-as 65001
+set network virtual-router default protocol bgp peer-group core peer dc-rr local-address interface ethernet1/3
+set network virtual-router default protocol bgp peer-group core peer dc-rr enable yes
+set network virtual-router default protocol bgp policy export rules no-private match address-prefix 10.0.0.0/8 exact no
+set network virtual-router default protocol bgp policy export rules no-private action deny
+set network virtual-router default protocol bgp policy export rules no-private used-by isp
+set network virtual-router default protocol bgp policy export rules no-private enable yes
+set network virtual-router default protocol ospf enable yes
+set network virtual-router default protocol ospf router-id 10.255.0.1
+set network virtual-router default protocol ospf area 0.0.0.0 type normal
+set network virtual-router default protocol ospf area 0.0.0.0 interface ethernet1/2 enable yes
+set network virtual-router default protocol ospf area 0.0.0.0 interface ethernet1/2 passive yes
+set network virtual-router default protocol ospf area 0.0.0.0 interface ethernet1/3 enable yes
+set network virtual-router default protocol ospf area 0.0.0.0 interface ethernet1/3 link-type p2p
+set network virtual-router default protocol ospf area 0.0.0.10 type stub accept-summary yes
+set network virtual-router default protocol ospf area 0.0.0.10 interface ethernet1/3.30 enable yes
+set network virtual-router default protocol ospf export-rules connected-out new-path-type ext-2
+set network virtual-router default protocol ospfv3 enable yes
+set zone untrust network layer3 ethernet1/1
+set zone trust network layer3 [ ethernet1/2 ethernet1/3.30 ethernet1/4 loopback.1 ]
+set zone dc network layer3 ethernet1/3
+set address v4-lan ip-netmask 10.1.0.0/24
+set address v6-lan ip-netmask 2001:db8:1::/64
+set address v6-web ip-netmask 2001:db8:30::10/128
+set address v6-web description "web server, IPv6"
+set address v6-pool ip-range 2001:db8:30::100-2001:db8:30::1ff
+set address-group dual-lan static [ v4-lan v6-lan ]
+set service t443 protocol tcp port 443
+set rulebase security rules lan-out from trust
+set rulebase security rules lan-out to untrust
+set rulebase security rules lan-out source dual-lan
+set rulebase security rules lan-out destination any
+set rulebase security rules lan-out source-user any
+set rulebase security rules lan-out application any
+set rulebase security rules lan-out service any
+set rulebase security rules lan-out action allow
+set rulebase security rules web-v6 from untrust
+set rulebase security rules web-v6 to trust
+set rulebase security rules web-v6 source any
+set rulebase security rules web-v6 destination [ v6-web v6-pool 2001:db8:30::20 ]
+set rulebase security rules web-v6 source-user any
+set rulebase security rules web-v6 application any
+set rulebase security rules web-v6 service t443
+set rulebase security rules web-v6 action allow
+set rulebase nat rules lan-pat from trust
+set rulebase nat rules lan-pat to untrust
+set rulebase nat rules lan-pat source v4-lan
+set rulebase nat rules lan-pat destination any
+set rulebase nat rules lan-pat service any
+set rulebase nat rules lan-pat source-translation dynamic-ip-and-port interface-address interface ethernet1/1
+set rulebase nat rules npt-lan nat-type nptv6
+set rulebase nat rules npt-lan from trust
+set rulebase nat rules npt-lan to untrust
+set rulebase nat rules npt-lan source v6-lan
+set rulebase nat rules npt-lan destination any
+set rulebase nat rules npt-lan service any
+set rulebase nat rules npt-lan source-translation static-ip translated-address 2001:db8:ffff:1::/64

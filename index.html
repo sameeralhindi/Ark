@@ -179,6 +179,7 @@ details.card>summary{cursor:pointer}.opt label{display:flex;gap:6px;align-items:
  </div>
  <nav class="steps" id="steps"></nav>
  <input class="hsearch" id="q" placeholder="Search this page  (Ctrl+F)" autocomplete="off">
+ <button class="hbtn" title="Save or open a project (both files and every choice, encrypted for this Windows user)" onclick="projMenu(this)" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-file"/></svg><span class="small">Project</span></button>
  <button class="hbtn" title="Make a safe copy of a config to share (removes passwords, keys, real IPs and names)" onclick="go('sanitize')" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-shield"/></svg><span class="small">Sanitize</span></button>
  <button class="hbtn" title="Guide: steps, export / load per vendor, limits, checklist (printable)" onclick="guide()"><svg class="ic"><use href="#i-help"/></svg></button>
  <button class="hbtn" id="theme" title="Switch light / dark"><svg class="ic"><use href="#i-moon"/></svg></button>
@@ -201,7 +202,8 @@ const S = {sum: null, tgt: null, ports: null, map: {}, host: "", header: "source
   // page memory only (never localStorage): options, review resolutions, rule decisions, VPN keys, analysis
   opts: null, decisions: {}, resolved: {}, vpnKeys: {}, force: false, dirty: false, autoZones: {}, mgmtUnlock: false,
   an: null, dupKeep: {}, mergeHist: [], sup: null, supKey: "", ruleF: "",
-  hits: {}, scope: {}, errs: null, ms: null};   // hits: rule id -> count; scope: {vdoms, vdom} / {contexts} of the source
+  hits: {}, scope: {}, errs: null, ms: null,   // hits: rule id -> count; scope: {vdoms, vdom} / {contexts} of the source
+  tmodel: null, cap: null, eq: null, eqFor: null, renames: [], lastOp: ""};   // new box model + capacity; equivalence of run eqFor; bulk renames
 const PICK = {g: {}, a: {}, c: {}, d: {}, r: {}};   // ticked rows: g review gate, a rule analysis, c compare, d duplicates, r added routes
 const VL = {fortigate: "FortiGate", sophos: "Sophos Firewall", asa: "Cisco ASA", paloalto: "Palo Alto", huawei: "Huawei USG", sonicwall: "SonicWall"};
 const ZT = {sophos: 1, paloalto: 1, huawei: 1, sonicwall: 1};   // targets with a zone per mapped interface
@@ -369,7 +371,7 @@ function gTgtCard(t) {
 }
 async function chooseVendor(v) {
   busy(true, "Setting the new firewall...");
-  try { const j = await api("/api/target-vendor", {vendor: v}); S.tgtVendor = v; S.tgt = j.target; S.mig = null; S.minfo = null; S.res = null; resetRun(true); render(); }
+  try { const j = await api("/api/target-vendor", {vendor: v}); S.tgtVendor = v; S.tgt = j.target; S.mig = null; S.minfo = null; S.res = null; S.tmodel = null; resetRun(true); render(); }
   catch (e) { toast(e.message, true); }
   busy(false);
 }
@@ -409,8 +411,8 @@ async function loadFile(f, kind) {
       S.srcVendor = j.vendor; S.hits = {}; S.scope = {vdoms: j.vdoms, vdom: j.vdom, contexts: j.contexts};
       if (j.summary) { S.sum = j.summary; S.msum = null; S.host = j.summary.hostname; }
       else { S.msum = j.msummary; S.sum = null; S.host = j.msummary.hostname || ""; }
-    } else { S.tgtVendor = j.vendor; S.tgt = j.target; }
-    if (j.merges_undone) { S.mergeHist = []; S.an = null; }   // FortiGate to FortiGate copies the old file as it is
+    } else { S.tgtVendor = j.vendor; S.tgt = j.target; S.tmodel = null; }
+    if (j.merges_undone) { S.mergeHist = []; S.an = null; S.renames = []; S.lastOp = ""; }   // FortiGate to FortiGate copies the old file as it is
     if (j.ports) setPorts(j.ports);
     S.res = null; S.mig = null; S.minfo = null; if (kind === "source") S.routes = null; resetRun(kind === "target");
     toast((kind === "source" ? "Old firewall" : "New box") + " loaded: " + VL[j.vendor] + " " + (kind === "source" ? ((S.sum || S.msum).model || "") : (S.tgt.model || ""))
@@ -510,9 +512,22 @@ function sRouting() {
   return `<h2>Static routes</h2>` + table("rt", [{k: "id", l: "ID", cls: "num"}, {k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "device", l: "Interface", cls: "mono"},
       {k: "distance", l: "Distance", cls: "num"}, {k: "status", l: "Status", f: r => r.status === "disable" ? `<span class="tag n">disabled</span>` : r.blackhole ? `<span class="tag warn">blackhole</span>` : ""}, {k: "comment", l: "Comment"}],
       s.routes, {off: r => r.status === "disable"})
+    + (s.routing && s.routing.routes6.length ? `<h2 style="margin-top:16px">IPv6 static routes</h2>` + table("rt6", [{k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "distance", l: "Distance", cls: "num"}, {k: "comment", l: "Comment"}], s.routing.routes6) : "")
     + (s.policy_routes.length ? `<h2 style="margin-top:16px">Policy routes</h2>` + table("pr", [{k: "id", l: "ID", cls: "num"}, {k: "in", l: "In", cls: "mono"}, {k: "src", l: "Source", cls: "mono"}, {k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "out", l: "Out", cls: "mono"}], s.policy_routes) : "")
-    + `<h2 style="margin-top:16px">DHCP servers</h2>` + table("dh", [{k: "id", l: "ID", cls: "num"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "range", l: "Range", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "netmask", l: "Netmask", cls: "mono"}, {k: "dns", l: "DNS"}, {k: "status", l: "Status"}], s.dhcp)
-    + `<p class="mute small">Dynamic routing: ${s.dynamic_routing.length ? esc(s.dynamic_routing.join(", ")) : "none configured"}.</p>`;
+    + `<p class="mute small">Dynamic routing: ${s.dynamic_routing.length ? esc(s.dynamic_routing.join(", ")) : "none configured"}.</p>`
+    + (s.routing ? dynRouting(s.routing.bgp, s.routing.ospf) : "")
+    + `<h2 style="margin-top:16px">DHCP servers</h2>` + table("dh", [{k: "id", l: "ID", cls: "num"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "range", l: "Range", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "netmask", l: "Netmask", cls: "mono"}, {k: "dns", l: "DNS"}, {k: "status", l: "Status"}], s.dhcp);
+}
+function dynRouting(bgp, ospf) {   // BGP / OSPF as read into the model (what the conversion carries); passwords are never read
+  const none = x => x || `<span class="mute">none</span>`;
+  return (bgp ? `<h2 style="margin-top:16px">BGP <span class="tag n num">AS ${esc(bgp.asn)}</span>${bgp.router_id ? ` <span class="tag n mono">router-id ${esc(bgp.router_id)}</span>` : ""}</h2>`
+      + table("bgpn", [{k: "ip", l: "Neighbor", cls: "mono"}, {k: "remote_as", l: "Remote AS", cls: "num"}, {k: "description", l: "Description"}, {k: "update_source", l: "Update source", cls: "mono"},
+        {k: "ebgp_multihop", l: "eBGP multihop", cls: "num"}, {k: "shutdown", l: "Status", f: r => r.shutdown ? `<span class="tag n">shutdown</span>` : ""}], bgp.neighbors || [], {empty: "No neighbors."})
+      + `<div class="small" style="margin-top:4px"><span class="mute">Networks</span> ${none(chips(bgp.networks || []))} &middot; <span class="mute">Redistribute</span> ${none(chips(bgp.redistribute || []))}</div>` : "")
+    + (ospf ? `<h2 style="margin-top:16px">OSPF${ospf.router_id ? ` <span class="tag n mono">router-id ${esc(ospf.router_id)}</span>` : ""}</h2>`
+      + table("ospfa", [{k: "id", l: "Area", cls: "mono"}, {k: "type", l: "Type"}, {k: "networks", l: "Networks", f: r => chips(r.networks || [])}, {k: "interfaces", l: "Interfaces", f: r => chips(r.interfaces || [], "i")}], ospf.areas || [], {empty: "No areas."})
+      + `<div class="small" style="margin-top:4px"><span class="mute">Passive</span> ${none(chips(ospf.passive || [], "i"))} &middot; <span class="mute">Redistribute</span> ${none(chips(ospf.redistribute || []))}</div>` : "")
+    || `<p class="mute small">BGP / OSPF: none read.</p>`;
 }
 function sPolicies() {
   const s = S.sum;
@@ -550,17 +565,20 @@ function usedCell(r) { return r.used ? `<span class="num">${r.used}</span>` : `<
 function mergedAway(kinds) {   // name -> kept name; this summary shows the file as loaded, merges apply to the conversion only
   const o = {}; (S.mergeHist || []).filter(h => kinds.includes(h.kind)).forEach(h => (h.removed || h.remove || []).forEach(n => o[n] = h.keep)); return o;
 }
-const mgName = mg => r => `<b>${esc(r.name)}</b>${mg[r.name] ? ` <span class="tag n" title="Merged: the conversion uses the kept name">merged into ${esc(mg[r.name])}</span>` : ""}`;
+function renamedTo(kinds) {   // name as loaded -> name after every bulk rename (this summary shows the file as loaded)
+  const o = {}; (S.renames || []).filter(r => kinds.includes(r.kind)).forEach(r => { for (const k in o) if (r.map[o[k]] != null) o[k] = r.map[o[k]]; for (const k in r.map) if (!(k in o)) o[k] = r.map[k]; }); return o;
+}
+const mgName = (mg, rn) => r => `<b>${esc(r.name)}</b>${mg[r.name] ? ` <span class="tag n" title="Merged: the conversion uses the kept name">merged into ${esc(mg[r.name])}</span>` : ""}${rn && rn[r.name] ? ` <span class="tag n" title="Renamed: the conversion uses the new name">&rarr; ${esc(rn[r.name])}</span>` : ""}`;
 function sAddr() {
-  const s = S.sum, mg = mergedAway(["address", "addr_group"]);
-  return table("ad", [{k: "name", l: "Name", cls: "mono", f: mgName(mg)}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"},
+  const s = S.sum, mg = mergedAway(["address", "addr_group"]), rn = renamedTo(["address", "addr_group"]);
+  return renameBar("addresses") + table("ad", [{k: "name", l: "Name", cls: "mono", f: mgName(mg, rn)}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"},
       {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.addresses.concat(s.addresses6), {menu: "obj", off: r => !!mg[r.name]})
-    + `<h2 style="margin-top:16px">Address groups</h2>` + table("ag", [{k: "name", l: "Group", cls: "mono", f: mgName(mg)}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.addrgrps, {menu: "obj", off: r => !!mg[r.name]});
+    + `<h2 style="margin-top:16px">Address groups</h2>` + table("ag", [{k: "name", l: "Group", cls: "mono", f: mgName(mg, rn)}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.addrgrps, {menu: "obj", off: r => !!mg[r.name]});
 }
 function sSvc() {
-  const s = S.sum, mg = mergedAway(["service", "svc_group"]);
-  return table("sv", [{k: "name", l: "Name", cls: "mono", f: mgName(mg)}, {k: "category", l: "Category"}, {k: "value", l: "Ports", cls: "mono"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.services, {menu: "obj", off: r => !!mg[r.name]})
-    + `<h2 style="margin-top:16px">Service groups</h2>` + table("sg", [{k: "name", l: "Group", cls: "mono", f: mgName(mg)}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.svcgrps, {menu: "obj", off: r => !!mg[r.name]})
+  const s = S.sum, mg = mergedAway(["service", "svc_group"]), rn = renamedTo(["service", "svc_group"]);
+  return renameBar("services") + table("sv", [{k: "name", l: "Name", cls: "mono", f: mgName(mg, rn)}, {k: "category", l: "Category"}, {k: "value", l: "Ports", cls: "mono"}, {k: "comment", l: "Comment"}, {k: "used", l: "Used", f: usedCell}], s.services, {menu: "obj", off: r => !!mg[r.name]})
+    + `<h2 style="margin-top:16px">Service groups</h2>` + table("sg", [{k: "name", l: "Group", cls: "mono", f: mgName(mg, rn)}, {k: "members", l: "Members", f: r => chips(r.members)}, {k: "used", l: "Used", f: usedCell}], s.svcgrps, {menu: "obj", off: r => !!mg[r.name]})
     + (s.schedules.length ? `<h2 style="margin-top:16px">Schedules</h2>` + table("sc", [{k: "name", l: "Name"}, {k: "days", l: "Days"}, {k: "start", l: "Start", cls: "mono"}, {k: "end", l: "End", cls: "mono"}], s.schedules) : "");
 }
 function sNat() {
@@ -637,7 +655,7 @@ function mapView() {
      <div class="legend"><span><i style="background:var(--acc)"></i>mapped</span><span><i style="border-style:dashed"></i>in the built-in switch (<span class="mono">lan</span>)</span></div>
      <p class="small mute" style="margin:6px 0 0">Mapped switch ports leave the lan switch automatically.</p></div>
     ${optsCard()}
-    <div class="card"><h3>Convert</h3>
+    <div class="card"><h3>Convert</h3><div style="margin-bottom:8px">${capField()}</div>
      <label class="small mute" for="hn">New hostname</label><input id="hn" style="width:100%;margin:3px 0 10px" maxlength="35" value="${esc(S.host)}" oninput="S.host=this.value">
      <button class="pri" style="width:100%" ${dup ? "disabled" : ""} onclick="runConvert()">Convert and review &rarr;</button></div></div></div>`;
 }
@@ -681,7 +699,7 @@ function clearMap() { for (const k in S.map) S.map[k] = ""; store(mapKey(), S.ma
 async function runConvert() {
   busy(true, "Converting...");
   try {
-    S.res = await api("/api/convert", {mapping: S.map, hostname: S.host, header: S.header, opts: opts()});
+    S.res = await api("/api/convert", {mapping: S.map, hostname: S.host, header: S.header, opts: opts(), model: tmodel()});
     S.force = false;
     if (location.hash.startsWith("#review")) render(); else go("review");
   } catch (e) { toast(e.message, true); }
@@ -742,7 +760,7 @@ function selShown(tid, p) {
   selCount();
 }
 function fixHere(i) {
-  if (/^(interface|zone|port)/i.test(i.kind)) return "go('map')";
+  if (/^(interface|zone|port|capacity)/i.test(i.kind)) return "go('map')";
   if (/^(rule|policy)$/i.test(i.kind) && (i.id || i.name)) return `showRule(${jsq(i.id || i.name)})`;
   if (/^vpn/i.test(i.kind) && cross() && tunnels().length) return "document.getElementById('vpnk').scrollIntoView()";
   return "";
@@ -777,7 +795,7 @@ function review() {
   const kpi = (n, l, f, c) => `<button class="kpi" onclick="${f}"><b ${c ? `style="color:var(--${c})"` : ""}>${n}</b><span>${l}</span></button>`;
   const lc = {}; (r.ledger || []).forEach(l => lc[l.status] = (lc[l.status] || 0) + 1);
   const tabs = [["action", "Action required", open], ["auto", "Auto-resolved", auto.length], ["info", "Info", info.length], ["rules", "Rule analysis", an ? an.rules.length : null],
-    ["carry", "Not carried", (r.ledger || []).filter(l => l.status === "skipped").length]];
+    ["carry", "Not carried", (r.ledger || []).filter(l => l.status === "skipped").length], ["equiv", "Equivalence", S.eq && S.eqFor === r && !S.eq.error ? S.eq.differences.length : null]];
   return `<div class="row" style="margin-bottom:10px"><h1 style="margin:0">Review</h1><span class="tag n">${x ? `${esc(VL[S.srcVendor])} &rarr; ${esc(VL[S.tgtVendor])}` : `${esc(r.src.model)} ${esc(r.src.version)} &rarr; ${esc(r.tgt.model)} ${esc(r.tgt.version)}`}</span><span class="sp"></span>
    <button class="sm" onclick="go('map')">&larr; Change mapping</button>${x ? "" : `<button class="sm" onclick="download('report.html')">${ic("dl")} Migration report</button>`}</div>
   <div class="kpis">${kpi(`${open}<span class="mute" style="font-size:12px;font-weight:400"> open / ${act.length - open} done</span>`, "action required", "rtab('action')", open ? "bad" : "ok")}
@@ -790,7 +808,7 @@ function review() {
   ${open ? `<div class="help bad">${open} open &middot; Accept, Fixed outside or Fix here${S.force ? " &middot; export forced" : ""}</div>` : `<div class="help"><b>Ready to export</b></div>`}
   ${x ? vpnCard() : ""}
   <div class="card" style="padding:4px 8px"><div class="tabs" style="margin:0 0 6px">${tabs.map(([k, l, n]) => `<button class="${RTAB === k ? "on" : ""}" onclick="rtab('${k}')">${l}${n != null ? `<em>${n}</em>` : ""}</button>`).join("")}</div>
-   ${RTAB === "rules" ? ruleTab() : RTAB === "carry" ? carryTab(r) : gateTable(RTAB === "auto" ? auto : RTAB === "info" ? info : act)}</div>
+   ${RTAB === "rules" ? ruleTab() : RTAB === "carry" ? carryTab(r) : RTAB === "equiv" ? eqTab() : gateTable(RTAB === "auto" ? auto : RTAB === "info" ? info : act)}</div>
   ${x && r.problems && r.problems.length ? `<h2>Broken references in source (${r.problems.length})</h2><ul class="small">${r.problems.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
   ${x ? "" : `<h2 id="chg">Changes made (${r.changes.length})</h2>` + table("chg", [{k: "where", l: "Where"}, {k: "field", l: "Field", cls: "mono"}, {k: "old", l: "Was", cls: "mono"}, {k: "new", l: "Now", cls: "mono"}], r.changes)}
   <div class="row" style="margin-top:14px"><span class="sp"></span>${open && !S.force ? `<a href="#" class="small" onclick="exportAnyway(${open});return false">Export anyway (${open} unresolved)</a>` : ""}
@@ -989,19 +1007,21 @@ function copyAll() { const c = selected(); if (!c.length) return toast("No secti
 function dlCli() { download("cli", "ids=" + encodeURIComponent(selected().map(c => c.id).join(","))); }
 
 /* ---------- cross-vendor: summary of a Sophos / ASA / (model) file ---------- */
-const MTABS = [["overview", "Overview"], ["interfaces", "Interfaces"], ["rules", "Rules"], ["nat", "NAT"], ["routes", "Routes"], ["vpn", "VPN"],
+const MTABS = [["overview", "Overview"], ["interfaces", "Interfaces"], ["rules", "Rules"], ["nat", "NAT"], ["routes", "Routing"], ["vpn", "VPN"],
   ["addresses", "Addresses"], ["services", "Services"], ["duplicates", "Duplicates"], ["notes", "Notes"]];
 function msummaryView() {
   const m = S.msum, c = m.counts;
   const cnt = {interfaces: c.interfaces, rules: c.rules, nat: c.nat, routes: c.routes, vpn: c.vpns, addresses: c.addresses + c.addr_groups, services: c.services + c.svc_groups, duplicates: dupCount(), notes: m.notes.length};
   if (!MTABS.some(t => t[0] === TAB)) TAB = "overview";
-  const list = a => chips(a);
+  const list = a => chips(a), v6 = m.addresses.filter(a => /^[0-9a-f:]*:[0-9a-f:.\/-]*$/i.test(a.value || "") && ["host", "subnet", "range"].includes(a.type)).length;
   const views = {
     overview: () => `<div class="kpis">${[["interfaces", "interfaces"], ["zones", "zones"], ["rules", "rules"], ["nat", "NAT rules"], ["routes", "routes"], ["vpns", "VPNs"], ["addresses", "addresses"], ["addr_groups", "address groups"], ["services", "services"], ["svc_groups", "service groups"]]
         .map(([k, l]) => `<div class="kpi" style="cursor:default"><b>${c[k]}</b><span>${l}</span></div>`).join("")}</div>
+      ${v6 || m.bgp || m.ospf ? `<div class="help">${v6 ? `IPv6: ${v6} address objects` : ""}${m.bgp ? `${v6 ? " &middot; " : ""}BGP AS ${esc(m.bgp.asn)}, ${(m.bgp.neighbors || []).length} neighbors` : ""}${m.ospf ? `${v6 || m.bgp ? " &middot; " : ""}OSPF ${(m.ospf.areas || []).length} areas` : ""} &middot; <a href="#summary/routes">routing</a></div>` : ""}
       ${m.notes.length ? `<div class="help warn">${m.notes.length} notes &middot; <a href="#summary/notes">view</a></div>` : ""}
       ${m.zones.length ? `<h2>Zones</h2>` + table("mz", [{k: "name", l: "Zone", cls: "mono"}, {k: "interfaces", l: "Interfaces", f: r => list(r.interfaces)}], m.zones) : ""}`,
     interfaces: () => table("mi", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "kind", l: "Type"}, {k: "port", l: "Hardware port", cls: "mono"}, {k: "ip", l: "Address", cls: "mono"},
+        ...(m.rows.some(r => r.ip6) ? [{k: "ip6", l: "IPv6", cls: "mono"}] : []),
         {k: "zone", l: "Zone"}, {k: "level", l: "Security level", cls: "num"}, {k: "vlan", l: "VLAN", cls: "num"}, {k: "description", l: "Description"},
         {k: "refs", l: "Used by", cls: "num"}, {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag warn">down</span>`}], m.rows),
     rules: () => `<div class="row small" style="margin:0 0 6px"><span class="mute">First match wins &middot; <span class="tag warn">guessed</span> = destination taken from routes</span><span class="sp"></span>${hitsBtn()}</div>` + ruleBar()
@@ -1014,12 +1034,13 @@ function msummaryView() {
         {k: "orig_src", l: "Original source", cls: "mono"}, {k: "orig_dst", l: "Original destination", cls: "mono", f: r => esc(r.orig_dst) + (r.orig_port ? ":" + esc(r.orig_port) : "")},
         {k: "trans_src", l: "New source", cls: "mono"}, {k: "trans_dst", l: "New destination", cls: "mono", f: r => esc(r.trans_dst) + (r.trans_port ? ":" + esc(r.trans_port) : "")},
         {k: "enabled", l: "Status", f: r => r.enabled ? "" : `<span class="tag n">disabled</span>`}], m.nat, {empty: "No NAT in this file."}),
-    routes: () => table("mro", [{k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "distance", l: "Distance", cls: "num"}, {k: "comment", l: "Comment"}], m.routes),
+    routes: () => `<h2>Static routes</h2>` + table("mro", [{k: "dst", l: "Destination", cls: "mono"}, {k: "gateway", l: "Gateway", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "distance", l: "Distance", cls: "num"}, {k: "comment", l: "Comment"}], m.routes)
+      + dynRouting(m.bgp, m.ospf),
     vpn: () => table("mv", [{k: "name", l: "Tunnel", cls: "mono"}, {k: "interface", l: "Interface", cls: "mono"}, {k: "peer", l: "Peer", cls: "mono"}, {k: "ike", l: "IKE", cls: "num"},
         {k: "p1", l: "Phase 1", f: r => list(r.p1)}, {k: "p2", l: "Phase 2", f: r => list(r.p2)}, {k: "local", l: "Local networks", f: r => list(r.local)}, {k: "remote", l: "Remote networks", f: r => list(r.remote)}], m.vpns, {empty: "No VPN tunnels in this file."}),
-    addresses: () => table("ma", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "comment", l: "Comment"}], m.addresses)
+    addresses: () => renameBar("addresses") + table("ma", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "type", l: "Type"}, {k: "value", l: "Value", cls: "mono"}, {k: "comment", l: "Comment"}], m.addresses)
       + `<h2 style="margin-top:16px">Address groups</h2>` + table("mag", [{k: "name", l: "Group", cls: "mono"}, {k: "members", l: "Members", f: r => list(r.members)}], m.addr_groups),
-    services: () => table("ms", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "proto", l: "Protocol"},
+    services: () => renameBar("services") + table("ms", [{k: "name", l: "Name", cls: "mono", f: r => `<b>${esc(r.name)}</b>`}, {k: "proto", l: "Protocol"},
         {k: "dst", l: "Ports", cls: "mono", f: r => esc((r.dst || []).map(x => x[0] === x[1] ? x[0] : x[0] + "-" + x[1]).join(" ")) + (r.icmp_type != null ? "type " + r.icmp_type : "") + (r.ipproto != null ? "proto " + r.ipproto : "")}, {k: "comment", l: "Comment"}], m.services)
       + `<h2 style="margin-top:16px">Service groups</h2>` + table("msg", [{k: "name", l: "Group", cls: "mono"}, {k: "members", l: "Members", f: r => list(r.members)}], m.svc_groups),
     duplicates: dupView,
@@ -1100,7 +1121,7 @@ function xmapView() {
   <div class="card" style="padding:0"><div class="twrap" style="border:0;max-height:none"><table class="t"><thead><tr><th>Old interface</th><th>Type</th><th>Address</th><th>Old zone</th><th>Used by</th><th>New port</th>${head}<th></th></tr></thead><tbody>${body}</tbody></table></div></div>
   ${sv === "asa" ? routesCard() : ""}
   <div style="margin-top:10px">${optsCard()}</div>
-  <div class="row" style="margin-top:12px"><span class="mute small">${mapped} of ${rows.length} mapped</span><span class="sp"></span>
+  <div class="row" style="margin-top:12px"><span class="mute small">${mapped} of ${rows.length} mapped</span>${capField()}<span class="sp"></span>
    <button class="pri" ${hard.length ? `disabled title="${esc(hard.join("\n"))}"` : ""} onclick="runMigrate()">Convert and review &rarr;</button></div>`;
 }
 function resetIfmap() { S.ifmap = {}; S.autoZones = {}; for (const k in S.minfo.default) S.ifmap[k] = Object.assign({}, S.minfo.default[k]); store(xkey(), S.ifmap); S.mig = null; render(); }
@@ -1172,7 +1193,7 @@ async function runMigrate() {
     const ifmap = {};   // auto_zone: made by Auto-create zones (report: Zones created)
     for (const k in S.ifmap) ifmap[k] = S.autoZones[(S.ifmap[k] || {}).zone] ? Object.assign({}, S.ifmap[k], {auto_zone: true}) : S.ifmap[k];
     const o = opts(), reread = S.srcVendor === "asa" && S.msum && RO.some(k => (S.msum.read_opts || {})[k] !== o[k]);
-    S.mig = await api("/api/migrate", {ifmap, hostname: S.host, opts: o, vpn_keys: S.vpnKeys, decisions: S.decisions});
+    S.mig = await api("/api/migrate", {ifmap, hostname: S.host, opts: o, vpn_keys: S.vpnKeys, decisions: S.decisions, model: tmodel()});
     if (reread) await refreshSrc();
     S.force = false; S.dirty = false;
     if (location.hash === "#review") render(); else go("review");
@@ -1257,7 +1278,7 @@ function batchView() {
     ${cb("users", "Carry users & groups", "Names only: secrets never carry")}
     <div class="row" style="margin-top:8px"><span class="sp"></span><button class="pri" ${B.files.length && B.tgt ? "" : "disabled"} onclick="runBatch()">Convert ${B.files.length || ""} &rarr; ${esc(VL[B.tgt] || "...")}</button></div></div></div>
   ${B.res ? `<div class="row" style="margin:12px 0 6px"><h2 style="margin:0">Summary</h2><span class="tag n">${B.res.summary.length} files</span><span class="mute small">rules per ledger status</span>${(B.res.unused_map || []).length ? `<span class="tag warn" title="${esc(B.res.unused_map.join("\n"))}">map lines unused: ${esc(B.res.unused_map.slice(0, 5).join(", "))}${B.res.unused_map.length > 5 ? " ..." : ""}</span>` : ""}<span class="sp"></span><button class="pri" onclick="fetchUrl(B.res.url)">${ic("dl")} Download zip (${kb(B.res.size)})</button></div>`
-    + table("bats", Object.keys(B.res.summary[0] || {}).map(k => ({k, l: k, cls: k === "file" ? "mono" : k === "errors" ? "" : k === "notes" ? "small" : "num",
+    + table("bats", Object.keys(B.res.summary[0] || {}).map(k => ({k, l: k, cls: k === "file" ? "mono" : k === "errors" ? "" : k === "notes" || k === "differences" ? "small" : "num",
         f: k === "errors" ? r => /^failed/.test(r.errors) ? `<span class="tag bad">failed</span> <span class="small">${esc(r.errors.replace(/^failed:\s*/, ""))}</span>` : esc(r.errors) : undefined})), B.res.summary, {off: r => /^failed/.test(r.errors)}) : ""}`;
 }
 function batPick() { const p = document.createElement("input"); p.type = "file"; p.multiple = true; p.accept = ACCEPT; p.onchange = () => batAdd(p.files); p.click(); }
@@ -1279,8 +1300,8 @@ async function runBatch() {
 
 /* ---------- run state reset (new source / target) ---------- */
 function resetRun(keepAn) {
-  Object.assign(S, {opts: null, decisions: {}, resolved: {}, vpnKeys: {}, force: false, dirty: false, autoZones: {}});
-  if (!keepAn) Object.assign(S, {an: null, dupKeep: {}, mergeHist: []});
+  Object.assign(S, {opts: null, decisions: {}, resolved: {}, vpnKeys: {}, force: false, dirty: false, autoZones: {}, cap: null, eq: null, eqFor: null});
+  if (!keepAn) Object.assign(S, {an: null, dupKeep: {}, mergeHist: [], renames: [], lastOp: ""});
   for (const k in PICK) PICK[k] = {};
 }
 const sv = v => Array.isArray(v) ? v.join(" ") : v && typeof v === "object" ? JSON.stringify(v) : String(v ?? "");
@@ -1297,7 +1318,7 @@ function supportCard() {
   const data = rows.slice().sort((a, b) => gap(b) - gap(a) || (b.count !== 0) - (a.count !== 0));
   return `<details class="card" ${store("supOpen") === false ? "" : "open"} ontoggle="store('supOpen',this.open)"><summary><b>Support</b> <span class="mute small">${esc(VL[S.srcVendor])} &rarr; ${esc(VL[S.tgtVendor])}</span>
     <span class="tag ok">${c("supported")} supported</span> <span class="tag warn">${c("partial")} partial</span> <span class="tag n">${c("manual") + c("not supported")} manual / none</span>
-    ${g ? ` <span class="tag bad" title="Present in this file and not carried: plan them by hand">${g} gaps in this file</span>` : ""}</summary>
+    ${g ? ` <span class="tag bad" title="Present in this file and not carried: plan them by hand">${g} gaps in this file</span>` : ""}</summary>${capLine()}
    <div class="row" style="margin:6px 0"><span class="mute small">red = in this file, not carried &middot; grey = not in this file</span><span class="sp"></span>
     ${S.tgt ? `<button class="sm" onclick="fetchDl('report.html','kind=pre')">${ic("dl")} Pre-migration report</button>` : ""}</div>`
   + table("sup", [{k: "feature", l: "Feature", f: r => (gap(r) ? `<span class="mk" title="In this file, not carried"></span>` : "") + esc(r.feature)},
@@ -1455,7 +1476,7 @@ function dupView() {
       {k: "value", l: "Value", cls: "mono", f: x => esc(sv(x.value))},
       {k: "refs", l: "Refs", cls: "num", f: x => Object.values(x.refs || {}).reduce((a, b) => a + b, 0), sort: x => Object.values(x.refs || {}).reduce((a, b) => a + b, 0)}],
     d, {empty: an.error ? "Analysis failed: " + an.error : "No duplicate objects."})
-  + (hist.length ? `<div class="row" style="margin:14px 0 6px"><h2 style="margin:0">Merged (${hist.length})</h2><span class="sp"></span>${mg ? `<button class="sm" onclick="dupMerge(true)">Undo last merge</button>` : ""}</div>`
+  + (hist.length ? `<div class="row" style="margin:14px 0 6px"><h2 style="margin:0">Merged (${hist.length})</h2><span class="sp"></span>${mg && S.lastOp !== "rename" ? `<button class="sm" onclick="dupMerge(true)">Undo last merge</button>` : mg ? `<span class="mute small">undo the last rename first (Addresses / Services tab)</span>` : ""}</div>`
     + table("mh", [{k: "kind", l: "Kind"}, {k: "keep", l: "Kept", cls: "mono"}, {k: "remove", l: "Removed", f: h => chips(h.remove || h.removed || [])},
         {k: "refs", l: "References rewritten", cls: "num", f: h => esc(sv(h.refs ?? h.rewritten ?? ""))}], hist) : "");
 }
@@ -1466,8 +1487,144 @@ async function dupMerge(undo) {
   try {
     const j = await api(undo ? "/api/merge/undo" : "/api/merge", undo ? {} : {sets});
     S.an = j.analyze || null; S.mergeHist = j.history || []; S.dupKeep = {}; PICK.d = {}; S.mig = null; S.res = null;   // output is stale after a merge
-    try { const s = await apiGet("/api/session"); if (s.msummary) S.msum = s.msummary; } catch (e) {}
-    toast(undo ? "Last merge undone" : `${j.merged} objects merged`);
+    try { const s = await apiGet("/api/session"); if (s.msummary) S.msum = s.msummary; S.renames = s.renames_done || []; S.lastOp = s.last_op || ""; } catch (e) {}
+    toast(undo ? (j.merged ? `Last merge undone (${j.merged} objects back)` : "Nothing was undone") : `${j.merged} objects merged`);
+  } catch (e) { toast(e.message, true); }
+  busy(false); render();
+}
+
+/* ---------- bulk rename (Summary > Addresses / Services): every reference follows; undo like a merge ---------- */
+const RNK = {addresses: [["address", "Addresses"], ["addr_group", "Address groups"]], services: [["service", "Services"], ["svc_group", "Service groups"]]};
+const RNM = {prefix: "text before", suffix: "text after", replace: "find", regex: "pattern"};
+let RN = null;   // rename dialog: {tab, kind, mode, a, b, prev: {old: new} of the last preview}
+function renameBar(tab) {
+  if (!cross()) return "";   // FortiGate to FortiGate keeps the old file's names
+  return `<div class="row" style="margin:0 0 6px"><span class="mute small">rename many: prefix, suffix, replace, regex, case &middot; references follow</span><span class="sp"></span>${S.lastOp === "rename" ? `<button class="sm" onclick="renameUndo()">Undo rename</button>` : ""}<button class="sm" onclick="renameDlg('${tab}')">Rename&hellip;</button></div>`;
+}
+function renameDlg(tab) { RN = {tab, kind: RNK[tab][0][0], mode: "prefix", a: "", b: "", prev: null}; rnDraw(); }
+function rnDraw() {
+  const d = $("#dlg"), p = RN.prev, n = p ? Object.keys(p).length : 0, two = RN.mode === "replace" || RN.mode === "regex";
+  d.innerHTML = `<h2>Rename</h2><div class="row small" style="gap:6px"><select id="rnk" aria-label="Kind">${RNK[RN.tab].map(([k, l]) => `<option value="${k}" ${RN.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+    <select id="rnm" aria-label="Mode">${["prefix", "suffix", "replace", "regex", "upper", "lower"].map(m => `<option ${RN.mode === m ? "selected" : ""}>${m}</option>`).join("")}</select>
+    ${RNM[RN.mode] ? `<input id="rna" style="width:140px" placeholder="${RNM[RN.mode]}" value="${esc(RN.a)}" aria-label="${RNM[RN.mode]}">` : ""}${two ? `<input id="rnb" style="width:140px" placeholder="replace with" value="${esc(RN.b)}" aria-label="Replace with">` : ""}
+    <button class="sm" onclick="rnPreview()">Preview</button></div>
+   <p class="mute small" style="margin:6px 0">Rules, NAT, groups, VPN selectors and routes follow. Built-in names and VIPs are kept; new names are fitted to ${esc(VL[S.tgtVendor] || "the source")}'s length and characters.</p>
+   ${p ? n ? `<div class="twrap" style="max-height:320px"><table class="t"><thead><tr><th>Old</th><th>New</th></tr></thead><tbody>${Object.entries(p).slice(0, 500).map(([o, w]) => `<tr><td class="mono">${esc(o)}</td><td class="mono">${esc(w)}</td></tr>`).join("")}</tbody></table></div>${n > 500 ? `<p class="mute small">...and ${n - 500} more</p>` : ""}` : `<div class="empty">No name would change.</div>` : ""}
+   <div class="row" style="margin-top:12px"><span class="mute small">${p ? n + " to rename" : "Preview first"}</span><span class="sp"></span><button onclick="this.closest('dialog').close()">Cancel</button><button class="pri" id="rnok" ${n ? "" : "disabled"} onclick="rnApply()">Apply</button></div>`;
+  const val = () => { RN.a = $("#rna") ? $("#rna").value : ""; RN.b = $("#rnb") ? $("#rnb").value : ""; };
+  $("#rnk").onchange = $("#rnm").onchange = () => { val(); RN.kind = $("#rnk").value; RN.mode = $("#rnm").value; RN.prev = null; rnDraw(); };
+  d.querySelectorAll("#rna,#rnb").forEach(e => { e.oninput = () => { val(); RN.prev = null; $("#rnok").disabled = true; }; e.onkeydown = k => { if (k.key === "Enter") rnPreview(); }; });
+  if (!d.open) d.showModal();
+}
+async function rnPreview() {
+  try { RN.prev = (await api("/api/rename", {kind: RN.kind, mode: RN.mode, a: RN.a, b: RN.b, preview: true})).map; rnDraw(); }
+  catch (e) { toast(e.message, true); }
+}
+function renamed(j) {   // a rename or its undo changed the source model: earlier output and analysis are stale
+  Object.assign(S, {renames: j.renames || [], lastOp: j.last_op || "", mergeHist: j.history || [], mig: null, res: null, an: null, eq: null, cap: null});
+  if (j.msummary) S.msum = j.msummary;
+}
+async function rnApply() {
+  busy(true, "Renaming...");
+  try { const j = await api("/api/rename", {kind: RN.kind, mode: RN.mode, a: RN.a, b: RN.b}); renamed(j); $("#dlg").close(); toast(`${Object.keys(j.map).length} renamed`); }
+  catch (e) { toast(e.message, true); }
+  busy(false); render();
+}
+async function renameUndo() {
+  busy(true, "Undoing the rename...");
+  try { renamed(await api("/api/rename/undo", {})); toast("Rename undone"); } catch (e) { toast(e.message, true); }
+  busy(false); render();
+}
+
+/* ---------- capacity: the new box's model -> limits (Map pages, support panel, review gate) ---------- */
+function tmodelDefault() { const t = S.tgt; return t && !t.generic && t.model && t.model !== VL[S.tgtVendor] && t.model !== t.label ? t.model : ""; }
+const tmodel = () => S.tmodel ?? tmodelDefault();
+const capTip = rs => rs.map(r => `${r.item.replace(/_/g, " ")}: ${r.count} / ${r.limit}${r.note ? " (" + r.note + ")" : ""}`).join("\n");
+async function loadCap() {
+  try { S.cap = await api("/api/capacity", {model: tmodel()}); } catch (e) { S.cap = {rows: []}; toast("Capacity: " + e.message, true); }
+  render();
+}
+function capTags() {
+  if (S.cap === null && S.tgtVendor) { S.cap = false; later(loadCap); }
+  const rows = (S.cap && S.cap.rows) || [], over = rows.filter(r => r.level === "error"), near = rows.filter(r => r.level === "warn"), un = rows.find(r => r.item === "model");
+  return (over.length ? `<span class="tag bad" title="${esc(capTip(over))}">${over.length} over limit</span>` : "") + (near.length ? `<span class="tag warn" title="${esc(capTip(near))}">${near.length} near limit</span>` : "")
+    + (un ? `<span class="tag n" title="${esc(un.note)}">limits unknown</span>` : rows.length && !over.length && !near.length ? `<span class="tag ok" title="${esc(capTip(rows.filter(r => r.limit)))}">fits</span>` : "");
+}
+function capField() {
+  return `<span class="row small" style="gap:5px"><label for="tmod" class="mute" title="Checked against the vendor's published limits; over a limit = action required on Review">New box model</label>
+    <input id="tmod" style="width:120px" maxlength="60" placeholder="e.g. FG-100F" value="${esc(tmodel())}" onchange="setTmodel(this.value)">${capTags()}</span>`;
+}
+function setTmodel(v) { S.tmodel = v.trim(); S.cap = null; S.mig = null; S.res = null; render(); }
+function capLine() {   // support panel: one line once the limits are loaded
+  if (S.cap === null && S.tgtVendor) { S.cap = false; later(loadCap); }
+  if (!S.cap || !(S.cap.rows || []).length) return "";
+  return `<div class="small" style="margin:6px 0">Capacity${tmodel() ? ` of <b class="mono">${esc(tmodel())}</b>` : ""}: ${capTags()} <span class="mute">${esc(capTip(S.cap.rows.filter(r => r.level === "error" || r.level === "warn")).replace(/\n/g, " · "))}</span> <a href="#" onclick="go('map');return false">change</a></div>`;
+}
+
+/* ---------- Review > Equivalence: sampled flows through the source rules and through Ark's output read back ---------- */
+function eqTab() {
+  const run = cross() ? S.mig : S.res;
+  if (S.eqFor !== run) { S.eqFor = run; S.eq = null; }
+  if (S.eq === null) { S.eq = false; later(runEq); }
+  if (!S.eq) return `<div class="empty">Checking sampled flows...</div>`;
+  if (S.eq.error) return `<div class="help bad row">${esc(S.eq.error)}<span class="sp"></span><button class="sm" onclick="S.eq=null;render()">Try again</button></div>`;
+  const q = S.eq, d = q.differences, act = a => `<span class="tag ${a === "accept" ? "ok" : "bad"}">${esc(a)}</span>`;
+  return `<div class="row small" style="margin:0 0 6px"><span class="tag n">${q.checked} flows checked</span><span class="tag ${d.length ? "bad" : "ok"}">${d.length} differences</span>
+     <span class="mute">${esc(q.label)} &middot; before: source rules &middot; after: the output read back by the ${esc(VL[q.target] || "")} reader</span><span class="sp"></span><button class="sm" onclick="S.eq=null;render()">Run again</button></div>`
+    + table("eq", [{k: "flow", l: "Flow", cls: "mono", f: x => `${esc(x.flow.src)} &rarr; ${esc(x.flow.dst)} <span class="mute">${esc(x.flow.proto)}${x.flow.port != null && x.flow.port !== "" ? "/" + esc(x.flow.port) : ""}</span>`, sort: x => x.flow.src},
+        {k: "ifs", l: "From → to", cls: "mono small", f: x => esc((x.flow.src_if || "any") + " → " + (x.flow.dst_if || "any")), sort: x => x.flow.src_if || ""},
+        {k: "before", l: "Before", f: x => (x.before.id ? ruleLink(x.before.id, x.before.rule) : esc(x.before.rule)) + " " + act(x.before.action), sort: x => x.before.rule},
+        {k: "after", l: "After", f: x => `<span class="mono">${esc(x.after.rule)}</span> ` + act(x.after.action), sort: x => x.after.rule}],
+      d, {empty: "No differences in the sampled flows.", rule: x => x.before.id || null})
+    + (q.skipped && q.skipped.length ? `<div class="mute small" style="margin-top:6px">Not simulated: ${q.skipped.map(esc).join(" &middot; ")}</div>` : "");
+}
+async function runEq() {
+  const run = S.eqFor;
+  try { const j = await api("/api/equivalence", {}); if (S.eqFor === run) S.eq = j; }
+  catch (e) { if (S.eqFor === run) S.eq = {error: e.message}; }
+  if (VIEW === "review") render();
+}
+
+/* ---------- project files (.arkproj): save / open from the header ---------- */
+function projMenu(btn) { const r = btn.getBoundingClientRect(); menu(r.left, r.bottom + 2, [{l: "Save project...", ic: "dl", f: saveProject}, {l: "Open project...", ic: "up", f: openProject}]); }
+const UI_KEYS = ["ifmap", "opts", "decisions", "resolved", "autoZones", "map", "host", "header", "tmodel", "dupKeep"];   // never vpnKeys
+function saveProject() {
+  if (!S.srcVendor) return toast("Load the old firewall's file first", true);
+  ask(`<h2>Save project</h2><p class="small mute" style="margin:0 0 6px">Both files, map, options, decisions, review answers, merges, renames, hit counts. Encrypted for this Windows user on this PC. Typed VPN keys are not saved.</p>
+    <input id="ppw" type="password" autocomplete="new-password" placeholder="Password (optional)" style="width:100%" aria-label="Password">`, "Save", () => { projSave($("#ppw").value); });
+}
+async function projSave(pw) {
+  busy(true, "Saving the project...");
+  try {
+    const ui = {}; UI_KEYS.forEach(k => { if (S[k] != null) ui[k] = S[k]; });
+    const r = await fetch("/api/project/save", {method: "POST", headers: {"X-Ark": "1", "Content-Type": "application/json"}, body: JSON.stringify({password: pw || null, ui})});
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+    const m = (r.headers.get("Content-Disposition") || "").match(/filename\*=UTF-8''([^;]+)/);
+    saveBlob(m ? decodeURIComponent(m[1]) : "ark.arkproj", await r.blob()); toast("Project saved");
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function openProject() {
+  const p = document.createElement("input"); p.type = "file"; p.accept = ".arkproj";
+  p.onchange = async () => {
+    const f = p.files[0]; if (!f) return;
+    const head = new Uint8Array(await f.slice(0, 9).arrayBuffer());   // ARKPROJ1 + P (password) or -
+    if (head[8] === 80) ask(`<h2>Open project</h2><p class="small mute" style="margin:0 0 6px">${esc(f.name)} has a password.</p><input id="ppw" type="password" autocomplete="current-password" style="width:100%" aria-label="Password">`, "Open", () => { projOpen(f, $("#ppw").value); });
+    else projOpen(f, "");
+  };
+  p.click();
+}
+async function projOpen(f, pw) {
+  busy(true, "Opening the project...");
+  try {
+    const j = await api("/api/project/open", {data: await b64(f), password: pw || null});
+    Object.assign(S, {sum: null, msum: null, tgt: null, ports: null, res: null, mig: null, minfo: null, ifmap: {}, map: {}, routes: null, sup: null, supKey: "", tmodel: null});
+    resetRun(); applySession(j.session);
+    const u = j.ui || {};
+    UI_KEYS.forEach(k => { if (u[k] != null) S[k] = u[k]; });
+    if (cross() && xkey()) store(xkey(), S.ifmap); else if (mapKey()) store(mapKey(), S.map);   // the Map page starts from these
+    toast("Project opened: convert again to review");
+    go(canGo("map") ? "map" : "summary");
   } catch (e) { toast(e.message, true); }
   busy(false); render();
 }
@@ -1720,8 +1877,10 @@ function guide(sec) { window.open("/guide" + (sec ? "#s" + sec : ""), "_blank");
 /* ---------- start ---------- */
 (async () => {
   try { const v = await (await fetch("/api/version")).json(); S.ver = v.version; $("#ver").textContent = v.version; } catch (e) {}
-  try {
-    const j = await (await fetch("/api/session")).json();
+  try { applySession(await (await fetch("/api/session")).json()); } catch (e) {}
+  route();
+})();
+function applySession(j) {   // what the server holds (page refresh, opened project)
     S.srcVendor = j.src_vendor || (j.summary ? "fortigate" : ""); S.tgtVendor = j.tgt_vendor || "";
     if (j.summary) { S.sum = j.summary; S.host = j.summary.hostname; }
     if (j.msummary) { S.msum = j.msummary; S.host = j.msummary.hostname || ""; }
@@ -1733,8 +1892,7 @@ function guide(sec) { window.open("/guide" + (sec ? "#s" + sec : ""), "_blank");
     S.hits = j.hits || {}; S.scope = {vdoms: j.vdoms, vdom: j.vdom, contexts: j.contexts};
     if (j.ports) setPorts(j.ports);
     if (j.result) { S.res = j.result; if (j.request) { Object.assign(S.map, j.request.mapping || {}); S.host = j.request.hostname || S.host; if (j.request.opts) S.opts = j.request.opts; } }
-  } catch (e) {}
-  route();
-})();
+    S.renames = j.renames_done || []; S.lastOp = j.last_op || ""; if (j.tgt_model_name) S.tmodel = j.tgt_model_name;
+}
 </script>
 </body></html>

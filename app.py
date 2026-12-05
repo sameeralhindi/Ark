@@ -3,11 +3,11 @@ Run: python app.py [port]   then open http://localhost:8920 (only this PC can re
 Built into Ark.exe by build.bat (launcher.py adds the app window and the tray icon).
 Config files hold passwords and keys: they are kept in memory only, never written to disk, never sent anywhere.
 """
-import base64, csv, io, json, os, re, secrets, sys, threading, zipfile
+import base64, copy, csv, io, json, os, re, secrets, sys, threading, zipfile
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import analyze, batch, convert, errors, report, sanitize, migrate, model, support
+import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, support
 
 APP = "Ark"
 VERSION = "2026.12.05.02"     # bump on every release (date + number); a newer exe replaces an older running copy
@@ -22,7 +22,8 @@ STATE = {"src": None, "src_name": "", "tgt": None, "tgt_name": "", "result": Non
          "src_vendor": "", "src_raw": b"", "src_model": None, "tgt_vendor": "", "tgt_model": None, "mig": None, "mig_req": None,
          "merge_hist": [], "cmp": {}, "delta": None, "conv_opts": {}, "vpn_key_names": {}, "review": None,
          "hits": {},        # hits: rule key (hit_key) -> count from the last pasted hit counts (ASA, FortiGate, PAN-OS source)
-         "src_vdom": "", "errors": None, "batch": None}   # errors: (run, [Err]) from the Export page; batch: last zip
+         "src_vdom": "", "errors": None, "batch": None,   # errors: (run, [Err]) from the Export page; batch: last zip
+         "tgt_raw": b"", "equiv": None, "tgt_model_name": ""}   # equiv: (run, simulate result); tgt_model_name: capacity
 
 
 _KEY = secrets.token_hex(16)
@@ -122,31 +123,7 @@ class H(BaseHTTPRequestHandler):
                               "converted": bool(STATE["result"])})
         if u.path == "/api/session":                 # the page was refreshed: hand back what is loaded
             with STATE["lock"]:
-                out = {}
-                if STATE["src"] is not None:
-                    out["summary"] = convert.summary(STATE["src"])
-                if STATE["tgt"] is not None:
-                    out["target"] = target_payload(STATE["tgt"])
-                if STATE["src"] is not None and STATE["tgt"] is not None:
-                    out["ports"] = ports_payload()
-                if STATE["result"] is not None:
-                    out["result"] = result_payload(STATE["result"])
-                    out["request"] = STATE.get("request") or {}
-                if STATE["src_vendor"] and STATE["src_vendor"] != "fortigate" and STATE["src_model"] is not None:
-                    out["msummary"] = msummary(STATE["src_model"])
-                out["src_vendor"], out["tgt_vendor"] = STATE["src_vendor"], STATE["tgt_vendor"]
-                if STATE["tgt_vendor"] and STATE["tgt"] is None:
-                    out["target"] = generic_target()
-                if STATE["merge_hist"]:
-                    out["merged"] = analyze.merged(STATE["merge_hist"])
-                if STATE["mig"] is not None:
-                    out["mig"] = mig_payload(STATE["mig"])
-                    out["mig_req"] = STATE["mig_req"]
-                if STATE["src_raw"]:
-                    out.update(scopes())
-                if STATE["src_model"] is not None:
-                    out["hits"] = {str(r["id"]): r["hits"] for r in STATE["src_model"]["rules"] if r.get("hits") is not None}
-                return self.send(out)
+                return self.send(session_payload())
         if u.path == "/api/routes":                  # ASA source: routes that decide rule destination interfaces
             with STATE["lock"]:
                 try:
@@ -260,11 +237,11 @@ class H(BaseHTTPRequestHandler):
             if not vendor:
                 raise ValueError(NOT_RECOGNISED)
             STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
-                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="")
+                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", equiv=None)
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
                 c = convert.load(decode(data), name)
                 STATE.update(src=c)
-                out = {"vendor": vendor, "summary": convert.summary(c), **scopes()}
+                out = {"vendor": vendor, "summary": fgt_summary(c), **scopes()}
                 if STATE["tgt"] is not None:
                     out["ports"] = ports_payload()
                 return self.send(out)
@@ -286,7 +263,8 @@ class H(BaseHTTPRequestHandler):
             vendor = migrate.detect(data)
             if not vendor:
                 raise ValueError(NOT_RECOGNISED)
-            STATE.update(tgt_name=name, result=None, mig=None, mig_req=None, tgt_vendor=vendor, tgt_model=None, tgt=None, review=None)
+            STATE.update(tgt_name=name, result=None, mig=None, mig_req=None, tgt_vendor=vendor, tgt_model=None, tgt=None, review=None,
+                         tgt_raw=data, equiv=None, tgt_model_name="")
             if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
                 c = convert.load(decode(data), name)
                 STATE.update(tgt=c)
@@ -305,7 +283,8 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError(f"{migrate.VENDORS[v][1]} support comes in a later version of Ark.")
             if v not in migrate.VENDORS:
                 raise ValueError("Unknown vendor.")
-            STATE.update(tgt_vendor=v, tgt=None, tgt_model=None, tgt_name="", result=None, mig=None, mig_req=None, review=None)
+            STATE.update(tgt_vendor=v, tgt=None, tgt_model=None, tgt_name="", result=None, mig=None, mig_req=None, review=None,
+                         tgt_raw=b"", equiv=None, tgt_model_name="")
             return self.send({"vendor": v, "target": generic_target()})
         if u.path == "/api/mapinfo":                  # cross-vendor: what the port-mapping page needs
             m = source_model()
@@ -347,10 +326,81 @@ class H(BaseHTTPRequestHandler):
                 src = reread(migrate.read_opts({**src["read_opts"], **{k: raw[k] for k in migrate.READ_OPTS if raw.get(k) is not None}}))
                 raw = dict(raw, extra_routes=src["read_opts"]["extra_routes"])
             r = migrate.run(src, STATE["tgt_vendor"], ifmap, {**raw, **opts}, keys, dec)
-            r["notes"] = warn + r["notes"]
+            r["capacity"], cap = capacity(body.get("model"), src)
+            r["notes"] = warn + cap + r["notes"]
             STATE.update(mig=r, mig_req={"ifmap": ifmap, **opts, "opts": r["options"], "decisions": dec}, review=None,
                          vpn_key_names=r["vpn_keys"])         # names only: keys are never kept after the run
             return self.send(mig_payload(r))
+        if u.path == "/api/capacity":                 # target model -> limits.check on the source model (Map page, support panel)
+            body = json.loads(data or b"{}")
+            if not STATE["tgt_vendor"]:
+                raise ValueError("Choose the new firewall first.")
+            rows, _ = capacity(body.get("model") if isinstance(body, dict) else None, capacity_model())
+            return self.send({"vendor": STATE["tgt_vendor"], "model": STATE["tgt_model_name"], "rows": rows})
+        if u.path == "/api/equivalence":              # sampled traffic check: source rules vs the re-read output
+            run, files = run_files()
+            ifmap = (STATE["mig_req"] or {}).get("ifmap") if run is STATE["mig"] else {a: {"port": b} for a, b in run["map"].items()}
+            if run is not STATE["mig"]:
+                files = files[1:2]                          # FortiGate to FortiGate: file B, written for the new firmware
+            m = source_model()
+            res = migrate.equivalence(m, STATE["tgt_vendor"], files, ifmap, vdom=m.get("vdom") or "")
+            STATE["equiv"] = (run, res)
+            return self.send(dict(res, target=STATE["tgt_vendor"]))
+        if u.path in ("/api/rename", "/api/rename/undo"):   # bulk rename of the source objects; undo shares the merge history
+            if STATE["src"] is not None and STATE["tgt"] is not None:
+                raise ValueError("Renaming applies to conversions through the neutral model; FortiGate to FortiGate keeps "
+                                 "the old names.")
+            m, hist = source_model(), STATE["merge_hist"]
+            if u.path == "/api/rename":
+                body = json.loads(data or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("Send {kind, mode, a, b, only?, preview?}.")
+                req = {"kind": str(body.get("kind") or ""), "mode": str(body.get("mode") or ""), "a": str(body.get("a") or "")[:200],
+                       "b": str(body.get("b") or "")[:200], "vendor": STATE["tgt_vendor"] or None}
+                only = body.get("only")
+                if only is not None:
+                    if not isinstance(only, list):
+                        raise ValueError("only must be a list of names.")
+                    req["only"] = [str(x) for x in only]
+                if body.get("preview") is True:               # the same rename on a copy: nothing changes
+                    mp = names.bulk_rename(copy.deepcopy(m), **req)
+                    return self.send({"map": mp, "applied": False})
+                n = len(hist)
+                mp = names.bulk_rename(m, history=hist, **req)
+                if len(hist) > n:
+                    hist[-1]["req"] = req                     # replayed after a re-read (ASA options) or a project open
+            else:
+                h = hist[-1] if hist else None
+                if not h or not h.get("renamed"):
+                    raise ValueError("The last change was not a rename: undo merges on the Duplicates tab.")
+                analyze.undo(m, hist)
+                mp = {b: a for a, b in h["renamed"]["map"].items()}
+            STATE.update(mig=None, equiv=None)              # an earlier output no longer matches the source
+            return self.send({"map": mp, "applied": True, "history": analyze.merged(hist), "renames": renames_done(hist),
+                              "last_op": last_op(hist), "msummary": msummary(m) if STATE["src"] is None else None})
+        if u.path == "/api/project/save":             # the whole migration in one DPAPI-encrypted file (never VPN keys)
+            body = json.loads(data or b"{}")
+            if not isinstance(body, dict) or not STATE["src_raw"]:
+                raise ValueError("Load the old firewall's file first.")
+            pw = body.get("password") or None
+            if pw is not None and (not isinstance(pw, str) or len(pw) > 200):
+                raise ValueError("password: up to 200 characters.")
+            ui = body.get("ui") if isinstance(body.get("ui"), dict) else {}      # UI_KEYS only: never the typed VPN keys
+            blob = project.save(project_state(ui), pw)
+            host = re.sub(r"[^A-Za-z0-9._-]+", "_", source_model().get("hostname") or "firewall")[:60]
+            return self.file(blob, f"{host}.arkproj", "application/octet-stream")
+        if u.path == "/api/project/open":
+            body = json.loads(data or b"{}")
+            if not isinstance(body, dict) or not isinstance(body.get("data"), str):
+                raise ValueError("Send {data: the .arkproj file as base64, password?}.")
+            try:
+                raw = base64.b64decode(body["data"], validate=True)
+            except ValueError:
+                raise ValueError("This is not an Ark project file (.arkproj).") from None
+            st = project.load(raw, body.get("password") or None)
+            if not isinstance(st, dict) or st.get("ark") != PROJECT_V or not isinstance(st.get("src"), dict):
+                raise ValueError("This is not an Ark project file (.arkproj), or it was made by a newer Ark.")
+            return self.send({"ui": project_restore(st), "session": session_payload()})
         if u.path == "/api/review":                   # F4 gate answers for the report; memory only, cleared by the next run
             if STATE["mig"] is None and STATE["result"] is None:
                 raise ValueError("Convert first.")
@@ -444,8 +494,10 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError("sets must be a list of {kind, keep, remove}.")
                 done, skipped = analyze.merge(m, sets, hist)
             else:
+                if hist and hist[-1].get("renamed"):       # mirror /api/rename/undo: never undo a rename from here
+                    raise ValueError("The last change was a bulk rename: undo it with Undo rename first.")
                 done, skipped = analyze.undo(m, hist), []
-            STATE.update(mig=None)                          # an earlier output no longer matches the source
+            STATE.update(mig=None, equiv=None)              # an earlier output no longer matches the source
             return self.send({"merged": sum(len(x["removed"]) for x in done), "history": analyze.merged(hist),
                               "skipped": skipped, "analyze": analysis()})
         if u.path == "/api/compare":
@@ -518,10 +570,7 @@ class H(BaseHTTPRequestHandler):
             return self.send({"text": text, "vendor": vendor, "stats": stats,
                               "name": (f"{base} (sanitized).{ext}" if dot else f"{name} (sanitized).txt")})
         if u.path == "/api/clear":
-            STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
-                         tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
-                         conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None,
-                         batch=None)
+            reset()
             return self.send({"ok": True})
         if u.path == "/api/convert":
             if STATE["src"] is None or STATE["tgt"] is None:
@@ -533,10 +582,198 @@ class H(BaseHTTPRequestHandler):
             migrate.check(raw)
             co, warn = migrate.applied("fortigate", "fortigate", raw)
             r = convert.convert(STATE["src"].text, STATE["tgt"].text, mapping, {**co, **opts})
-            r["issues"] = [dict(n, fix="") for n in warn] + r["issues"]
+            r["capacity"], cap = capacity(body.get("model"), capacity_model())
+            r["issues"] = [dict(n, fix=n.get("fix", "")) for n in warn + cap] + r["issues"]
             STATE.update(result=r, request={"mapping": mapping, "hostname": opts["hostname"], "opts": co}, conv_opts=co, review=None)
             return self.send(result_payload(r))
         self.send({"error": "not found"}, 404)
+
+
+def session_payload():
+    """What is loaded, for a refreshed page (GET /api/session) and an opened project."""
+    out = {}
+    if STATE["src"] is not None:
+        out["summary"] = fgt_summary(STATE["src"])
+    if STATE["tgt"] is not None:
+        out["target"] = target_payload(STATE["tgt"])
+    if STATE["src"] is not None and STATE["tgt"] is not None:
+        out["ports"] = ports_payload()
+    if STATE["result"] is not None:
+        out["result"] = result_payload(STATE["result"])
+        out["request"] = STATE.get("request") or {}
+    if STATE["src"] is None and STATE["src_model"] is not None:
+        out["msummary"] = msummary(STATE["src_model"])
+    out["src_vendor"], out["tgt_vendor"] = STATE["src_vendor"], STATE["tgt_vendor"]
+    if STATE["tgt_vendor"] and STATE["tgt"] is None:
+        out["target"] = generic_target()
+    if STATE["merge_hist"]:
+        out["merged"] = analyze.merged(STATE["merge_hist"])
+    if STATE["mig"] is not None:
+        out["mig"] = mig_payload(STATE["mig"])
+        out["mig_req"] = STATE["mig_req"]
+    if STATE["src_raw"]:
+        out.update(scopes())
+    if STATE["src_model"] is not None:
+        out["hits"] = {str(r["id"]): r["hits"] for r in STATE["src_model"]["rules"] if r.get("hits") is not None}
+    out["tgt_model_name"] = STATE["tgt_model_name"]
+    out["renames_done"], out["last_op"] = renames_done(STATE["merge_hist"]), last_op(STATE["merge_hist"])
+    return out
+
+
+def reset():
+    """Forget everything loaded (/api/clear, and before a project is opened)."""
+    STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
+                 tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
+                 conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None,
+                 batch=None, tgt_raw=b"", equiv=None, tgt_model_name="")
+
+
+def fgt_summary(c):
+    """convert.summary of a FortiGate backup plus the model's BGP / OSPF and IPv6 routes (Summary > Routing)."""
+    s = convert.summary(c)
+    try:
+        m = source_model()
+        s["routing"] = {"bgp": m.get("bgp"), "ospf": m.get("ospf"),
+                        "routes6": [r for r in m["routes"] if model.family(r.get("dst")) == 6]}
+    except Exception:                                  # extra lines only: the summary never fails because of them
+        s["routing"] = None
+    return s
+
+
+def capacity_model():
+    """The model the capacity check counts. FortiGate to FortiGate copies every VDOM, so a multi-VDOM backup counts all
+    of them (lists summed, interfaces once by name); the model path converts the chosen VDOM only."""
+    m = source_model()
+    vd = migrate.module("fortigate").vdoms(STATE["src_raw"]) if STATE["src"] is not None and STATE["tgt"] is not None else []
+    if len(vd) < 2:
+        return m
+    each = [migrate.read("fortigate", STATE["src"].text, STATE["src_name"], {"vdom": v}) for v in vd]
+    tot = {k: [x for mm in each for x in mm.get(k) or []] for k in model.LISTS}
+    tot["interfaces"] = list({i["name"]: i for mm in each for i in mm["interfaces"]}.values())
+    return dict(m, **tot)
+
+
+def capacity(name, m):
+    """(limits.check rows, review notes) for the new box's model typed on the Map page (None keeps the last name).
+    Over a published limit -> error note (action required); near it / over a vendor default -> info. No model: no notes."""
+    if name is not None:
+        if not isinstance(name, str) or len(name) > 60 or re.search(r"[\x00-\x1f\x7f]", name):
+            raise ValueError("model: the new firewall's model name, up to 60 characters.")
+        STATE["tgt_model_name"] = name.strip()
+    tv, mn = STATE["tgt_vendor"], STATE["tgt_model_name"]
+    if not tv:
+        return [], []
+    rows = limits.check(m, tv, mn)
+    notes = [{"level": "error" if x["level"] == "error" else "info", "area": "capacity", "kind": "capacity", "name": x["item"],
+              "msg": f"Capacity: {x['count']} {x['item'].replace('_', ' ')} for {mn}, " +
+                     ("over its limit of " if x["level"] == "error" else "near or over the limit of ") + f"{x['limit']}"
+                     + (f" ({x['note']})" if x.get("note") else "") + ".",
+              "fix": "Merge duplicates, leave unused objects out or choose a bigger model." if x["level"] == "error" else ""}
+             for x in rows if mn and x["level"] in ("error", "warn")]
+    return rows, notes
+
+
+def op(h):
+    """A merge-history entry as what made it: a bulk rename request or merge sets (replayed after a re-read)."""
+    if h.get("req"):
+        return {"rename": h["req"]}
+    return {"merge": [{"kind": x["kind"], "keep": x["keep"], "remove": x["removed"]} for x in h["merged"]]}
+
+
+def replay(m, ops):
+    """Merges and bulk renames applied again, in order, to a freshly read source model -> its new history."""
+    hist = []
+    for o in ops:
+        try:
+            if isinstance(o.get("rename"), dict):
+                n = len(hist)
+                names.bulk_rename(m, history=hist, **{k: o["rename"].get(k) for k in ("kind", "mode", "a", "b", "vendor", "only")})
+                if len(hist) > n:
+                    hist[-1]["req"] = o["rename"]
+            elif isinstance(o.get("merge"), list):
+                analyze.merge(m, o["merge"], hist)
+        except (ValueError, TypeError) as e:
+            model.note(m, "warn", "Merge", f"A merge or rename could not be applied again after the file was re-read: {e}")
+    return hist
+
+
+def renames_done(hist):
+    return [h["renamed"] for h in hist if h.get("renamed")]
+
+
+def last_op(hist):
+    """What an undo would take back: "rename", "merge" or "" (one history for both)."""
+    return "" if not hist else "rename" if hist[-1].get("renamed") else "merge"
+
+
+PROJECT_V = 1                  # project file layout version (inside the encrypted part)
+UI_KEYS = ("ifmap", "opts", "decisions", "resolved", "autoZones", "map", "host", "header", "tmodel", "dupKeep")
+
+
+def project_state(ui):
+    """Everything needed to pick the migration up again: both files, VDOM / reader options, merges and renames (as the
+    requests that made them), hit counts, the new box's model and the page's choices. Never typed VPN keys."""
+    m = source_model()
+    return {"ark": PROJECT_V, "app": VERSION,
+            "src": {"name": STATE["src_name"], "raw": STATE["src_raw"], "vdom": STATE["src_vdom"], "read_opts": m.get("read_opts")},
+            "tgt": {"name": STATE["tgt_name"], "vendor": STATE["tgt_vendor"], "raw": STATE["tgt_raw"]},
+            "ops": [op(h) for h in STATE["merge_hist"]],
+            "hits": {str(r["id"]): r["hits"] for r in m["rules"] if r.get("hits") is not None},
+            "tgt_model_name": STATE["tgt_model_name"], "ui": clean_ui(ui)}
+
+
+def clean_ui(ui):
+    """The page keys a project keeps (UI_KEYS); opts only as migration options (migrate.OPTION_KEYS), so nothing typed
+    elsewhere on the page (a VPN key) can ride along. Applied on save and on open."""
+    ui = {k: ui[k] for k in UI_KEYS if k in ui} if isinstance(ui, dict) else {}
+    if "opts" in ui:
+        ui["opts"] = {k: v for k, v in ui["opts"].items() if k in migrate.OPTION_KEYS} if isinstance(ui["opts"], dict) else {}
+    return ui
+
+
+def project_restore(st):
+    """STATE from an opened project (files read again; merges, renames, hit counts applied again) -> the page's part."""
+    src, tgt = st["src"], st.get("tgt") if isinstance(st.get("tgt"), dict) else {}
+    raw = src.get("raw") if isinstance(src.get("raw"), bytes) else b""
+    vendor = migrate.detect(raw)
+    if not vendor:
+        raise ValueError("The project holds no readable firewall file.")
+    keep = dict(STATE)                                   # the loaded session comes back if the project cannot be read
+    try:
+        return _restore(st, src, tgt, raw, vendor)
+    except Exception:
+        STATE.clear()
+        STATE.update(keep)
+        raise
+
+
+def _restore(st, src, tgt, raw, vendor):
+    reset()
+    STATE.update(src_name=str(src.get("name") or ""), src_vendor=vendor, src_raw=raw, src_vdom=str(src.get("vdom") or ""))
+    if vendor == "fortigate" and decode(raw).lstrip("\ufeff").startswith("#config-version="):
+        STATE["src"] = convert.load(decode(raw), STATE["src_name"])
+    elif vendor != "fortigate":
+        STATE["src_model"] = migrate.read(vendor, raw_in(vendor, raw), STATE["src_name"],
+                                          src.get("read_opts") if vendor == "asa" and isinstance(src.get("read_opts"), dict) else None)
+    traw = tgt.get("raw") if isinstance(tgt.get("raw"), bytes) else b""
+    tv = migrate.detect(traw) if traw else str(tgt.get("vendor") or "")
+    if traw and tv:
+        STATE.update(tgt_vendor=tv, tgt_raw=traw, tgt_name=str(tgt.get("name") or ""))
+        if tv == "fortigate" and decode(traw).lstrip("\ufeff").startswith("#config-version="):
+            STATE["tgt"] = convert.load(decode(traw), STATE["tgt_name"])
+        else:
+            STATE["tgt_model"] = migrate.read(tv, raw_in(tv, traw), STATE["tgt_name"])
+    elif tv in migrate.VENDORS:
+        STATE["tgt_vendor"] = tv
+    m = source_model()
+    if not (STATE["src"] is not None and STATE["tgt"] is not None):          # FGT -> FGT engine copies the file as it is
+        STATE["merge_hist"] = replay(m, [o for o in st.get("ops") or [] if isinstance(o, dict)])
+    hits = st.get("hits") if isinstance(st.get("hits"), dict) else {}
+    for r in m["rules"]:
+        r["hits"] = hits.get(str(r["id"]))
+    STATE["hits"] = {hit_key(vendor, r): r["hits"] for r in m["rules"] if r["hits"] is not None}
+    STATE["tgt_model_name"] = str(st.get("tgt_model_name") or "")[:60]
+    return clean_ui(st.get("ui"))
 
 
 def map_level(name, v):
@@ -614,13 +851,7 @@ def reread(ro):
     if m.get("read_opts") == ro:
         return m
     new = migrate.read("asa", decode(STATE["src_raw"]), STATE["src_name"], ro)
-    hist, STATE["merge_hist"] = STATE["merge_hist"], []
-    for h in hist:
-        try:
-            analyze.merge(new, [{"kind": x["kind"], "keep": x["keep"], "remove": x["removed"]} for x in h["merged"]],
-                          STATE["merge_hist"])
-        except ValueError as e:
-            model.note(new, "warn", "Merge", f"A merge could not be applied again after the file was re-read: {e}")
+    STATE["merge_hist"] = replay(new, [op(h) for h in STATE["merge_hist"]])
     apply_hits(new)
     STATE.update(src_model=new, mig=None, review=None)
     return new
@@ -663,12 +894,14 @@ def mig_payload(r):
                       "preview": prev, **({"truncated": True} if isinstance(c, str) and len(c) > PREVIEW else {})})
     return {"files": files, "notes": r["notes"], "stats": r["stats"], "problems": r["problems"][:200],
             "ledger": r.get("ledger", []), "renames": r.get("renames", {}), "options": r.get("options", {}),
-            "vpn_keys": r.get("vpn_keys", {}), "report_ready": bool(r.get("report_ready")), "marks": r.get("marks", [])[:5000]}
+            "vpn_keys": r.get("vpn_keys", {}), "report_ready": bool(r.get("report_ready")), "marks": r.get("marks", [])[:5000],
+            "capacity": r.get("capacity", [])}
 
 
 def result_payload(r):
     return {k: r[k] for k in ("issues", "changes", "cli", "mode", "map", "src", "tgt")} | {"lines": r["conf"].count("\n"),
-                                                                                         "ledger": r.get("ledger", [])}
+                                                                                         "ledger": r.get("ledger", []),
+                                                                                         "capacity": r.get("capacity", [])}
 
 
 def target_payload(c):
@@ -802,7 +1035,9 @@ def report_ctx(kind):
             "errors": STATE["errors"][1] if kind == "post" and STATE["errors"] and STATE["errors"][0] is run else [],
             "secrets": [x for x in convert.secret_list(STATE["src"]) if x["field"] != "psksecret"][:500]
             if STATE["src"] is not None and tv != "fortigate" else [],
-            "diff": STATE["cmp"].get("diff") or []}
+            "diff": STATE["cmp"].get("diff") or [],
+            "equivalence": STATE["equiv"][1] if kind == "post" and STATE["equiv"] and STATE["equiv"][0] is run else None,
+            "capacity": (run or {}).get("capacity") or (capacity(None, capacity_model())[0] if STATE["tgt_model_name"] else [])}
 
 
 def report_html(c):

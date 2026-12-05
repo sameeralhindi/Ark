@@ -13,6 +13,10 @@ How FortiGate objects land in the model (see also model.py):
               port forward). The writer turns such rule destinations back into VIPs.
   IP pool  -> an address with an extra key "pool" (its FortiGate type); policy NAT stays on the rule (rule nat/pool).
   service  -> one Svc per protocol; a FortiGate service that mixes protocols or source ports becomes a group of Svcs.
+  IPv6     -> address6/addrgrp6 are model addresses/groups (a name an IPv4 object has gets "_v6"); rules hold both
+              families; the writer splits groups into addrgrp + addrgrp6. NAT66/NAT64/NAT46: notes only.
+  routing  -> router bgp / router ospf <-> m["bgp"] / m["ospf"] (basic sections, no passwords or keys; ospf6, RIP and
+              IS-IS are notes). Syntax and sources: docs/research/fortigate.md.
 """
 import csv, ipaddress, io, json, re, secrets, sys
 import fgt, model
@@ -81,6 +85,15 @@ class _E:
 
     def sub(self, name):
         return _merge(c for n in self.nodes for c in n.children if c.kind == "config" and c.name == name)
+
+    def blk(self, name):
+        """A sub-block of settings, not of entries ('config ipv6', 'config redistribute "static"')."""
+        return _E(name, [c for n in self.nodes for c in n.children if c.kind == "config" and c.name == name])
+
+    def keys(self):
+        """Settings and non-empty sub-blocks of this entry, in file order."""
+        return list(dict.fromkeys(c.key if c.kind == "line" else c.name for n in self.nodes for c in n.children
+                                  if c.kind == "line" and c.cmd == "set" or c.kind == "config" and c.children))
 
 
 def _merge(blocks):
@@ -227,6 +240,25 @@ def _addr(e, ifaces):
                   "dynamic": "dynamic (SDN/fabric) addresses have no equivalent"}.get(t, f"type '{t}' has no equivalent")
 
 
+def _addr6(e):
+    """FortiGate firewall address6 -> (type, value) or (None, why it cannot be converted)."""
+    t = e.get1("type", "ipprefix")
+    try:
+        if t == "ipprefix":
+            n = ipaddress.IPv6Network(e.get1("ip6", "::/0"), strict=False)
+            return ("host", str(n.network_address)) if n.prefixlen == 128 else ("subnet", str(n))
+        if t == "iprange":
+            a, b = ipaddress.IPv6Address(e.get1("start-ip")), ipaddress.IPv6Address(e.get1("end-ip"))
+            return (None, "the IP range ends before it starts") if a > b else ("host", str(a)) if a == b else ("range", f"{a}-{b}")
+    except ValueError:
+        return None, f"the {'prefix' if t == 'ipprefix' else 'range'} is not understood"
+    if t == "fqdn":
+        return ("fqdn", e.get1("fqdn")) if e.get1("fqdn") else (None, "the FQDN is empty")
+    if t == "geography":
+        return ("geo", e.get1("country")) if e.get1("country") else (None, "no country is set")
+    return None, f"type '{t}' has no equivalent"
+
+
 # ---- read -----------------------------------------------------------------------------------------------
 def _gone(m, level, area, kind, name, msg, status="unsupported"):
     """A source object the reader does not carry: its note, and its ledger row (F1) with the note as the reason."""
@@ -281,13 +313,27 @@ def _read(m, data, want=""):
     _read_vips(m, T, amap, bad, central)
     pools = _read_pools(m, T, amap)
     _read_groups(m, T, amap, bad)
+    # IPv6 objects share the model's one namespace with IPv4 ones (FortiGate keeps them in separate tables)
+    taken, ren = {x["name"].lower() for x in m["addresses"] + m["addr_groups"]} | {e.name.lower() for e in T("firewall addrgrp")} | {"all", "any"}, {}
+    all4, all6 = (model.safe_name(f"all_v{f}", 79, taken) for f in (4, 6))   # explicit 'all' per family, made when used
+    amap6, bad6 = {"all": all6}, {}
+    v6name = lambda n: ren[n] if n in ren else ren.setdefault(n, model.safe_name(
+        n if n.lower() not in taken else n + "_v6", 79, taken, r"[\x00-\x1f]"))
+    _read_addresses6(m, T, amap6, bad6, v6name)
+    _read_groups(m, T, amap6, bad6, "firewall addrgrp6", v6name, "IPv6 address group")
     smap, sbad = {"ALL": ANY}, {}
     _read_services(m, T, smap, sbad)
-    _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central)
+    _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central, amap6, bad6, all4)
+    used = {x for r in m["rules"] for x in r["src"] + r["dst"]} | {x for g in m["addr_groups"] for x in g["members"]}
+    for n, v, w in ((all4, "0.0.0.0/0", "IPv4"), (all6, "::/0", "IPv6")):
+        if n in used:
+            m["addresses"].append(model.addr(n, "subnet", v, f"every {w} address (FortiGate 'all')"))
     if central:
         _read_central_snat(m, T, amap, pools)
-    _read_routes(m, T, ifs, amap, sdwan)
+    _read_routes(m, T, ifs, amap, sdwan, amap6)
     _read_vpns(m, T, amap)
+    _read_bgp(m, S("router bgp"))
+    _read_ospf(m, S("router ospf"))
     m["users"] = [e.name for e in T("user local")] + [e.name for e in T("user group")]
     if m["users"]:
         note(m, "info", "user", f"{len(m['users'])} local users / user groups: only their names are read "
@@ -316,13 +362,29 @@ def _read_interfaces(m, T, S, vdom):
             note(m, "warn", "interface", f"Interface {e.name}: addressing mode '{mode}' is not converted (read as static).")
             mode = "static"
         vid = e.get1("vlanid")
+        v6, ip6 = e.blk("ipv6"), ""
+        if v6.get1("ip6-address") and not v6.get1("ip6-address").startswith("::/"):
+            try:
+                ip6 = str(ipaddress.IPv6Interface(v6.get1("ip6-address")))
+            except ValueError:
+                note(m, "warn", "interface", f"Interface {e.name}: IPv6 address '{v6.get1('ip6-address')}' is not understood "
+                     "and was left out.")
+        left6 = [k for k in v6.keys() if k not in ("ip6-address", "ip6-mode")]
+        if v6.get1("ip6-mode", "static") != "static":
+            note(m, "warn", "interface", f"Interface {e.name}: IPv6 addressing mode '{v6.get1('ip6-mode')}' is not converted.")
+        elif ip6 and left6:
+            note(m, "info", "interface", f"Interface {e.name}: IPv6 settings {', '.join(left6)} are not converted (only "
+                 "its IPv6 address is).")
+        if e.get1("vrf") not in ("", "0"):
+            note(m, "warn", "interface", f"Interface {e.name} is in VRF {e.get1('vrf')}; VRFs are not converted (it lands "
+                 "in the default routing table).")
         m["interfaces"].append(model.iface(
             e.name, kind=kind, ip=ip, mode=mode, vlan=int(vid) if vid.isdigit() else None,
             parent=e.get1("interface") if kind in ("vlan", "tunnel") else "",
             members=e.get("member") or vsw.get(e.name) or sw.get(e.name) or [], description=e.get1("description"),
             enabled=e.get1("status", "up") != "down", access=e.get("allowaccess") or [],
             role=e.get1("role") if e.get1("role") in ("lan", "wan", "dmz") else "", alias=e.get1("alias"),
-            **({"fortilink": True} if e.get1("fortilink") == "enable" else {})))
+            **({"fortilink": True} if e.get1("fortilink") == "enable" else {}), **({"ip6": ip6} if ip6 else {})))
         sec = [cidr(x.get("ip")) for x in e.sub("secondaryip") if x.get("ip")]
         if sec:
             note(m, "warn", "interface", f"Interface {e.name}: secondary addresses {', '.join(sec)} are not converted.")
@@ -377,9 +439,22 @@ def _read_addresses(m, T, ifs, amap, bad):
                 note(m, "info", "address", f"Address {e.name} (subnet of interface {e.get1('interface')}) was fixed to {v}.")
             m["addresses"].append(model.addr(e.name, typ, v, e.get1("comment")))
             amap[e.name] = e.name
-    n6 = len(T("firewall address6")) + len(T("firewall addrgrp6"))
-    if n6:
-        note(m, "info", "address", f"{n6} IPv6 addresses/groups not converted (IPv6 is not supported).")
+
+
+def _read_addresses6(m, T, amap6, bad6, v6name):
+    for e in T("firewall address6"):
+        if e.name == "all":                              # the built-in: rules get the model's all-IPv6 address (_read)
+            continue
+        typ, v = _addr6(e)
+        n = v6name(e.name)
+        if typ is None:
+            bad6[e.name] = v
+            _gone(m, "info", "address", "address", n, f"IPv6 address {e.name} not converted: {v}.")
+            continue
+        if n != e.name:
+            note(m, "info", "address", f"IPv6 address {e.name} is called {n} in the model: an IPv4 object has the same name.")
+        m["addresses"].append(model.addr(n, typ, v, e.get1("comment")))
+        amap6[e.name] = n
 
 
 def _read_vips(m, T, amap, bad, central):
@@ -423,9 +498,10 @@ def _read_vips(m, T, amap, bad, central):
     if central and T("firewall vip"):
         note(m, "warn", "nat", "Central NAT mode: VIPs apply on their own and policies match the real (mapped) "
              "addresses, so the converted rules point at the servers' real addresses, not at the public ones. Review DNAT rules.")
-    n6 = len(T("firewall vip6"))
-    if n6:
-        note(m, "info", "nat", f"{n6} IPv6 VIPs not converted (IPv6 is not supported).")
+    for t, what in (("firewall vip6", "IPv6 VIP (NAT66)"), ("firewall vip64", "NAT64 VIP"), ("firewall vip46", "NAT46 VIP")):
+        for e in T(t):
+            _gone(m, "warn", "nat", "nat", e.name, f"{what} {e.name} not converted: IPv6 NAT (NAT66/NAT64/NAT46) is "
+                  "carried as a note only.", "manual")
 
 
 def _read_pools(m, T, amap):
@@ -446,13 +522,13 @@ def _read_pools(m, T, amap):
     return pools
 
 
-def _read_groups(m, T, amap, bad):
+def _read_groups(m, T, amap, bad, table="firewall addrgrp", nm=lambda n: n, what="Address group"):
     raw = {}
-    for e in T("firewall addrgrp"):
+    for e in T(table):
         if e.get1("exclude") == "enable":
             bad[e.name] = "address groups with exclusions have no equivalent"
-            _gone(m, "warn", "address", "addr_group", e.name,
-                  f"Address group {e.name} not converted: it excludes members, which has no equivalent.")
+            _gone(m, "warn", "address", "addr_group", nm(e.name),
+                  f"{what} {e.name} not converted: it excludes members, which has no equivalent.")
         else:
             raw[e.name] = e
 
@@ -469,15 +545,17 @@ def _read_groups(m, T, amap, bad):
         if ANY in mem:
             mem = [ANY]
         if drop:
-            note(m, "warn", "address", f"Address group {name}: members {', '.join(drop)} could not be converted and were "
+            note(m, "warn", "address", f"{what} {name}: members {', '.join(drop)} could not be converted and were "
                  "left out (rules using this group match less; for deny rules that means more traffic is allowed).")
         if not mem:
             bad[name] = "none of its members could be converted"
-            _gone(m, "warn", "address", "addr_group", name, f"Address group {name} not converted: none of its members could be converted.")
+            _gone(m, "warn", "address", "addr_group", nm(name), f"{what} {name} not converted: none of its members could be converted.")
             return None
-        m["addr_groups"].append({"name": name, "members": mem, "comment": e.get1("comment")})
-        amap[name] = name
-        return name
+        m["addr_groups"].append({"name": nm(name), "members": mem, "comment": e.get1("comment")})
+        amap[name] = nm(name)
+        if amap[name] != name:
+            note(m, "info", "address", f"{what} {name} is called {amap[name]} in the model: an IPv4 object has the same name.")
+        return amap[name]
     for n in raw:
         res(n, frozenset())
 
@@ -549,33 +627,38 @@ def _add_svc(m, name, e, smap, sbad, names):
     return name
 
 
-def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
+def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central, amap6, bad6, all4):
     known_if = set(ifs) | {z["name"] for z in m["zones"]}
+    ids4 = {e.name for e in T("firewall policy")}
     sched = {e.name: f"{' '.join(e.get('day') or [])} {e.get1('start')}-{e.get1('end')}".strip()
              for e in T("firewall schedule recurring")}
     sched.update({e.name: f"one-time {' '.join(e.get('start') or [])} to {' '.join(e.get('end') or [])}"
                   for e in T("firewall schedule onetime")})
     sched.update({e.name: "group of " + ", ".join(e.get("member") or []) for e in T("firewall schedule group")})
     used_sched = {}
-    for e in T("firewall policy"):
+    # FortiOS 6.4+ keeps IPv6 in 'firewall policy' (srcaddr6/dstaddr6); 6.2 and older in 'firewall policy6'
+    for e, v6tab in [(e, False) for e in T("firewall policy")] + [(e, True) for e in T("firewall policy6")]:
+        pid = e.name if not v6tab or e.name not in ids4 else f"{e.name}-v6"
         nm = e.get1("name")
-        tag = f"Policy {e.name}" + (f' "{nm}"' if nm else "")
+        tag = f"{'IPv6 policy' if v6tab else 'Policy'} {e.name}" + (f' "{nm}"' if nm else "")
         action = e.get1("action", "deny")
         lose = (" It was a deny rule: traffic it blocked may now be allowed by a later rule."
                 if action != "accept" else "")
         lvl = "error" if action != "accept" else "warn"
-        drop = lambda level, msg: _gone(m, level, "policy", "rule", e.name, msg)
+        drop = lambda level, msg: _gone(m, level, "policy", "rule", pid, msg)
         if e.get1("internet-service") == "enable" or e.get1("internet-service-src") == "enable":
             drop(lvl, f"{tag} not converted: it matches Internet Service (ISDB) objects, which have no equivalent.{lose}")
             continue
-        s4, d4 = e.get("srcaddr") or [], e.get("dstaddr") or []
-        v6 = e.get("srcaddr6") or e.get("dstaddr6")
-        if not s4 or not d4:
-            drop("info" if v6 and not lose else lvl, f"{tag} not converted: " + (
-                "it is IPv6 only (IPv6 is not supported)." if v6 else "it has no source or destination address.") + lose)
+        if "enable" in (e.get1("nat64"), e.get1("nat46")):
+            drop(lvl, f"{tag} not converted: it is a NAT64/NAT46 policy; IPv6 NAT is carried as a note only.{lose}")
             continue
-        if v6:
-            note(m, "warn", "policy", f"{tag}: its IPv6 part was not converted; the IPv4 part was.")
+        s4, d4, s6, d6 = (e.get(k) or [] for k in ("srcaddr", "dstaddr", "srcaddr6", "dstaddr6"))
+        if v6tab:                                        # 6.2 policy6 says srcaddr/dstaddr; some exports srcaddr6/dstaddr6
+            s4, d4, s6, d6 = [], [], s4 or s6, d4 or d6
+        has4, has6 = bool(s4 and d4), bool(s6 and d6)
+        if not has4 and not has6:
+            drop(lvl, f"{tag} not converted: it has no source or destination address.{lose}")
+            continue
         if action == "ipsec":
             drop("error", f"{tag} not converted: policy-based IPsec has no equivalent; use a route-based tunnel.")
             continue
@@ -595,7 +678,17 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
                 elif r not in out:
                     out.append(r)
             return [ANY] if ANY in out else out
-        src, dst = refs(s4, amap, bad), refs(d4, amap, bad)
+        a4 = dict(amap, all=all4) if has4 and has6 else amap    # both families: 'all' must say which one it is
+        src = (refs(s4, a4, bad) if has4 else []) + (refs(s6, amap6, bad6) if has6 else [])
+        dst = (refs(d4, a4, bad) if has4 else []) + (refs(d6, amap6, bad6) if has6 else [])
+        ng = lambda k: e.get1(k) == "enable"
+        neg4, neg6 = (ng("srcaddr-negate"), ng("dstaddr-negate")), (
+            (ng("srcaddr-negate"), ng("dstaddr-negate")) if v6tab else (ng("srcaddr6-negate"), ng("dstaddr6-negate")))
+        if e.get1("nat") == "enable" and has6:
+            note(m, "warn", "nat", f"{tag}: its source NAT also applies to its IPv6 traffic (NAT66" + (
+                f", IPv6 pools {', '.join(e.get('poolname6'))} not converted" if e.get("poolname6") else "") +
+                "); IPv6 NAT is carried as a note only: the rule's ledger row on the target says what NAT was written "
+                "(other vendors: the IPv4 part at most).")
         svcs = []
         for x in e.get("service") or ["ALL"]:
             if x not in smap and x not in sbad and x in PRE:
@@ -618,6 +711,9 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
             ifl = {k: v or [ANY] for k, v in ifl.items()}
             why = f"it uses {', '.join(missing)}, which could not be converted and was left out of the rule" + (
                 f"; nothing was left in its {' and '.join(empty)} list, so it is written as any" if empty else "")
+        if has4 and has6 and neg4 != neg6:
+            why = (why + "; " if why else "") + "its IPv4 and IPv6 parts negate different sides, which one rule cannot carry"
+        if why:
             note(m, lvl, "policy", f"{tag} converted DISABLED: {why}. Review it before enabling.{lose}")
         users = (e.get("groups") or []) + (e.get("users") or []) + (e.get("fsso-groups") or [])
         pool = ""
@@ -635,15 +731,16 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central):
                 note(m, "warn", "nat", f"{tag}: fixed source port (fixedport) is not converted; NAT may change source ports.")
         sc = e.get1("schedule", "always")
         if sc != "always":
-            used_sched.setdefault(sc, []).append(e.name)
+            used_sched.setdefault(sc, []).append(pid)
         on = e.get1("status", "enable") != "disable"
+        neg = neg4 if has4 else neg6
         m["rules"].append(model.rule(
-            e.name, name=nm, enabled=on and not missing, **({"disabled_why": why} if on and why else {}),
+            pid, name=nm, enabled=on and not why, **({"disabled_why": why} if on and why else {}),
             src_if=ifl["srcintf"], dst_if=ifl["dstintf"], src=src, dst=dst, services=svcs, action=action,
             log=e.get1("logtraffic") == "all", nat=e.get1("nat") == "enable" and not central, pool=pool if not central else "",
             users=users, schedule="" if sc == "always" else sc, comment=e.get1("comments"),
             profiles={PROFILE_KIND.get(k, k): e.get1(k) for k in PROFILE_FIELDS if e.get1(k)} if e.get1("utm-status") == "enable" else {},
-            src_negate=e.get1("srcaddr-negate") == "enable", dst_negate=e.get1("dstaddr-negate") == "enable"))
+            src_negate=neg[0], dst_negate=neg[1]))
     for sc, ids in used_sched.items():
         note(m, "warn", "schedule", f"Schedule '{sc}' ({sched.get(sc, 'not defined in this file')}) limits policies "
              f"{', '.join(ids)} to those times. A target that cannot recreate it gets these rules disabled.")
@@ -673,19 +770,22 @@ def _read_central_snat(m, T, amap, pools):
             comment=e.get1("comments")))
 
 
-def _read_routes(m, T, ifs, amap, sdwan):
+def _read_routes(m, T, ifs, amap, sdwan, amap6):
     addrs = {a["name"]: a for a in m["addresses"]}
-    for e in T("router static"):
-        tag = f"Static route {e.name}"
-        gw, dev = (e.get1("gateway") if e.get1("gateway") != "0.0.0.0" else ""), e.get1("device")
-        dst = cidr(e.get("dst")) if e.get("dst") else "0.0.0.0/0"
+    for e, f in [(e, 4) for e in T("router static")] + [(e, 6) for e in T("router static6")]:
+        tag = f"Static route {e.name}" if f == 4 else f"IPv6 static route {e.name}"
+        gw, dev = (e.get1("gateway") if e.get1("gateway") not in ("0.0.0.0", "::") else ""), e.get1("device")
+        dst = (cidr(e.get("dst")) or "0.0.0.0/0") if f == 4 else e.get1("dst", "::/0")
         drop = lambda msg: _gone(m, "warn", "route", "route", model.key_of("route", {"dst": dst or e.get1("dstaddr") or e.name,
                                  "gateway": gw, "interface": dev}), msg, "manual")
         if e.get1("dstaddr"):
-            a = addrs.get(e.get1("dstaddr"))
+            a = addrs.get(e.get1("dstaddr") if f == 4 else amap6.get(e.get1("dstaddr")))
             dst = a["value"] if a and a["type"] in ("host", "subnet") else ""
         try:
-            dst = str(ipaddress.IPv4Network(dst, strict=False))
+            n = ipaddress.ip_network(dst, strict=False)
+            if n.version != f or gw and ipaddress.ip_address(gw).version != f:
+                raise ValueError
+            dst = str(n)
         except ValueError:
             drop(f"{tag} not converted: its destination is not a plain subnet.")
             continue
@@ -706,7 +806,7 @@ def _read_routes(m, T, ifs, amap, sdwan):
                 drop(f"{tag} ({dst}) goes through SD-WAN zone {', '.join(zones)}, which has no members; not converted.")
                 continue
             for p, mgw, mon in mem:
-                m["routes"].append(rt(dst, mgw or gw, p, dist, on and mon, com))
+                m["routes"].append(rt(dst, (mgw if f == 4 else "") or gw, p, dist, on and mon, com))
             note(m, "warn" if len(mem) > 1 else "info", "route", f"{tag} ({dst}) via SD-WAN zone {', '.join(zones)} became "
                  f"one route per member port ({', '.join(p for p, _, _ in mem)})" + (
                      ", all with the same distance and priority: traffic is shared between them (equal-cost), and fails "
@@ -752,8 +852,170 @@ def _read_vpns(m, T, amap):
               "use a route-based tunnel.", "manual")
 
 
+REDIST = ("connected", "static", "ospf", "bgp", "rip", "isis")      # FortiOS redistribute sources
+
+
+def _prefix(vals):
+    """'10.0.0.0 255.255.255.0' / '10.0.0.0/24' / '2001:db8::/32' -> normalised CIDR, or None."""
+    try:
+        return str(ipaddress.ip_network(cidr(vals) if vals and len(vals) == 2 else " ".join(vals or []), strict=False))
+    except ValueError:
+        return None
+
+
+def _redist(m, b, proto, own, lost=None):
+    """Enabled 'config redistribute "<src>"' entries. One with a route map is left out (lost): written without its
+    filter it would redistribute every route of that kind."""
+    out = []
+    for r in REDIST:
+        x = b.blk(f"redistribute {r}")
+        if r != own and x.get1("status") == "enable":
+            if x.get1("route-map"):
+                why = f"{r} redistribution with route map {x.get1('route-map')}"
+                note(m, "warn", "route", f"{proto}: the {why} is not converted: route maps are a note only, and without "
+                     f"it every {r} route would be redistributed. Add it on the target with an equivalent filter.")
+                if lost is not None:
+                    lost.append(why + " (left out: route maps are not converted)")
+                continue
+            out.append(r)
+    return out
+
+
+def _asn(v):
+    return int(v) if v.isdigit() else v
+
+
+def _asplain(v):
+    """AS number (int, '65001' or asdot '1.10') -> asplain text FortiOS takes (1-4294967295), or ''."""
+    s = str(v if v is not None else "").strip()
+    hi, dot, lo = s.partition(".")
+    if dot and hi.isdigit() and lo.isdigit() and int(hi) < 65536 and int(lo) < 65536:
+        s = str(int(hi) * 65536 + int(lo))
+    return s if s.isdigit() and 0 < int(s) < 2 ** 32 else ""
+
+
+def _ip4(v):
+    """A usable IPv4 router ID (not 0.0.0.0)."""
+    try:
+        return ipaddress.IPv4Address(str(v or "")) != ipaddress.IPv4Address(0)
+    except ValueError:
+        return False
+
+
+def _net(c):
+    try:
+        return ipaddress.ip_network(str(c or "").strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def _area(v):
+    """OSPF area ID (0, '0', '0.0.0.1') -> dotted form FortiOS uses, or ''."""
+    s = str(v if v is not None else "").strip()
+    try:
+        return str(ipaddress.IPv4Address(int(s) if s.isdigit() else s))
+    except ValueError:
+        return ""
+
+
+def _read_bgp(m, b):
+    """'config router bgp' -> m["bgp"] (model.py / features-api 'Dynamic routing'). Passwords are never read."""
+    m["bgp"] = None
+    if b.get1("as") in ("", "0"):
+        return
+    seen = ("as", "router-id", "neighbor", "network", "network6") + tuple(f"redistribute {r}" for r in REDIST)
+    nb_seen = ("remote-as", "description", "update-source", "shutdown", "ebgp-enforce-multihop", "ebgp-multihop-ttl",
+               "password", "activate", "activate6")
+    lost = []
+    bgp = {"asn": _asn(b.get1("as")), "router_id": b.get1("router-id") if b.get1("router-id") != "0.0.0.0" else "",
+           "neighbors": [], "networks": [], "redistribute": _redist(m, b, "BGP", "bgp", lost)}
+    if lost:
+        bgp["lost"] = "; ".join(lost)
+    for e in b.sub("neighbor"):
+        bgp["neighbors"].append({"ip": e.name, "remote_as": _asn(e.get1("remote-as")), "description": e.get1("description"),
+                                 "update_source": e.get1("update-source"), "shutdown": e.get1("shutdown") == "enable",
+                                 "ebgp_multihop": int(e.get1("ebgp-multihop-ttl", "255")) if e.get1("ebgp-enforce-multihop")
+                                 == "enable" and e.get1("ebgp-multihop-ttl", "255").isdigit() else 0})
+        left = [k for k in e.keys() if k not in nb_seen] + [f"{k} disable" for k in ("activate", "activate6")
+                                                             if e.get1(k) == "disable"]    # an address family switched off
+        if left:
+            note(m, "warn" if any(re.search("route-map|prefix-list|filter|distribute|activate", k) for k in left) else "info", "route",
+                 f"BGP neighbor {e.name}: {', '.join(left)} not converted (route maps, prefix lists and filters are a note only).")
+        if e.get("password"):
+            note(m, "warn", "route", f"BGP neighbor {e.name} uses a password (MD5): it is never carried over; set it on the target.")
+    for tab, key in (("network", "prefix"), ("network6", "prefix6")):
+        for e in b.sub(tab):
+            p = _prefix(e.get(key))
+            if p:
+                bgp["networks"].append(p)
+            else:
+                note(m, "warn", "route", f"BGP network {e.name}: prefix '{' '.join(e.get(key) or [])}' is not understood; not converted.")
+            if [k for k in e.keys() if k != key]:
+                note(m, "info", "route", f"BGP network {p or e.name}: {', '.join(k for k in e.keys() if k != key)} not converted.")
+    for tab in ("neighbor-group", "neighbor-range", "neighbor-range6"):
+        for e in b.sub(tab):
+            _gone(m, "warn", "route", "bgp", f"{tab} {e.name}", f"BGP {tab} {e.name} (dynamic neighbors) not converted; "
+                  "recreate it on the target.", "manual")
+    r6 = [r for r in REDIST if b.blk(f"redistribute6 {r}").get1("status") == "enable"]
+    left = [k for k in b.keys() if k not in seen and not k.startswith("redistribute") and k not in
+            ("neighbor-group", "neighbor-range", "neighbor-range6")] + ([f"redistribute6 {' '.join(r6)}"] if r6 else [])
+    if left:
+        note(m, "warn", "route", f"BGP settings not converted: {', '.join(left)} (VRFs, aggregates, route maps, prefix lists "
+             "and communities are a note only).")
+    note(m, "info", "route", f"Dynamic routing (BGP AS {bgp['asn']}) read: {len(bgp['neighbors'])} neighbors, "
+         f"{len(bgp['networks'])} networks; passwords are never read.")
+    m["bgp"] = bgp
+
+
+def _read_ospf(m, o):
+    """'config router ospf' -> m["ospf"]. Authentication keys are never read; areas by network prefix (FortiGate has no
+    per-interface area), so area "interfaces" stays empty."""
+    m["ospf"] = None
+    rid = o.get1("router-id") if o.get1("router-id") != "0.0.0.0" else ""
+    nets, areas = o.sub("network"), o.sub("area")
+    if not (rid or nets or areas):
+        return
+    lost = []
+    ospf = {"router_id": rid, "areas": [], "passive": o.get("passive-interface") or [],
+            "redistribute": _redist(m, o, "OSPF", "ospf", lost)}
+    if lost:
+        ospf["lost"] = "; ".join(lost)
+    by = {}
+    for e in areas:
+        by[e.name] = {"id": e.name, "networks": [], "interfaces": []}
+        if e.get1("type") in ("stub", "nssa"):
+            by[e.name]["type"] = e.get1("type")
+        left = [k for k in e.keys() if k != "type"]
+        if left:
+            note(m, "warn", "route", f"OSPF area {e.name}: {', '.join(left)} not converted (authentication, ranges, "
+                 "NSSA/stub options).")
+    for e in nets:
+        p, a = _prefix(e.get("prefix")), e.get1("area", "0.0.0.0")
+        if p:
+            by.setdefault(a, {"id": a, "networks": [], "interfaces": []})["networks"].append(p)
+        else:
+            note(m, "warn", "route", f"OSPF network {e.name}: prefix is not understood; not converted.")
+    ospf["areas"] = list(by.values())
+    for e in o.sub("ospf-interface"):
+        left = [k for k in e.keys() if k != "interface"]
+        if left:
+            note(m, "info", "route", f"OSPF interface {e.name} ({e.get1('interface')}): {', '.join(left)} not converted "
+                 "(authentication keys are never read).")
+    left = [k for k in o.keys() if k not in ("router-id", "passive-interface", "area", "network", "ospf-interface")
+            and not k.startswith("redistribute")]
+    if left:
+        note(m, "warn", "route", f"OSPF settings not converted: {', '.join(left)}.")
+    note(m, "info", "route", f"Dynamic routing (OSPF) read: {len(ospf['areas'])} areas, "
+         f"{sum(len(a['networks']) for a in ospf['areas'])} networks.")
+    m["ospf"] = ospf
+
+
 def _note_left_out(m, T, S):
-    for table, what in (("firewall policy6", "IPv6 policies"), ("firewall local-in-policy", "local-in (to-the-firewall) policies"),
+    for t in ("firewall policy64", "firewall policy46"):
+        for e in T(t):
+            _gone(m, "warn", "nat", "rule", f"{t.split()[1]} {e.name}", f"{t.split()[1].upper()} policy {e.name} not "
+                  "converted: IPv6 NAT (NAT64/NAT46) is carried as a note only.", "manual")
+    for table, what in (("firewall ippool6", "IPv6 IP pools (NAT66)"), ("firewall local-in-policy", "local-in (to-the-firewall) policies"),
                         ("firewall proxy-policy", "explicit proxy policies"), ("firewall shaping-policy", "traffic shaping policies"),
                         ("firewall multicast-policy", "multicast policies"), ("firewall DoS-policy", "DoS policies"),
                         ("firewall security-policy", "NGFW security policies"), ("router policy", "policy routes"),
@@ -763,9 +1025,11 @@ def _note_left_out(m, T, S):
             note(m, "warn" if "polic" in what else "info", "other", f"{n} {what} not converted; recreate them on the target if needed.")
     if S("vpn ssl settings").get("source-interface"):
         note(m, "info", "vpn", "SSL-VPN settings and portals are not converted.")
-    for t, k in (("router bgp", "as"), ("router ospf", "router-id")):
-        if S(t).get1(k) not in ("", "0"):
-            note(m, "warn", "route", f"Dynamic routing ({t}) is not converted.")
+    for t in ("router ospf6", "router rip", "router ripng", "router isis"):
+        if S(t).get1("router-id") not in ("", "0.0.0.0") or any(S(t).sub(k) for k in ("area", "interface", "network")):
+            _gone(m, "warn", "route", "ospf" if t == "router ospf6" else "other", t, f"Dynamic routing ({t}) is not "
+                  "converted" + (": OSPFv3 (IPv6) is not carried, only OSPFv2" if t == "router ospf6" else "") +
+                  "; recreate it on the target.", "manual")
 
 
 
@@ -888,21 +1152,24 @@ STAT = {"system interface": "interfaces", "vpn ipsec phase1-interface": "vpns", 
         "system zone": "zones", "firewall address": "addresses", "firewall addrgrp": "addr_groups",
         "firewall service custom": "services", "firewall service group": "svc_groups", "firewall ippool": "pools",
         "firewall vip": "vips", "firewall vipgrp": "vip_groups", "router static": "routes", "firewall policy": "rules",
-        "firewall schedule recurring": "schedules"}
+        "firewall schedule recurring": "schedules", "firewall address6": "addresses6", "firewall addrgrp6": "addr_groups6",
+        "router static6": "routes6", "router bgp": "bgp", "router ospf": "ospf"}
 MAX_POLICY_ID = 4294967294                       # highest FortiOS policy id
 OPTIONS = {"keep_names", "policy_index_start", "iface_disabled", "nat_mode", "skip:interfaces", "skip:objects"}  # migrate.live
 VENDOR = {"fortigate": "FortiGate", "sophos": "Sophos", "asa": "ASA"}
 SEV = ("converted", "changed", "partial", "disabled", "manual", "unsupported", "skipped")   # ledger: most serious last
-OBJ_SECS = ("firewall address", "firewall addrgrp", "firewall service custom", "firewall service group")
+OBJ_SECS = ("firewall address", "firewall addrgrp", "firewall service custom", "firewall service group", "firewall address6",
+            "firewall addrgrp6")
 # Section files in paste order (F12). VPN before zones/routes/policies: they use its tunnel interfaces. The writer has no
-# schedules or central SNAT (policy NAT only), so the plan's 06-schedule and 11-central-snat files never occur.
+# central SNAT (policy NAT only), so the plan's 11-central-snat file never occurs; 11 holds BGP/OSPF instead.
 PARTS = (("01-system-interface", ("system interface",)),
          ("02-vpn-ipsec", ("vpn ipsec phase1-interface", "vpn ipsec phase2-interface")),
-         ("03-system-zone", ("system zone",)), ("04-firewall-address", ("firewall address",)),
-         ("05-firewall-addrgrp", ("firewall addrgrp",)),
+         ("03-system-zone", ("system zone",)), ("04-firewall-address", ("firewall address", "firewall address6")),
+         ("05-firewall-addrgrp", ("firewall addrgrp", "firewall addrgrp6")),
          ("06-firewall-service", ("firewall service custom", "firewall service group")),
          ("07-firewall-ippool", ("firewall ippool",)), ("08-firewall-vip", ("firewall vip", "firewall vipgrp")),
-         ("09-router-static", ("router static",)), ("10-firewall-policy", ("firewall schedule recurring", "firewall policy")))
+         ("09-router-static", ("router static", "router static6")),
+         ("10-firewall-policy", ("firewall schedule recurring", "firewall policy")), ("11-router-dynamic", ("router bgp", "router ospf")))
 
 
 def _q(v):
@@ -992,6 +1259,7 @@ class _Writer:
         self.zones = {z["name"]: z for z in m["zones"]}
         self.taken_if = {"any", "virtual-wan-link", "sdwan"}
         self.taken_a, self.taken_s, self.taken_p, self.taken_pol = {"all", "none"}, {n.lower() for n in PRE}, set(), set()
+        self.taken_a6, self.aname6, self.famc = {"all", "none"}, {}, {}      # IPv6 objects: their own FortiGate namespace
         self.port_of, self.zone_of, self.in_zone = {}, {}, {}
         self.aname, self.sname, self.pname, self.vip_of = {}, {}, {}, {}
         self.cli, self.objs, self.vip_lines, self.vip_used, self.nat_failed = {}, {}, {}, set(), set()
@@ -1048,7 +1316,9 @@ class _Writer:
                                                               if any(k is not None for k, _, _ in body) else ""))
         for k, lines, lk in body:
             out += self.marks(lk, seen)                  # also where an object that was not written would have been
-            if k is not None:
+            if k == "":                                  # a settings block (router bgp/ospf), not a table of entries
+                out += [f"    {l}" for l in lines]
+            elif k is not None:
                 out += [f"    edit {k}"] + [f"        {l}" for l in lines] + ["    next"]
         if any(k is not None for k, _, _ in body):
             out = [f"config {sec}"] + out + ["end"]
@@ -1061,6 +1331,7 @@ class _Writer:
         self.vips()
         self.cli["firewall policy"] = self.rules()
         self.routes()
+        self.dynamic()
         self.carry()
         self.objects()
         renamed = []
@@ -1233,6 +1504,12 @@ class _Writer:
             if down and i["enabled"] and not self.omit("system interface", lk):
                 self.add(lk, "changed", f"{p} is written switched off (set status down): option 'import interfaces switched "
                          "off'.", "Bring it up at cutover (set status up).", p)
+            if i.get("ip6"):
+                try:
+                    lines += ["config ipv6", f"    set ip6-address {ipaddress.IPv6Interface(i['ip6'])}", "end"]
+                except ValueError:
+                    self.say("warn", "interface", f"{i['name']}: IPv6 address '{i['ip6']}' is not valid and was left out.", lk,
+                             "partial", "Set the IPv6 address on the target.", p)
             owner[p] = i["name"]
             self.port_of[i["name"]] = p
             self.taken_if.add(p.lower())
@@ -1380,12 +1657,14 @@ class _Writer:
         a = None if x in self.nat_failed else self.A.get(x)
         if a is None:
             return None
-        if a["type"] == "any":
+        if a["type"] == "any" or a["type"] == "subnet" and a.get("value") == "0.0.0.0/0":
             r = ["all"]
             self.add(("address", x), "converted", target="all")
         elif a["type"] == "group":
             mem, drop, lk = [], [], ("addr_group", x)
             for y in self.agroups[x]["members"]:
+                if self.fam(y) == {6}:                   # IPv6 members go into the addrgrp6 of the same name (aref6)
+                    continue
                 t = self.aref(y)
                 (mem if t else drop).append(t[0] if t else y)
             if "all" in mem:
@@ -1422,6 +1701,75 @@ class _Writer:
                 self.objs.setdefault("firewall address", []).append((None, x, None))
         self.aname[x] = r
         return r
+
+    def fam(self, x):
+        """IP families of a model address/group name: {4}, {6}, {0} (fqdn/geo/any: both), mixed for groups; set() unknown."""
+        if x not in self.famc:
+            leaves = model.flatten(x, self.agroups) if x in self.agroups else [x]
+            self.famc[x] = {0 if y == ANY else model.family(self.A[y]) or (0 if self.A[y]["type"] in ("fqdn", "geo", "any")
+                            else 4) for y in leaves if y == ANY or y in self.A and self.A[y]["type"] != "group"}
+        return self.famc[x]
+
+    def aref6(self, x):
+        """Target names (address6/addrgrp6, FortiGate's IPv6 namespace) for the IPv6 side of a model name, or None."""
+        if x == ANY:
+            return ["all"]
+        if x in self.aname6:
+            return self.aname6[x]
+        self.aname6[x] = None
+        a = self.A.get(x)
+        if a is None:
+            return None
+        lk = ("addr_group" if a["type"] == "group" else "address", x)
+        if a["type"] == "group":
+            mem, drop = [], []
+            for y in self.agroups[x]["members"]:
+                if 6 in self.fam(y):
+                    t = self.aref6(y)
+                    (mem if t else drop).append(t[0] if t else y)
+            mem = ["all"] if "all" in mem else mem
+            if drop:
+                self.say("warn", "address", f"Address group {x}: IPv6 members {', '.join(drop)} could not be written and were "
+                         "left out (rules using it match less; for deny rules that means more traffic is allowed).", lk,
+                         "partial", "Create the missing members on the target and add them to the group.")
+            lines = [f"set member {' '.join(map(_q, mem))}"] + self.comment(self.agroups[x]["comment"]) if mem != ["all"] else "all"
+            sec = "firewall addrgrp6"
+        else:
+            lines = "all" if a["type"] == "any" else self.addr6_lines(a)
+            lines = lines + self.comment(a.get("comment")) if isinstance(lines, list) else lines
+            sec = "firewall address6"
+        r = None
+        if lines == "all":
+            r = ["all"]
+            self.add(lk, "converted", target="all")
+        elif lines and (a["type"] != "group" or mem):
+            r = [self.fit(lk[0], x, self.taken_a6, lk)]
+            self.objs.setdefault(sec, []).append((r[0], x, lines))
+            self.add(lk, "converted", target=r[0])
+        else:
+            self.say("warn", "address", f"{'Address group' if a['type'] == 'group' else 'Address'} {x} ('{a.get('value', '')}') "
+                     "cannot be written as a FortiGate IPv6 object.", lk, "unsupported",
+                     "Create it on the target by hand, or change the rules that use it.")
+            self.objs.setdefault(sec, []).append((None, x, None))
+        self.aname6[x] = r
+        return r
+
+    def addr6_lines(self, a):
+        t, v = a["type"], a.get("value", "")
+        if t in ("host", "subnet", "range") and model.family(v) == 6:
+            try:
+                if t == "range":
+                    lo, hi = (ipaddress.IPv6Address(y.strip()) for y in v.split("-"))
+                    return ["set type iprange", f"set start-ip {lo}", f"set end-ip {hi}"] if lo <= hi else None
+                n = ipaddress.IPv6Network(v if "/" in v else v + "/128", strict=False)
+                return "all" if n.prefixlen == 0 else [f"set ip6 {n}"]
+            except ValueError:
+                return None
+        if t == "fqdn" and v and re.fullmatch(r"[\w.-]+", v):       # address6 has no wildcard-fqdn type
+            return ["set type fqdn", f"set fqdn {_q(v)}"]
+        if t == "geo" and re.fullmatch(r"[A-Za-z]{2}", v):
+            return ["set type geography", f"set country {_q(v.upper())}"]
+        return None
 
     def addr_lines(self, a):
         t, v = a["type"], a.get("value", "")
@@ -1813,8 +2161,22 @@ class _Writer:
                 else:
                     res += [y for y in t if y not in res]
             return res
-        src, dst, svc = resolve(r["src"], self.aref), resolve(r["dst"], lambda x: self.dst_ref(x, r)), resolve(r["services"], self.sref)
-        if fail and not (src and dst and svc):           # nothing left to match: even a disabled copy cannot be written
+        # one FortiOS 7.x policy carries both families (srcaddr/dstaddr + srcaddr6/dstaddr6). 'any', FQDN and geo
+        # addresses count for IPv6 only in a rule that names IPv6 addresses (ASA 'any' is both; a FortiGate 'all' is IPv4)
+        has6 = any(6 in self.fam(x) for x in r["src"] + r["dst"])
+        in4 = lambda x: x == ANY or self.fam(x) != {6}
+        in6 = lambda x: has6 and (x == ANY or 6 in self.fam(x) or self.fam(x) == {0} and x not in self.agroups)
+        s4, d4, s6, d6 = ([x for x in r[k] if f(x)] for f in (in4, in6) for k in ("src", "dst"))
+        p4, p6 = bool(s4 and d4), bool(s6 and d6)
+        if not p4 and not p6:
+            self.say("info", "rule", f"{tag} not written: its sources and destinations are of different IP families (IPv4 "
+                     "on one side, IPv6 on the other), so it matches no traffic.", lk, "skipped")
+            return None
+        src, dst = (resolve(s4, self.aref), resolve(d4, lambda x: self.dst_ref(x, r))) if p4 else ([], [])
+        src6, dst6 = (resolve(s6, self.aref6), resolve(d6, self.aref6)) if p6 else ([], [])
+        svc = resolve(r["services"], self.sref)
+        p4, p6 = p4 and bool(src and dst), p6 and bool(src6 and dst6)
+        if fail and not ((p4 or p6) and svc):            # nothing left to match: even a disabled copy cannot be written
             self.say(lvl, "rule", f"{tag} not written: {', '.join(fail)} could not be written on FortiGate.{lose}",
                      lk, "unsupported", "Create those objects on the target, then the rule.")
             return None
@@ -1823,7 +2185,8 @@ class _Writer:
             self.say(lvl, "rule", f"{tag} written DISABLED: {', '.join(fail)} could not be written on FortiGate and were left "
                      f"out of it. Create them, add them to the policy and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         src, dst, svc = (["all"] if "all" in src else src), (["all"] if "all" in dst else dst), (["ALL"] if "ALL" in svc else svc)
-        if self.m.get("vendor") != "fortigate" and "all" not in dst:     # ASA/Sophos rules name the real (post-NAT) address
+        src6, dst6 = (["all"] if "all" in src6 else src6), (["all"] if "all" in dst6 else dst6)
+        if p4 and self.m.get("vendor") != "fortigate" and "all" not in dst:     # ASA/Sophos rules name the real (post-NAT) address
             add = [v for v in self.real_vips(r) if v not in dst]
             if add:
                 dst += add
@@ -1857,8 +2220,14 @@ class _Writer:
             self.say(lvl, "rule", f"{tag} written DISABLED: it is limited to users/groups {', '.join(r['users'])}, which "
                      f"are not migrated. Create them, add 'set groups' and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         nat, pool, split = r["nat"], r["pool"], None
-        if not nat and r["action"] == "accept" and sn:
+        if not nat and r["action"] == "accept" and sn and p4:
             nat, pool, split = self.match_snat(r, tag, sn, hits, si, di)
+        if nat and not p4 and not (r["nat"] and self.m.get("vendor") == "fortigate"):
+            nat, pool = False, ""
+            self.say("warn", "nat", f"{tag}: its source NAT is not written for IPv6 traffic (NAT66 is carried as a note "
+                     "only); the policy is written without NAT.", lk, "partial", "Add IPv6 NAT on the target if it is needed.")
+        # FortiOS 'set nat enable' also NATs the IPv6 part; only a FortiGate source policy meant that (NAT66)
+        v6own = p4 and p6 and nat and not (r["nat"] and self.m.get("vendor") == "fortigate")
         if nat:
             extra.append("set nat enable")
             if pool:
@@ -1885,13 +2254,21 @@ class _Writer:
         self.written.append(r)
         nm = self.rule_name(r, lk)
         self.add(lk, "converted", target=nm, line=r.get("line"))
-        lines = [f"set action {'accept' if r['action'] == 'accept' else 'deny'}", f"set srcaddr {' '.join(map(_q, src))}",
-                 f"set dstaddr {' '.join(map(_q, dst))}", f"set schedule {_q(sname)}", f"set service {' '.join(map(_q, svc))}"]
-        lines += ["set srcaddr-negate enable"] if r.get("src_negate") else []
-        lines += ["set dstaddr-negate enable"] if r.get("dst_negate") else []
-        lines += ["set send-deny-packet enable"] if r["action"] == "reject" else []
-        lines += ["set logtraffic all"] if r["log"] else []
+        a4 = [f"set srcaddr {' '.join(map(_q, src))}", f"set dstaddr {' '.join(map(_q, dst))}"] if p4 else []
+        a6 = [f"set srcaddr6 {' '.join(map(_q, src6))}", f"set dstaddr6 {' '.join(map(_q, dst6))}"] if p6 else []
+        neg = lambda f, on: [f"set {k}{f}-negate enable" for k in ("srcaddr", "dstaddr") if r.get(k[:3] + "_negate")] if on else []
+        body = lambda a, n: [f"set action {'accept' if r['action'] == 'accept' else 'deny'}"] + a + [
+            f"set schedule {_q(sname)}", f"set service {' '.join(map(_q, svc))}"] + n + (
+            ["set send-deny-packet enable"] if r["action"] == "reject" else []) + (["set logtraffic all"] if r["log"] else [])
+        lines = body(a4 + (a6 if not v6own else []), neg("", p4) + neg("6", p6 and not v6own))
         state, cm = ([] if on else ["set status disable"]), self.rule_comment(r, off)
+        if v6own:                                        # the IPv6 part in its own policy, without NAT
+            nm6 = _names.fit("fortigate", "rule", f"{nm[:32]}_v6", self.taken_pol)[0]
+            self.pre.append([f"set name {_q(nm6)}", f"set srcintf {' '.join(map(_q, si))}", f"set dstintf {' '.join(map(_q, di))}"]
+                            + body(a6, neg("6", True)) + state +
+                            [f"set comments {_q(_txt('Ark: IPv6 part, without NAT | ' + cm, 255))}"])
+            self.add(lk, "changed", f"split per IP family: policy {nm6} carries the IPv6 part without NAT (IPv6 NAT is a note "
+                     f"only); {nm} carries the IPv4 part with NAT", target=f"{nm6}, {nm}")
         if split:                                        # the NAT's part of the rule, with NAT, right above it
             n, ci, co, pl = split
             nm2 = _names.fit("fortigate", "rule", f"{nm[:28]}_nat", self.taken_pol)[0]
@@ -2001,11 +2378,13 @@ class _Writer:
         return rs is None or any(p == proto and lo <= ports[1] and ports[0] <= hi for p, lo, hi in rs)
 
     def leaf_spans(self, names):
-        """IPv4 spans of address names (groups flattened), or None if one has no plain IP form."""
+        """IPv4 spans of address names (groups flattened; IPv6 leaves left out), or None if one has no plain IP form."""
         out = []
         for x in names:
             for y in (model.flatten(x, self.agroups) if x != ANY else [ANY]):
                 t, v = ("any", "") if y == ANY else self.value(y)
+                if t in ("host", "subnet", "range") and model.family(v) == 6:
+                    continue
                 sp = (ipaddress.IPv4Address(0), ipaddress.IPv4Address(2 ** 32 - 1)) if t == "any" else \
                     _span(v) if t in ("host", "subnet", "range") else None
                 if sp is None:
@@ -2103,15 +2482,17 @@ class _Writer:
 
     # -- routes -----------------------------------------------------------------------------------------
     def routes(self):
-        out = []
+        out, out6 = [], []
         for r in self.m["routes"]:
             tag = f"Route {r['dst']}" + (f" via {r['gateway']}" if r["gateway"] else "")
             lk = None if r.get("added") else ("route", model.key_of("route", r))     # added: made for a tunnel, not a source row
             try:
-                dst = ipaddress.IPv4Network(r["dst"], strict=False)
-                gw = ipaddress.IPv4Address(r["gateway"]) if r["gateway"] else None
+                dst = ipaddress.ip_network(r["dst"], strict=False)
+                gw = ipaddress.ip_address(r["gateway"]) if r["gateway"] else None
+                if gw and gw.version != dst.version:
+                    raise ValueError
             except ValueError:
-                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 route.", lk, "unsupported",
+                self.say("warn", "route", f"{tag} not written: it is not a plain IPv4 or IPv6 route.", lk, "unsupported",
                          "Add it on the target by hand.")
                 out.append((None, None, lk))
                 continue
@@ -2123,7 +2504,8 @@ class _Writer:
                 dev = self.port_of.get(x)
             elif gw:
                 for i in self.m["interfaces"]:
-                    if i["name"] in self.port_of and i["ip"] and gw in ipaddress.IPv4Interface(i["ip"]).network:
+                    ip = i.get("ip6") if dst.version == 6 else i["ip"]
+                    if i["name"] in self.port_of and ip and gw in ipaddress.ip_interface(ip).network:
                         dev = self.port_of[i["name"]]
                         break
             if not dev:
@@ -2131,26 +2513,165 @@ class _Writer:
                          "is not mapped to one port.", lk, "manual", "Map its interface, or add it on the target by hand.")
                 out.append((None, None, lk))
                 continue
-            dyn = not gw and any(i["name"] == x and i["mode"] in ("dhcp", "pppoe") for i in self.m["interfaces"])
+            dyn = not gw and dst.version == 4 and any(i["name"] == x and i["mode"] in ("dhcp", "pppoe") for i in self.m["interfaces"])
             pr = r.get("priority")
             # shortcut: priority 0 (FortiOS 6.x default) is written as the 7.x default 1; differs only if 0 and 1 are mixed
-            lines = [f"set dst {dst.network_address} {dst.netmask}"] + ([f"set gateway {gw}"] if gw else []) + \
+            lines = [f"set dst {dst.network_address} {dst.netmask}" if dst.version == 4 else f"set dst {dst}"] + \
+                    ([f"set gateway {gw}"] if gw else []) + \
                     [f"set device {_q(dev)}"] + (["set dynamic-gateway enable"] if dyn else []) + \
                     ([f"set distance {max(1, min(255, r['distance']))}"] if isinstance(r.get("distance"), int) and r["distance"] != 10 else []) + \
                     ([f"set priority {min(65535, pr)}"] if isinstance(pr, int) and pr > 1 else []) + \
                     ([] if r.get("enabled", True) else ["set status disable"]) + self.comment(r.get("comment"))
-            out.append(("0", lines, lk))
+            (out if dst.version == 4 else out6).append(("0", lines, lk))
             if lk:
                 self.add(lk, "converted" if r.get("enabled", True) else "disabled", "" if r.get("enabled", True) else
                          "disabled in the source", target=dev)
-        self.cli["router static"] = out
+        self.cli["router static"], self.cli["router static6"] = out, out6
+
+    # -- dynamic routing (features-api "IPv6, dynamic routing and trust features") ---------------------------
+    def dynamic(self):
+        """m["bgp"] / m["ospf"] -> a basic 'config router bgp' / 'config router ospf', interfaces through the port map.
+        Passwords and keys are never in the model; route maps, prefix lists, communities and VRFs are notes only."""
+        self.cli["router bgp"], self.cli["router ospf"] = self.bgp(), self.ospf()
+
+    def finish(self, proto, lk, lines, left, extra):
+        """One routing section: its ledger row (partial with what was left out) and notes."""
+        if left:
+            self.say("warn", "route", f"{proto} written with parts left out: {'; '.join(left)}.", lk, "partial",
+                     "Complete it on the target.", lk[1])
+        else:
+            self.add(lk, "converted", target=lk[1])
+        self.say("info", "route", f"{proto} is written as a basic section: {extra}")
+        return [("", lines, lk)]
+
+    def bgp(self):
+        b = self.m.get("bgp")
+        if not b:
+            return []
+        asn, left = _asplain(b.get("asn")), []
+        lk = ("bgp", f"AS {b.get('asn')}")
+        if not asn:
+            self.say("error", "route", f"BGP not written: AS '{b.get('asn')}' is not a valid AS number.", lk, "manual",
+                     "Configure BGP on the target by hand.")
+            return [(None, None, lk)]
+        lines = [f"set as {asn}"]
+        if _ip4(b.get("router_id")):
+            lines.append(f"set router-id {b['router_id']}")
+        else:
+            left.append("router ID (none valid in the source; FortiGate picks one)")
+        nb = []
+        for n in b.get("neighbors") or []:
+            ip, ra = str(n.get("ip") or ""), _asplain(n.get("remote_as"))
+            nlk, why = ("bgp", f"neighbor {ip}"), []
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                why.append("not an IP address")
+            if not ra:
+                why.append(f"remote AS '{n.get('remote_as')}' is not valid")
+            if why:
+                self.say("warn", "route", f"BGP neighbor {ip or '?'} not written: {'; '.join(why)}.", nlk, "manual",
+                         "Add it on the target by hand.")
+                continue
+            nl = [f"set remote-as {ra}"] + ([f"set description {_q(_txt(n['description'], 63))}"]
+                                            if _txt(n.get("description"), 63) else [])
+            us = n.get("update_source") or ""
+            if us and self.port_of.get(us):
+                nl.append(f"set update-source {_q(self.port_of[us])}")
+            elif us:
+                why.append(f"update source {us} is not mapped")
+            nl += ["set shutdown enable"] if n.get("shutdown") else []
+            mh = n.get("ebgp_multihop")
+            ttl = 255 if mh is True else mh if type(mh) is int else 0
+            nl += ["set ebgp-enforce-multihop enable", f"set ebgp-multihop-ttl {max(1, min(255, ttl))}"] if ttl > 0 else []
+            nb += [f"    edit {_q(ip)}"] + [f"        {l}" for l in nl] + ["    next"]
+            self.add(nlk, "partial" if why else "converted", "; ".join(why), "Set it on the target." if why else "", ip)
+            left += [f"neighbor {ip}: {w}" for w in why]
+        lines += ["config neighbor"] + nb + ["end"] if nb else []
+        if not nb:
+            left.append("no neighbor was written, so BGP peers with nobody")
+        for tab, key, fam in (("network", "prefix", 4), ("network6", "prefix6", 6)):
+            ent = []
+            for c in b.get("networks") or []:
+                n = _net(c)
+                if n is None and fam == 4:
+                    left.append(f"network '{c}' (not a prefix)")
+                elif n and n.version == fam:
+                    ent += ["    edit 0", f"        set {key} " + (f"{n.network_address} {n.netmask}" if fam == 4 else str(n)),
+                            "    next"]
+            lines += [f"config {tab}"] + ent + ["end"] if ent else []
+        lines += self.redist(b.get("redistribute"), "bgp", left)
+        if b.get("redistribute") and any(":" in str(x) for x in [n.get("ip") for n in b.get("neighbors") or []] +
+                                         list(b.get("networks") or [])):
+            self.say("info", "route", f"BGP AS {asn}: redistribution is written for IPv4 (config redistribute); add "
+                     "'config redistribute6' on the target if IPv6 routes must be redistributed too.")
+        return self.finish(f"BGP AS {asn}", lk, lines, left, "AS, router ID, neighbors (remote AS, description, update "
+                           "source, shutdown, eBGP multihop), networks and redistribution. Neighbor passwords are never "
+                           "carried: set them on the target; route maps, prefix lists, communities, timers and VRFs are "
+                           "not converted.")
+
+    def ospf(self):
+        o = self.m.get("ospf")
+        if not o:
+            return []
+        lk, left, lines, nets, ids = ("ospf", "OSPF"), [], [], [], []
+        if _ip4(o.get("router_id")):
+            lines.append(f"set router-id {o['router_id']}")
+        else:
+            left.append("router ID (none valid in the source): set router-id on the target, FortiGate OSPF needs one")
+        pas = [self.port_of[x] for x in o.get("passive") or [] if x in self.port_of]
+        left += [f"passive interface {x} (not mapped)" for x in o.get("passive") or [] if x not in self.port_of]
+        lines += ["set passive-interface " + " ".join(map(_q, dict.fromkeys(pas)))] if pas else []
+        ifs = {i["name"]: i for i in self.m["interfaces"]}
+        for a in o.get("areas") or []:
+            aid, why = _area(a.get("id")), []
+            if not aid:
+                left.append(f"area '{a.get('id')}' (not an area ID)")
+                continue
+            got = []
+            for c in a.get("networks") or []:
+                n = _net(c)
+                (got.append(n) if n and n.version == 4 else why.append(
+                    f"IPv6 network {c} (OSPFv3 is not written)" if n else f"network '{c}' (not a prefix)"))
+            for x in a.get("interfaces") or []:          # areas by interface (other vendors): the interface's subnet
+                ip = (ifs.get(x) or {}).get("ip")
+                if x not in self.port_of or not ip:
+                    why.append(f"interface {x} ({'not mapped' if x not in self.port_of else 'no IPv4 address'})")
+                else:
+                    got.append(ipaddress.IPv4Interface(ip).network)
+            ids.append(aid)
+            nets += [(n, aid) for n in dict.fromkeys(got)]
+            self.add(("ospf", f"area {aid}"), "partial" if why else "converted", "; ".join(why), target=aid)
+            left += [f"area {aid}: {w}" for w in why]
+        typ = {_area(a.get("id")): a.get("type") for a in o.get("areas") or [] if a.get("type") in ("stub", "nssa")}
+        lines += ["config area"] + [y for aid in dict.fromkeys(ids) for y in [f"    edit {aid}"] + (
+            [f"        set type {typ[aid]}"] if aid in typ else []) + ["    next"]] + ["end"] if ids else []
+        lines += ["config network"] + [y for n, aid in nets for y in ("    edit 0", f"        set prefix {n.network_address} "
+                                       f"{n.netmask}", f"        set area {aid}", "    next")] + ["end"] if nets else []
+        if not nets:
+            left.append("no network: OSPF runs on no interface")
+        lines += self.redist(o.get("redistribute"), "ospf", left)
+        return self.finish("OSPF", lk, lines, left, "router ID, areas, networks (an area given by interface gets that "
+                           "interface's subnet), passive interfaces and redistribution. Authentication keys are never "
+                           "carried; costs, timers and stub/NSSA options are not converted.")
+
+    @staticmethod
+    def redist(names, own, left):
+        out = []
+        for x in dict.fromkeys(names or []):
+            if x in REDIST and x != own:
+                out += [f'config redistribute "{x}"', "    set status enable", "end"]
+            else:
+                left.append(f"redistribution of '{x}'")
+        return out
 
     def carry(self):
         """Objects no written rule uses, written all the same when the engineer keeps unreferenced objects (discard_unref
         off; also the compare delta, whose model holds only the chosen items) or moved them to carried (force_keep)."""
         fk = {tuple(x) for x in self.opts.get("force_keep") or []}
         every = self.opts.get("discard_unref") is False
-        for kind, lst, f in (("address", "addresses", self.aref), ("addr_group", "addr_groups", self.aref),
+        both = lambda x: [f(x) for f, on in ((self.aref, self.fam(x) != {6}), (self.aref6, 6 in self.fam(x))) if on]
+        for kind, lst, f in (("address", "addresses", both), ("addr_group", "addr_groups", both),
                              ("service", "services", self.sref), ("svc_group", "svc_groups", self.sref)):
             for o in self.m[lst]:
                 x = o["name"]                            # NAT public addresses are VIPs and pools ippools: only when used
@@ -2160,7 +2681,12 @@ class _Writer:
 
     def objects(self):
         """Objects the written rules use. Groups are added after their members resolve, so the order is dependency order."""
-        for sec, kind in (("firewall address", "address"), ("firewall addrgrp", "addr_group"), ("firewall service custom", "service"),
+        for x, r6 in self.aname6.items():               # a group written in both tables
+            if r6 and r6 != ["all"] and self.aname.get(x) not in (None, ["all"]) and x in self.agroups:
+                self.add(("addr_group", x), "changed", f"split per IP family: addrgrp {self.aname[x][0]} holds its IPv4 "
+                         f"members, addrgrp6 {r6[0]} its IPv6 members", target=r6[0])
+        for sec, kind in (("firewall address", "address"), ("firewall addrgrp", "addr_group"), ("firewall address6", "address"),
+                          ("firewall addrgrp6", "addr_group"), ("firewall service custom", "service"),
                           ("firewall service group", "svc_group"), ("firewall ippool", "address"), ("firewall vipgrp", "addr_group")):
             items = [x for x in self.objs.get(sec, []) if sec != "firewall vipgrp" or x[0] in self.vip_used]
             self.cli[sec] = [(_q(n) if n else None, lines, (kind, src) if sec != "firewall ippool" or src in self.A else None)
@@ -2169,9 +2695,9 @@ class _Writer:
         if renamed:
             self.say("info", "names", f"Renamed for FortiGate (length, characters or clashes): {', '.join(renamed[:30])}"
                      f"{' ...' if len(renamed) > 30 else ''}.")
-        left = [a["name"] for a in self.m["addresses"] if a["name"] not in self.aname and a["name"] not in self.vip_of
-                and a["name"] not in self.pname] + \
-               [g["name"] for g in self.m["addr_groups"] if g["name"] not in self.aname and g["name"] not in self.vip_of] + \
+        done = lambda x: x in self.aname or x in self.aname6 or x in self.vip_of
+        left = [a["name"] for a in self.m["addresses"] if not done(a["name"]) and a["name"] not in self.pname] + \
+               [g["name"] for g in self.m["addr_groups"] if not done(g["name"])] + \
                [s["name"] for s in self.m["services"] + self.m["svc_groups"] if s["name"] not in self.sname]
         if left:
             self.say("info", "objects", f"{len(left)} objects no written rule uses were left out: {', '.join(left[:15])}"

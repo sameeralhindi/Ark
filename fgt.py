@@ -212,7 +212,7 @@ def write(node, depth=0, out=None, strip=None):
 
 
 # ---- header ---------------------------------------------------------------------
-HEADER = re.compile(r"#config-version=([A-Z0-9_-]+?)-(\d+\.\d+\.\d+)-FW-build(\d+)-(\d+):opmode=(\d+):vdom=(\d+)(?::user=(.*))?")
+HEADER = re.compile(r"#config-version=([A-Z0-9_-]+?)-(\d+\.\d+(?:\.\d+)?)-FW-build(\d+)-(\d+):opmode=(\d+):vdom=(\d+)(?::user=(.*))?")
 
 
 def header(root):

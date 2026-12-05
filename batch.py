@@ -10,7 +10,8 @@ CLI: python batch.py <target> <files...> [--map ark-ifmap.txt] [-o out.zip]
 import argparse, io, os, re, sys, zipfile
 import analyze, convert, migrate, model, report, support
 
-SUMMARY = ("file", "vendor", "rules", "converted", "changed", "disabled", "manual", "skipped", "errors", "notes")
+SUMMARY = ("file", "vendor", "rules", "converted", "changed", "disabled", "manual", "skipped", "errors", "notes", "differences")
+SAMPLES = 1000           # equivalence flows per file (the single-file Review check samples 5000)
 GROUP = {"partial": "changed", "unsupported": "manual"}          # summary columns per rule ledger status
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
 RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?")      # Windows device names, any extension
@@ -133,20 +134,30 @@ def _notes(r, ifmap):
                      ([f"{hand} other item(s) manual/unsupported"] if hand else []))
 
 
-def _row(name, v, m, r, ifmap=None):
+def _equiv(m, tgt, r, ifmap):
+    """simulate.equivalence of one file against its re-read output; None when the check itself fails (never the file)."""
+    try:
+        return migrate.equivalence(m, tgt, r["files"], ifmap, SAMPLES, vdom=m.get("vdom") or "")
+    except Exception:
+        return None
+
+
+def _row(name, v, m, r, ifmap=None, eq=None):
     st = {}
     for x in r["ledger"]:
         if x["kind"] == "rule":
             k = GROUP.get(x["status"], x["status"])
             st[k] = st.get(k, 0) + 1
     return [name, v, len(m["rules"])] + [st.get(k, 0) for k in SUMMARY[3:8]] + \
-        [sum(1 for n in r["notes"] if n.get("level") == "error"), _notes(r, ifmap)]
+        [sum(1 for n in r["notes"] if n.get("level") == "error"), _notes(r, ifmap),
+         "" if eq is None else f"{len(eq['differences'])} of {eq['checked']} sampled flows"]
 
 
 def run(files, target_vendor, ifmap_text=None, opts=None):
     """files: [path] or [(name, bytes)]. -> zip bytes: <file>/<outputs>, <file>/report.html, <file>/report.json,
     summary.csv (rule counts per ledger status; partial counts as changed, unsupported as manual; errors = error notes,
-    or why the file failed; notes = VDOMs/contexts not read, unmapped interfaces, other manual items) and, when map
+    or why the file failed; notes = VDOMs/contexts not read, unmapped interfaces, other manual items; differences =
+    the equivalence check, sampled, not exhaustive) and, when map
     lines named no interface of any file, map-unused.txt. ValueError for an unknown target, bad options or an unusable
     map line."""
     if target_vendor not in migrate.VENDORS:
@@ -179,13 +190,14 @@ def run(files, target_vendor, ifmap_text=None, opts=None):
                 hit |= {i["name"] for i in m["interfaces"]} & set(fixed)
                 r = migrate.run(m, target_vendor, ifmap, opts)
                 c = _ctx(name, v, target_vendor, m, text, ifmap, r)
+                c["equivalence"] = eq = _equiv(m, target_vendor, r, ifmap)
                 for o in r["files"]:
                     z.writestr(f"{d}/{safe(o['name'])}", o["content"])
                 z.writestr(f"{d}/report.html", report.mig_html(c))
                 z.writestr(f"{d}/report.json", report.report_json(c))
-                rows.append(_row(name, v, m, r, ifmap))
+                rows.append(_row(name, v, m, r, ifmap, eq))
             except Exception as e:                       # one bad file never stops the batch; its row says why
-                rows.append([name, v, "", "", "", "", "", "", f"failed: {type(e).__name__}: {e}"[:300], ""])
+                rows.append([name, v, "", "", "", "", "", "", f"failed: {type(e).__name__}: {e}"[:300], "", ""])
         z.writestr("summary.csv", report.csv_text(SUMMARY, rows))
         if set(fixed) - hit:                             # a map line no file has the interface for: say so
             z.writestr(UNUSED, "Map lines that matched no interface in any file (not applied):\n" +
