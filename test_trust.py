@@ -3,15 +3,29 @@ Public fixtures only; never prints file content."""
 import copy, ipaddress, os, sys, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import analyze, limits, migrate, model, names, project, simulate
+import analyze, batch, limits, migrate, model, names, project, simulate
 from model import addr, iface, rule, svc
 
 FIX = lambda *p: os.path.join(HERE, "fixtures", *p)
+IP = lambda v: (ipaddress.ip_address(v).version, int(ipaddress.ip_address(v)))
+
+
+def fixture(*p):
+    with open(FIX(*p), "rb") as f:
+        data = f.read()
+    v = migrate.detect(data)
+    return migrate.read(v, data if v in migrate.BYTES_IN else batch.decode(data), p[-1])
+
+
+def verdicts(m, flows):
+    side = simulate._Side(m, [], "t")
+    return [simulate._verdict(side, x)["rule"] + "/" + simulate._verdict(side, x)["action"]
+            for x in simulate._decide(side, flows, side.tokens)]
 
 
 def base():
-    m = model.empty("fortigate", interfaces=[iface("port1", ip="10.1.0.1/24"), iface("port2", ip="192.0.2.1/24"),
-                                             iface("port3", ip="10.2.0.1/24")],
+    m = model.empty("fortigate", interfaces=[iface("port1", ip="10.1.0.1/24", ip6="2001:db8:1::1/64"),   # v6net routed
+                                             iface("port2", ip="192.0.2.1/24"), iface("port3", ip="10.2.0.1/24")],
                     zones=[{"name": "LAN", "interfaces": ["port1", "port3"]}],
                     addresses=[addr("web", "host", "10.1.0.10"), addr("lan", "subnet", "10.1.0.0/24"),
                                addr("v6net", "subnet", "2001:db8:1::/64"), addr("v6host", "host", "2001:db8:1::5")],
@@ -67,7 +81,7 @@ class Simulate(unittest.TestCase):
         d = simulate.equivalence(m, o, ifmap=ifmap)["differences"]
         self.assertTrue(d and all("v6" in (x["before"]["rule"], x["after"]["rule"]) for x in d))
         self.assertTrue(any(x["flow"]["dst_if"] == "port1" and x["before"]["rule"] == "v6" for x in d))
-        self.assertTrue(any(x["flow"]["dst_if"] == "port3" and x["after"]["rule"] == "v6" for x in d))
+        self.assertTrue(all(x["flow"]["dst_if"] == "port1" for x in d))      # the route picks the egress, not the rule
         self.assertTrue(all(fam(x["flow"]["dst"]) == 6 for x in d))
 
     def test_unmapped_interface_is_skipped_with_a_note(self):
@@ -108,6 +122,118 @@ class Simulate(unittest.TestCase):
             self.assertFalse(f["proto"] == "icmp6" and 4 in (fs, fd), f)
             self.assertFalse(f["proto"] == "icmp" and 6 in (fs, fd), f)
             self.assertNotEqual(x["before"]["action"] == "accept", x["after"]["action"] == "accept")
+
+    def test_asa_hairpin_and_same_security(self):
+        # 08-cisco-asa-format.md: without same-security-traffic the ASA drops traffic back out its own interface
+        # (intra-interface) and between equal levels (inter-interface), whatever the ACL says
+        m = fixture("asa", "asa920-synthetic-ipv6-routing.cfg")
+        hair = ("outside", "outside", IP("::"), IP("::"), "icmp6", 128)          # ::/0 routes back out outside
+        into = ("outside", "inside", IP("::"), IP("2001:db8:40::1"), "icmp6", 128)
+        self.assertEqual(verdicts(m, [hair, into]), ["(implicit deny)/deny", "OUTSIDE_IN-2/accept"])   # guessed ACE
+        r = next(x for x in m["rules"] if x["name"] == "OUTSIDE_IN-2")
+        r["dst_if"], r["guessed"] = ["any"], False                 # only the device setting can drop it now
+        next(i for i in m["interfaces"] if i["name"] == "dmz")["level"] = 0      # = outside's level
+        eq = ("outside", "dmz", IP("::"), IP("2001:db8:40::1"), "icmp6", 128)
+        for ss, want in ((None, ["accept", "accept"]), ([], ["deny", "deny"]),
+                         (["intra-interface"], ["accept", "deny"]), (["inter-interface"], ["deny", "accept"])):
+            m.pop("same_security", None)
+            if ss is not None:
+                m["same_security"] = ss
+            self.assertEqual([v.split("/")[1] for v in verdicts(m, [hair, eq])], want, ss)
+
+    def test_unroutable_destination(self):
+        m = fixture("fortigate", "extra", "bf-policy.conf")         # connected networks only, no default route
+        o = copy.deepcopy(m)
+        o["addresses"] += [addr("n3", "subnet", "10.0.3.0/24"), addr("n4", "subnet", "10.0.4.0/24")]
+        next(x for x in o["rules"] if x["id"] == "2")["dst"] = ["n3", "n4"]     # the ASA writer's narrowing of 'any'
+        r = simulate.equivalence(m, o)
+        self.assertEqual(r["differences"], [])                     # exact for every routable flow
+        self.assertGreater(r["checked"], 10)                       # 'any' is sampled behind port3/port4 instead
+        m["addresses"].append(addr("far", "host", "198.51.100.9"))   # no route: the FortiGate drops it before policy
+        m["rules"].insert(0, rule(99, src_if=["port1"], dst_if=["port3"], dst=["far"], action="accept"))
+        r = simulate.equivalence(m, o)
+        self.assertFalse([x for x in r["differences"] if x["flow"]["dst"] == "198.51.100.9"])
+        self.assertTrue(any("no route" in s for s in r["skipped"]))
+        m["interfaces"][0]["mode"] = "dhcp"                        # a DHCP default route may appear: checked again
+        self.assertTrue([x for x in simulate.equivalence(m, o)["differences"] if x["flow"]["dst"] == "198.51.100.9"])
+
+    def test_rule_family(self):
+        # a FortiGate policy on IPv4 addresses (or 'all') never passes IPv6 (FortiOS 6.4.0 consolidated policy)
+        m = base()
+        m["rules"] = [rule(1, src_if=["port2"], dst_if=["port1"], action="accept", family=4),
+                      rule(2, src_if=["port2"], dst_if=["port1"], action="deny")]
+        f4 = ("port2", "port1", IP("192.0.2.9"), IP("10.1.0.9"), "tcp", 443)
+        f6 = ("port2", "port1", IP("2001:db8:2::9"), IP("2001:db8:1::9"), "tcp", 443)
+        self.assertEqual(verdicts(m, [f4, f6]), ["#1/accept", "#2/deny"])
+        m["rules"][0]["family"] = 6
+        self.assertEqual(verdicts(m, [f4, f6]), ["#2/deny", "#1/accept"])
+
+    def test_route_learning_notes(self):
+        # Sophos' 'export holds no dynamic routing' info note is not route learning: unrouted flows are skipped
+        m = base()
+        m["routes"] = []
+        m["addresses"].append(addr("far", "host", "198.51.100.9"))
+        m["rules"].insert(0, rule(99, src_if=["port1"], dst_if=["port2"], dst=["far"], action="accept"))
+        o = copy.deepcopy(m)
+        o["rules"].pop(0)
+        far = lambda q: [x for x in q["differences"] if x["flow"]["dst"] == "198.51.100.9"]
+        m["notes"] = [{"level": "info", "area": "routes", "msg": "The Sophos export holds no dynamic routing (OSPF, BGP, "
+                                                                  "RIP live in the routing console)."}]
+        self.assertFalse(far(simulate.equivalence(m, o)))
+        m["notes"][0]["msg"] = "Rules here use BGP/OSPF, but the Sophos export holds no dynamic routing."
+        self.assertTrue(far(simulate.equivalence(m, o)))
+
+    def test_eui64_connected_network_routes_by_its_interface(self):
+        # ASA reader: an EUI-64 interface's connected /64 is Iface net6 (address unknown), more specific than a route
+        m = base()
+        m["interfaces"][2]["net6"] = "2001:db8:3::/64"
+        m["routes"].append(model.route("2001:db8::/32", "2001:db8:1::fe", "port1"))
+        eg = simulate._egress(simulate._Side(m, [], "t"))
+        self.assertEqual(eg(IP("2001:db8:3::9")), (64, "port3"))
+
+    def test_port_forward_translates_only_its_ports(self):
+        m = fixture("fortigate", "extra", "lab-enterprise-hq-full.conf")      # VIP 203.0.113.6 tcp/8080 -> :80
+        eg, vip, out = simulate._egress(simulate._Side(m, [], "t")), IP("203.0.113.6"), IP("203.0.113.7")
+        self.assertEqual(eg(vip, ("tcp", 8080))[1], "HQServersVLAN20")
+        self.assertIs(eg(vip, ("tcp", 443)), False)                # port1's own address, not forwarded: local-in
+        v = verdicts(m, [("port1", "HQServersVLAN20", out, vip, "tcp", 8080), ("port1", "port1", out, vip, "tcp", 443)])
+        self.assertEqual(v[0], "WAN-to-HQ-Web-Server/accept")
+        self.assertNotEqual(v[1], "WAN-to-HQ-Web-Server/accept")   # the policy's VIP matches translated traffic only
+        hw = fixture("huawei", "usg6650-synthetic-full.cfg")      # nat server on the interface address (Mail_IF)
+        if0 = next(i["ip"] for i in hw["interfaces"] if i["name"] == "GigabitEthernet1/0/0").split("/")[0]
+        for m, pub, real, port, other in ((fixture("sophos", "sfos-synthetic-full.xml"), "203.0.113.2", "Port3", 443, 80),
+                                          (fixture("huawei", "extra", "ensp-fw-ethtrunk-natpool.cfg"), "109.1.1.15",
+                                           "GigabitEthernet1/0/2", 80, 443), (hw, if0, "GigabitEthernet1/0/1.20", 25, 80)):
+            eg = simulate._egress(simulate._Side(m, [], "t"))
+            self.assertEqual(eg(IP(pub), ("tcp", port))[1], real, pub)
+            for sv in (("tcp", other), ("icmp", 8)):
+                h = eg(IP(pub), sv)
+                self.assertFalse(h and h[1] == real, (pub, sv))
+
+    def test_fqdn_destination_is_an_internet_host(self):
+        m = fixture("sonicwall", "ark-synthetic-sonicos7.exp")
+        flows, _ = simulate._flows(simulate._Side(m, [], "s"), simulate._Side(m, [], "o"), None, 2000)
+        fq = [f for f in flows if f[3][0] == "fqdn"]
+        self.assertTrue(fq and all(f[1] == "X1" for f in fq))     # leaves by the default route, as an internet host
+        m["addresses"].append(addr("net_out", "range", "128.0.0.0-255.255.255.255"))   # holds the stand-in
+        next(x for x in m["rules"] if x["name"] == "LAN to Internet")["dst"] = ["net_out"]
+        self.assertEqual(verdicts(m, [("X0", "X1", IP("192.168.10.5"), ("fqdn", "updates.example.com"), "tcp", 443)]),
+                         ["LAN to Internet/accept"])
+
+    def test_vlan_mapped_as_parent_dot_vlan(self):
+        src = fixture("huawei", "usg6650-synthetic-full.cfg")
+        out = model.empty("sonicwall", interfaces=[iface("X0:V20", kind="vlan", parent="X0", vlan=20, zone="DMZ")])
+        _, mapped = simulate._flows(simulate._Side(src, [], "s"), simulate._Side(out, [], "o"),
+                                    {"GigabitEthernet1/0/1.20": {"port": "X0.20", "zone": "dmz"}}, 0)
+        self.assertTrue({"X0:V20", "DMZ"} <= mapped("GigabitEthernet1/0/1.20"))   # the writer's interface and zone
+
+    def test_fragment_without_interfaces_uses_its_zones(self):
+        m = fixture("sophos", "sfos-sfoslint-rules.xml")           # zones without members, no interfaces
+        o = copy.deepcopy(m)
+        next(x for x in o["rules"] if x["name"] == "Regola senza zona")["src_if"] = [z["name"] for z in o["zones"]]
+        r = simulate.equivalence(m, o)                             # 'any' written as every zone (SonicWall writer)
+        self.assertGreater(r["checked"], 0)
+        self.assertEqual(r["differences"], [])
 
     def test_speed_5000_flows_2000_rules(self):
         m = model.empty("fortigate", interfaces=[iface("a", ip="10.0.0.1/8"), iface("b", ip="172.16.0.1/12")])

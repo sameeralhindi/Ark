@@ -345,14 +345,14 @@ def sections(c):
                      " ".join(y for y in (x["fix"], x["mark"] and f"Ark mark: {x['mark']}") if y)) for x in er], (1, 2, 3)))
     q = c.get("equivalence")
     if q:                                                # Review > Equivalence (simulate.equivalence on the re-read output)
-        out.append(f"<h2>Equivalence check ({q['checked']} flows checked, {len(q['differences'])} differences)</h2>"
+        out.append(f"<h2>Equivalence check ({q['checked']} flows checked, {len(q['differences'])} differences{cause_text(q)})</h2>"
                    f"<p><i>{e(q.get('label') or 'sampled, not exhaustive')}</i>: flows built from the rules' own addresses "
                    "and ports, decided first-match on the source rules and on Ark's output read back.</p>"
-                   + _tbl(("Flow", "Interfaces", "Before (rule)", "Before", "After (rule)", "After"),
+                   + _tbl(("Flow", "Interfaces", "Before (rule)", "Before", "After (rule)", "After", "Cause"),
                           [(flow_text(x["flow"]), f"{x['flow'].get('src_if') or 'any'} -> {x['flow'].get('dst_if') or 'any'}",
-                            x["before"]["rule"], x["before"]["action"], x["after"]["rule"], x["after"]["action"])
-                           for x in q["differences"]], (0, 1, 2, 4))
-                   + ("<p>Not simulated:</p><ul>" + "".join(f"<li>{e(t)}</li>" for t in q.get("skipped") or []) + "</ul>"
+                            x["before"]["rule"], x["before"]["action"], x["after"]["rule"], x["after"]["action"],
+                            (x.get("cause") or {}).get("text", "")) for x in q["differences"]], (0, 1, 2, 4))
+                   + ("<p>Limits of this check:</p><ul>" + "".join(f"<li>{e(t)}</li>" for t in q.get("skipped") or []) + "</ul>"
                       if q.get("skipped") else ""))
     cap = [x for x in c.get("capacity") or [] if x.get("level") in ("error", "warn", "info")]
     if cap:
@@ -376,6 +376,15 @@ def sections(c):
                    [(d["kind"], d["key"], d["status"], "; ".join(f"{f['field']}: {f['was']} -> {f['now']}" for f in d["fields"]))
                     for d in c["diff"]], (1,)))
     return "".join(out)
+
+
+CAUSES = (("", "unexplained"), ("shared", "shared zone"), ("ledger", "in the ledger"))
+
+
+def cause_text(q):
+    """': 1 unexplained, 2 shared zone, 3 in the ledger' for an equivalence result with causes (migrate.causes), else ''."""
+    n = q.get("causes")
+    return ": " + ", ".join(f"{n.get(k, 0)} {t}" for k, t in CAUSES) if n and q.get("differences") else ""
 
 
 def flow_text(f):

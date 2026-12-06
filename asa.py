@@ -17,7 +17,7 @@ contexts(text) -> [context names] of a multi-context ASA's system-context config
 
 Research: docs/research/08 (syntax), 09 (mapping), 13 (corrections: port table, implicit permit, split object NAT).
 """
-import ipaddress, re, secrets, unicodedata
+import copy, ipaddress, re, secrets, unicodedata
 import fortigate_ir, model, names
 from model import (ANY, empty, iface, addr, svc, rule, nat, route, note, to_cidr, classify, safe_name, flatten,
                    validate, index, key_of)
@@ -532,7 +532,8 @@ class _Reader:
         for d in raw:
             hw, low = d["hw"], d["hw"].lower()
             kw = {"physical_port": hw, "ip": d["ip"], "ip6": d["ip6"], "mode": d["mode"], "enabled": not d["shut"],
-                  "description": d["desc"], "level": d["level"] if d["nameif"] else None}
+                  "description": d["desc"], "level": d["level"] if d["nameif"] else None,
+                  "net6": str(d["net6"]) if d["net6"] and not d["ip6"] else ""}   # EUI-64: connected, address unknown
             if "." in hw:
                 kw.update(kind="vlan", vlan=d["vlan"], parent=name_of.get(hw.split(".")[0], hw.split(".")[0]))
             elif low.startswith("port-channel"):
@@ -1073,6 +1074,8 @@ class _Reader:
         has_global = any(d == "global" for _, d, _ in binds)
         same = [t[2] for _, t, _ in self.blocks if t[0] == "same-security-traffic" and len(t) > 2 and t[1] == "permit"]
         self.inter, self.intra = "inter-interface" in same, "intra-interface" in same
+        # the box drops hairpin / equal-level traffic before any ACL unless permitted (simulate.py reads this)
+        self.m["same_security"] = sorted({x for x in same if x in ("inter-interface", "intra-interface")})
         outs, ins, glob = [], [], []
         bound = set()
         for acl, d, ifn in binds:
@@ -1165,7 +1168,8 @@ class _Reader:
         self.m["rules"] = rules
         if self.fanned:
             self.n("info", "Rules", f"{len(self.fanned)} rule(s) with destination any were given every other interface "
-                                    "as destination interface (an ASA ACL does not limit it): " +
+                                    "(and their own with intra-interface) as destination interface (an ASA ACL does "
+                                    "not limit it): " +
                    ", ".join(self.fanned[:10]) + (" ..." if len(self.fanned) > 10 else ""))
         if self.bare_any:                                           # warn when IPv6 really flows through this box
             self.n("warn" if any(i.get("net6") for i in self.ifs.values()) else "info", "Rules",
@@ -1390,6 +1394,8 @@ class _Reader:
                 missing.append((side, v))
         if missing and quiet:
             return None
+        # any4 / any6 and one-family addresses limit the ACE to that family; bare 'any' is both on ASA 9.x
+        fams = set().union(*({4} if v == "any4" else self.fam(v) if k == "name" else set() for k, v in ((sk, sv), (dk, dv))))
         sk, sv = ("any", "any4") if sk == "err" else (sk, sv)
         dk, dv = ("any", "any4") if dk == "err" else (dk, dv)
         # services
@@ -1449,8 +1455,9 @@ class _Reader:
             self.bare_any.append(rid)
         r = rule(rid, name=f"{tag}-{line}", enabled=enabled, src_if=src_if, dst_if=dst_if, src=[sname], dst=[dname],
                  services=services, action="deny" if act == "deny" else "accept", log=log, schedule=sched,
-                 comment=comment, users=users, line=line, guessed=guessed, acl=acl, hits=None, ace=text)
-        if missing:                                                 # F5: kept, switched off, the field is any
+                 comment=comment, users=users, line=line, guessed=guessed, acl=acl, hits=None, ace=text,
+                 **({"family": min(fams)} if len(fams) == 1 and fams <= {4, 6} else {}))
+        if missing:                                               # F5: kept, switched off, the field is any
             why = "it uses " + ", ".join(f"{w} ({f})" for f, w in missing) + ", which could not be converted; " + \
                   " and ".join(dict.fromkeys(f for f, _ in missing)) + " written as any"
             lose = " It was a deny rule: traffic it blocked may now be allowed by a later rule." if act == "deny" else ""
@@ -1503,9 +1510,10 @@ class _Reader:
 
     def dst_ifs(self, rid, src, dname, no=None):
         """-> (destination interfaces, guessed) from longest-prefix routing; guessed only when a route lookup chose
-        them. Mode A for 'any' (and FQDN / unrouted destinations): every interface but the source, not guessed."""
+        them. Mode A for 'any' (and FQDN / unrouted destinations): every interface but the source (the source too with
+        same-security-traffic permit intra-interface: the ingress ACL then also passes hairpin traffic), not guessed."""
         live = [n for n, i in self.ifs.items() if i["on"] and not i["mgmt"]]
-        fan = lambda: [n for n in live if n != src] if src != ANY else [ANY]
+        fan = lambda: [n for n in live if n != src or self.intra] if src != ANY else [ANY]
         guessed = False
         if dname == ANY:
             cands = fan()
@@ -1688,7 +1696,9 @@ class _Reader:
 
     def link_dnat(self):
         """model.py: a rule allowing DNAT'ed traffic names the PUBLIC address. ASA 8.3+ ACLs name the real one, so
-        the public address is added next to it (the real one stays: the ASA also passes traffic routed to it)."""
+        the public address is added next to it (the real one stays: the ASA also passes traffic routed to it). A port
+        forward untranslates only its own port: its public address gets a copy of the rule, right after it, limited to
+        that port (when the rule's services allow it)."""
         pubs = []
         for n in self.m["nat"]:
             if n["kind"] not in ("static", "dnat") or not n["enabled"] or not n["trans_dst"] or n["orig_dst"] in ("", ANY):
@@ -1700,24 +1710,49 @@ class _Reader:
                     continue
                 pub = self.gen_addr("host", str(i["net"].ip))
             if pub != n["trans_dst"]:
-                pubs.append((n["in_if"], n["trans_dst"], pub))
+                pubs.append((n["in_if"], n["trans_dst"], pub, n))
         val = lambda x: (self.addrs[x]["type"], self.addrs[x]["value"]) if x in self.addrs else x
-        done = []
+        done, rules = [], []
         for r in self.m["rules"]:
+            rules.append(r)
             leaves = set(r["dst"])
             for d in r["dst"]:
                 leaves |= set(flatten(d, self.agroups))
             leaves |= {val(x) for x in leaves}                       # same server under another name (host X)
-            add = [p for i, real, p in pubs if (real in leaves or val(real) in leaves) and p not in r["dst"] and
-                   (i == ANY or ANY in r["src_if"] or i in r["src_if"])]
+            hits = [(p, n) for i, real, p, n in pubs if (real in leaves or val(real) in leaves) and p not in r["dst"] and
+                    (i == ANY or ANY in r["src_if"] or i in r["src_if"])]
+            add = [p for p, n in hits if not (n["proto"] and n["trans_port"])]
+            for p, n in hits:
+                port = str(n["trans_port"]).split("-")[0] if n["proto"] and n["trans_port"] else ""
+                if port.isdigit() and self.svc_allows(r["services"], n["proto"], int(port)):
+                    rules.append(dict(copy.deepcopy(r), id=f"{r['id']}+{p}", dst=[p], services=[self.gen_svc(svc(
+                        "", n["proto"], dst=[[int(port), int(str(n["trans_port"]).split("-")[-1])]]))]))
+                    done.append(r["id"])
             if add:
                 r["dst"] = r["dst"] + list(dict.fromkeys(add))
                 done.append(r["id"])
+        self.m["rules"] = rules
+        done = list(dict.fromkeys(done))
         if done:
             self.n("info", "Rules", f"{len(done)} rule(s) allow traffic to servers behind static NAT or port forwards: "
                                     "their public (pre-NAT) addresses were added to the destination next to the real "
-                                    "ones (ASA ACLs name the real address): " + ", ".join(done[:15]) +
+                                    "ones (ASA ACLs name the real address; a port forward's in a copy of the rule "
+                                    "limited to its port, id '<rule>+<public>'): " + ", ".join(done[:15]) +
                    (" ..." if len(done) > 15 else ""))
+
+    def svc_allows(self, names, proto, port):
+        """Do the rule's services let proto/port through (any source port)? As the writer's svc_hits."""
+        num = {"tcp": 6, "udp": 17, "sctp": 132}.get(proto)
+        for x in names:
+            for y in flatten(x, self.sgroups):
+                s = self.svcs.get(y) or {"proto": "any" if y == ANY else ""}
+                p = s["proto"]
+                if p == "any" or p == "ip" and s.get("ipproto") in (None, num):
+                    return True
+                if (p == proto or p == "tcp-udp" and proto != "sctp") and not s.get("src") and \
+                        (not s.get("dst") or any(int(lo) <= port <= int(hi) for lo, hi in s["dst"])):
+                    return True
+        return False
 
     def pass_inline(self):
         """asa_inline_groups: rules name the members of ASDM/CSM auto groups (DM_INLINE_*, CSM_INLINE_*), as ASDM shows
@@ -2115,7 +2150,7 @@ def connected_routes(m):
     besides static and added routes): [{dst, gateway: "", interface, source: "connected"}]."""
     out = []
     for i in m.get("interfaces") or []:
-        for k in ("ip", "ip6"):
+        for k in ("ip", "ip6", "net6"):                             # net6: an EUI-64 interface's connected network
             try:
                 if i.get(k) and i.get("enabled", True):
                     out.append({"dst": str(ipaddress.ip_interface(i[k]).network), "gateway": "",
@@ -2185,6 +2220,7 @@ class _Writer:
                        if o.get("exists")}
         self.trusted = set()      # names used but not written (unticked objects, compare delta): they must exist
         self.keyed, self.tunnels = [], {}              # VPN: tunnels whose typed key is written; tunnel -> nameif
+        self.loud = set()                              # id() of ledger rows marked Error whatever their status
         self.vpn_sel = []                              # (tunnel, nameif, [(local, remote)]) written
         self.ranges = {}                               # model schedule -> written time-range
         self.stats = {"interfaces": 0, "objects": 0, "object_groups": 0, "aces": 0, "nat": 0, "routes": 0, "vpns": 0,
@@ -2198,10 +2234,13 @@ class _Writer:
             self.said.add(key)
             self.n(level, area, msg)
 
-    def add(self, lk, status, reason="", action="", target=""):
-        """A ledger row for source object lk = (kind, key) (F1)."""
+    def add(self, lk, status, reason="", action="", target="", error=False):
+        """A ledger row for source object lk = (kind, key) (F1). error: its mark is '! Error:' whatever the status (an
+        active object that opens more than the source, which the ASA cannot avoid)."""
         row = model.ledger(self.L, lk[0], lk[1], status, reason, action, target)
         self.rows.setdefault((lk[0], row["name"]), []).append(row)
+        if error:
+            self.loud.add(id(row))
 
     def say(self, level, area, msg, lk=None, status="", action="", target="", sec=None):
         """A note; with lk and status also that object's ledger row (reason = the note, so Review shows it once); with
@@ -2221,7 +2260,8 @@ class _Writer:
         seen.add(lk)
         out = []
         for r in self.rows.get(lk, []):
-            lvl = "Warning" if r["reason"] == "disabled in the source" else MARKED.get(r["status"])
+            lvl = "Error" if id(r) in self.loud else "Warning" if r["reason"] == "disabled in the source" else \
+                MARKED.get(r["status"])
             if lvl:
                 t = _txt(r["reason"] or r["status"], 400)
                 named = re.search(rf"(?<![\w.]){re.escape(lk[1])}(?![\w.])", t)
@@ -2527,8 +2567,7 @@ class _Writer:
                 if lo.version != hi.version:
                     return None
                 body, base = f"range {lo} {hi}", f"r_{lo}-{hi}"
-            elif "/" in v and not v.endswith(("/32", "/128")):
-                net = ipaddress.ip_network(v, strict=False)
+            elif "/" in v and (net := ipaddress.ip_network(v, strict=False)).prefixlen < net.max_prefixlen:  # v6 /32
                 body = f"subnet {net}" if net.version == 6 else f"subnet {net.network_address} {net.netmask}"
                 base = f"n_{net.network_address}_{net.prefixlen}"
             else:
@@ -2674,7 +2713,7 @@ class _Writer:
     def setup_routes(self):
         tab = []
         for i in self.m["interfaces"]:
-            for k in ("ip", "ip6"):
+            for k in ("ip", "ip6", "net6"):                            # net6: EUI-64 connected network (ASA source)
                 if i.get(k) and i.get("enabled", True):
                     try:
                         tab.append((ipaddress.ip_interface(str(i[k]).strip()).network, i["name"], 0))
@@ -2694,16 +2733,35 @@ class _Writer:
                 pass
         self.table = tab
         notes = " ".join(str(n.get("msg") or "") for n in self.m.get("notes") or [])
-        self.dyn = bool(re.search(r"Dynamic routing|policy routes|SD-WAN", notes, re.I) or self.m.get("bgp") or
-                        self.m.get("ospf"))                       # the table is not all
+        # routing Ark cannot place (not converted, policy routes, SD-WAN, Sophos rules using BGP/OSPF): the table is not
+        # all on any interface. Not Sophos' "export holds no dynamic routing" info, nor a reader's "BGP ... read" info.
+        self.dyn_any = bool(re.search(r"Dynamic routing[^.;]*(not converted|is in use)|polic(y|y-based) routes|SD-WAN|"
+                                      r"dynamic neighbors|use BGP/OSPF", notes, re.I))
+        self.dyn_ifs = {4: set(), 6: set()}   # per family: interfaces BGP/OSPFv2 can learn routes by (None: cannot say)
+        for nb in (self.m.get("bgp") or {}).get("neighbors") or []:
+            try:                                                        # MP-BGP: either session can carry both
+                hit = set(_lookup(tab, ipaddress.ip_network(nb.get("ip") or "")) or [None]) if not nb.get("shutdown") \
+                    else set()
+            except ValueError:
+                hit = {None}
+            self.dyn_ifs[4] |= hit
+            self.dyn_ifs[6] |= hit
+        ospf, v4 = self.m.get("ospf") or {}, self.dyn_ifs[4]
+        for a in ospf.get("areas") or []:
+            v4 |= set(a.get("interfaces") or []) - set(ospf.get("passive") or [])
+            for x in a.get("networks") or []:
+                try:
+                    net = ipaddress.ip_network(x, strict=False)
+                except ValueError:
+                    v4.add(None)
+                    continue
+                v4 |= {n for c, n, _ in conn if c.version == net.version and c.subnet_of(net)} - \
+                    set(ospf.get("passive") or [])
         self.has_default = {net.version for net, _, _ in tab if not net.prefixlen}
 
     def can_narrow(self, names, ver=4):
-        """Is the source's static routing table the whole story for these destination interfaces? Not with dynamic or
-        policy routing, nor for a WAN-like interface when no default route is written (DHCP/PPPoE/gateway objects add
-        one at run time)."""
-        if self.dyn:
-            return False
+        """Are the static routes to these destination interfaces all of them? Not for a WAN-like interface when no
+        default route is written (DHCP/PPPoE/gateway objects add one at run time)."""
         if ver in self.has_default:
             return True
         src = {i["name"]: i for i in self.m["interfaces"]}
@@ -2774,9 +2832,47 @@ class _Writer:
                         return None
         return list(ipaddress.collapse_addresses(out)) or None
 
+    def narrow(self, dst_if, dst, vers):
+        """The networks of dst (any: all) that the SOURCE routes out by dst_if: a destination interface limit written as
+        an ASA ACL can hold it (they filter on the way in). -> (networks, interfaces outside dst_if that BGP/OSPF learn
+        routes by). networks: [] when none routes there; None when the table cannot say (routing Ark cannot place,
+        FQDN, more than 256 networks)."""
+        want = {y for x in dst_if for y in self.zones.get(x, [x])}
+        if self.dyn_any or any(None in self.dyn_ifs[v] for v in vers):
+            return None, []
+        out, full, far = [], [], set()
+        for ver in vers:
+            learn = self.dyn_ifs[ver]
+            far |= learn - want
+            # learning elsewhere only: the static routes there (a learned more specific route could take some away);
+            # learning by dst_if only, or a WAN-like dst_if without a written default: all that is not routed elsewhere
+            if learn - want or not learn and self.can_narrow(dst_if, ver):
+                t = self.routed(dst_if, ver) or []
+            else:
+                others = {n for net, n, _ in self.table if net.version == ver} - want | \
+                    {v["name"] for v in self.m.get("vpns") or []} - want
+                t = [ipaddress.ip_network("::/0" if ver == 6 else "0.0.0.0/0")]
+                for q in (self.routed(others, ver) or []) if others else []:
+                    t = [y for p in t if not p.subnet_of(q) for y in (p.address_exclude(q) if q.subnet_of(p) else [p])]
+                    if len(t) > 256:
+                        return None, []
+            if dst == [ANY]:
+                out += t
+                continue
+            for x in dst:
+                nets = self.nets(x)
+                if nets is None:
+                    return None, []
+                full += [a for a in nets if a.version == ver]
+                out += [a if a.subnet_of(b) else b for a in nets if a.version == ver for b in t if a.overlaps(b)]
+        coll = lambda x: [n for v in (4, 6) for n in ipaddress.collapse_addresses(y for y in x if y.version == v)]
+        out = coll(out)
+        return (dst if dst != [ANY] and out == coll(full) else out if len(out) <= 256 else None), sorted(far)
+
     def rules(self):
         acl_of, lost_dst, rejects, sched, prof, swaps, pending = {}, [], [], [], [], [], []
         same, narrowed, at = set(), [], []
+        opened, used_pub = [], set()                         # active permits: (nameifs, real addresses, id); publics
         swap = self.swap                                     # filled by nat(): only NAT really written
         asa_src = self.m.get("vendor") == "asa"
         for r in self.m["rules"]:
@@ -2793,6 +2889,10 @@ class _Writer:
                 nif = self.nifs(r["src_if"])
                 self.add(lk, "converted", "kept as the ASA's implicit higher-to-lower permit: no ACL is bound to "
                          f"{', '.join(nif) or r['src_if'][0]}, as on the source", target=", ".join(nif))
+                continue
+            if asa_src and "+" in str(r["id"]) and all(x in swap for x in r["dst"]):   # the reader's port forward copy
+                self.add(lk, "converted", f"the ACE of rule {str(r['id']).split('+')[0]} on the real address covers "
+                         "it, as on the source")
                 continue
             srcs, miss = self.expand(r["src_if"])
             if not srcs and miss and all(x in self.tunnels for x in miss):
@@ -2821,7 +2921,7 @@ class _Writer:
             if r.get("users"):
                 why.append(f"it matches users/groups ({', '.join(r['users'])}); ASA identity firewall is not set up by "
                            "this tool: written without them")
-            dst, fwd, sw, gone = [], [], [], []                  # fwd: (real, (proto, real port, public port))
+            dst, fwd, sw, gone = [], [], [], []      # fwd: (real, (proto, real port, public port) | None, nameifs)
             for x in dst0:
                 leaves = flatten(x, self.agroups)                    # VIP groups: swap the VIPs inside them too
                 gone += [y for y in leaves if y in self.pubs and y not in swap]
@@ -2829,9 +2929,13 @@ class _Writer:
                     dst.append(x)
                     continue
                 for y in leaves:
-                    for real, pt in swap.get(y, [(y, None)]):
-                        if pt:
-                            fwd.append((real, pt))
+                    for real, pt, mifs in swap.get(y, [(y, None, None)]):
+                        # only where the NAT untranslates: elsewhere an ACE on the real address passes just traffic
+                        # sent straight to it, which the source rule (naming the public address) never allowed
+                        cov = None if not mifs or "any" in mifs or \
+                            {self.map[s]["nameif"] for s in srcs} <= set(mifs) else frozenset(mifs)
+                        if pt or cov:
+                            fwd.append((real, pt, cov))
                         else:
                             dst.append(real)
                     if y in swap:
@@ -2861,15 +2965,18 @@ class _Writer:
                 elif not dst_nifs:                   # e.g. Sophos LOCAL (to the box) or an unmapped WAN: never widen
                     why.append(f"its destination interface(s) {', '.join(r['dst_if'])} are not in the interface map "
                                "(to-the-box rules must be recreated as device access)")
-                elif not asa_src and on and not why and dst == [ANY] and not fwd and \
-                        self.fams(src) in ({4}, {6}, set()) and self.can_narrow(r["dst_if"], max(self.fams(src) or {4})):
-                    nets = self.routed(r["dst_if"], max(self.fams(src) or {4}))   # F5: the dst interface limit as networks
-                    if nets and len(nets) <= 256 and not (len(nets) == 1 and not nets[0].prefixlen):
+                elif not asa_src and on and not why and dst and not fwd and \
+                        (dst == [ANY] or not (self.reach(dst) or {""}) <= dst_nifs):
+                    vers = self.fams(dst) & (self.fams(src) or {4, 6}) if dst != [ANY] else self.fams(src) or {r.get("family") or 4}
+                    nets, far = self.narrow(r["dst_if"], dst, vers)       # F5: the dst interface limit as networks
+                    if nets and nets != dst and not (len(nets) == 1 and not nets[0].prefixlen):
                         dst = [str(n) for n in nets]
                         narrowed.append(r["id"])
                         self.add(lk, "changed", f"rule {r['id']}: its destination interface limit "
                                  f"({', '.join(r['dst_if'])}) was written as the networks the source routes there: "
-                                 "ASA ACLs filter on the way in")
+                                 "ASA ACLs filter on the way in" + (f" (BGP/OSPF also learn routes by {', '.join(far)}: "
+                                 "a learned route more specific than these networks would send part of them there, "
+                                 "where this ACE still permits them)" if far else ""))
             fs, fd = self.fams(src), self.fams(dst) if dst else set()
             if fs and fd and not fs & fd:                    # e.g. an IPv6 source against an FQDN (written fqdn v4)
                 fq = [y for x in src + dst for y in flatten(x, self.agroups) if (self.a_idx.get(y) or {}).get("type") ==
@@ -2878,29 +2985,43 @@ class _Writer:
                     f"FQDN {', '.join(dict.fromkeys(fq))} is written as 'fqdn v4', the other side is IPv6 only"
                     if fq else "IPv4 only on one side, IPv6 only on the other") + "), so the ACE could never match")
             sv, bad_s = self.field("service", r["services"])
-            sa, bad_a = self.field("network", src, self.fams(dst))
-            da, bad_d = self.field("network", dst, self.fams(src)) if dst else ("", [])
+            rf = {r["family"]} if r.get("family") in (4, 6) else set()    # the source rule matches only this family
+            sa, bad_a = self.field("network", src, rf or self.fams(dst))
+            da, bad_d = self.field("network", dst, rf or self.fams(src)) if dst else ("", [])
             for bad, what, lst in ((bad_a, "source", src), (bad_d, "destination", dst),
                                    (bad_s, "service", r["services"])):
                 if bad:
                     why.append(f"its {what} {', '.join(bad)} cannot be written (see the object notes)" +
                                (f": the {what} is written as any" if len(bad) == len(dict.fromkeys(lst)) else
                                 ": left out of the rule"))
-            bodies, reals = ([f"{sv} {sa} {da}"] if dst else []), list(dst)
-            for real, (proto, rp, mp) in dict.fromkeys(fwd):     # a port forward: one ACE on the real address+port
+            bodies, reals = ([(f"{sv} {sa} {da}", None)] if dst else []), list(dst)   # (ACE body, nameifs | None: all)
+            for real, pt, cov in dict.fromkeys(fwd):     # a port forward: one ACE on the real address+port
+                ref = self.addr_ref(real)
+                if not pt:                               # 1:1 static NAT translating on some interfaces only
+                    bodies.append((f"{sv} {sa} {ref[0]} {ref[1]}", cov))
+                    reals.append(real)
                 # FortiGate policies and ASA ACLs match the real port; Sophos rules name the public service
-                if self.svc_hits(r["services"], proto, mp if self.m.get("vendor") == "sophos" else rp):
-                    ref = self.addr_ref(real)
-                    bodies.append(f"{proto} {sa} {ref[0]} {ref[1]} eq {rp}")
+                elif self.svc_hits(r["services"], pt[0], pt[2] if self.m.get("vendor") == "sophos" else pt[1]):
+                    bodies.append((f"{pt[0]} {sa} {ref[0]} {ref[1]} eq {pt[1]}", cov))
                     reals.append(real)
             bodies = list(dict.fromkeys(bodies))
-            if not bodies:
+            if not bodies or not any(c is None or set(src_nifs) & c for _, c in bodies):
                 skip("warn", "none of its services matches a port that its NAT destination forwards (FortiGate and "
-                             "ASA rules match the real port, Sophos rules the public one), so it let nothing through",
-                     False, "ignored", "")
+                             "ASA rules match the real port, Sophos rules the public one), so it let nothing through"
+                     if not bodies else "its NAT destination is translated on none of its source interfaces, so it "
+                     "let nothing through", False, "ignored", "")
                 continue
             swaps += sw
-            if sw:
+            # rules of these sources name the public (pre-NAT) address (model.py DNAT): an ASA 8.3+ ACE on the real
+            # address also passes traffic sent straight to it, which the source rule did not allow
+            direct = bool(sw) and r["action"] == "accept" and on and self.m.get("vendor") not in ("asa", "huawei")
+            if direct:
+                pubs = ", ".join(dict.fromkeys(x.split(": ", 1)[1].split(" -> ", 1)[0] for x in sw))
+                reals = ", ".join(dict.fromkeys(x.split(" -> ", 1)[1] for x in sw))
+                why.append(f"destination {pubs} (a NAT public address) is written as the real address {reals} because "
+                           f"ASA ACLs match the real address, so the rule would also allow traffic from "
+                           f"{', '.join(src_nifs)} sent straight to {reals}, which the source rule did not")
+            elif sw:
                 self.add(lk, "changed", "its NAT public destination was replaced by the real address and port (ASA "
                                         "ACLs match untranslated traffic)")
             part = [x for x in r["src"] + dst + r["services"] if x in self.partial]
@@ -2923,14 +3044,15 @@ class _Writer:
                 prof.append(r["id"])
                 self.add(lk, "partial", "its security profiles (" + ", ".join(map(str, r["profiles"].values())) +
                          ") have no ASA equivalent and were dropped")
-            ark = "; ".join(why + ([f"schedule {sc} is not carried over (no time-range)"] if timed else [])) or \
-                r.get("disabled_why") or ""
+            ark = "; ".join(why + ([f"schedule {sc} is not carried over (no time-range)"] if timed else []) +
+                            ([r["disabled_why"]] if r.get("disabled_why") else []))
             inactive = not on or bool(ark)
             if why:
                 lose = " This was a deny/reject rule: traffic it blocked may now pass through later permit rules." \
                     if r["action"] != "accept" and on else ""
-                self.n("error" if lose else "warn" if on else "info", "Rules",
-                       f"Rule {rid}: written INACTIVE: {'; '.join(why)}.{lose}")
+                self.n("error" if lose or direct else "warn" if on else "info", "Rules",
+                       f"Rule {rid}: written INACTIVE: {'; '.join(why)}.{lose}" +
+                       (" Enable it if that is acceptable (or block that traffic upstream)." if direct else ""))
             if ark:
                 self.add(lk, "disabled", ark + ("" if on or r.get("disabled_why") else
                                                 " (it was also disabled in the source)"),
@@ -2943,22 +3065,30 @@ class _Writer:
             rem, arem = self.label(r), ark and self.ark_remark(ark, r["id"])
             acls, pos = [], []
             for nif in src_nifs:
+                nb = [b for b, c in bodies if c is None or nif in c]
+                if not nb:
+                    continue
                 acl = acl_of.setdefault(nif, safe_name(f"{nif}_access_in", 241, None, NAMECHARS))
                 acls.append(acl)
                 self.out["acl"] += [("@", lk), f"access-list {acl} remark {rem}"] + \
                     ([f"access-list {acl} remark {arem}"] if arem else [])
-                pos.append((len(self.out["acl"]), acl, len(bodies)))        # where its ACEs start in this ACL
-                for b in bodies:
+                pos.append((len(self.out["acl"]), acl, len(nb)))            # where its ACEs start in this ACL
+                for b in nb:
                     self.out["acl"].append(f"access-list {acl} extended " + " ".join([act, b] + tail))
                     self.stats["aces"] += 1
-                if act == "permit" and on and not why:   # rules off at the source or switched off by Ark open nothing
+                if act == "permit" and not inactive:     # rules off at the source or switched off by Ark open nothing
                     for d in dst_nifs:
-                        if d == nif and ANY not in r["dst_if"]:
+                        # model dst_if any includes the ingress interface (hairpin); an ASA source's global rules
+                        # read as any carry no such meaning
+                        if d == nif and (ANY not in r["dst_if"] or not asa_src):
                             same.add("intra-interface")
                         elif d != nif and self.nif_level.get(d) == self.nif_level[nif]:
                             same.add("inter-interface")
             at.append((r, act == "deny" and on and not ark, set(src_nifs), pos, dst_nifs))
-            if on and not why and ANY not in r["dst_if"] and r["id"] not in narrowed:
+            if act == "permit" and not inactive:
+                opened.append((set(src_nifs), {y for x in reals for y in [x] + flatten(x, self.agroups)}, r["id"]))
+                used_pub |= {y for x in dst0 for y in flatten(x, self.agroups) if y in swap}
+            if not inactive and ANY not in r["dst_if"] and r["id"] not in narrowed:
                 pending.append((r["id"], self.reach(reals), dst_nifs, src_nifs, len(at) - 1))
             if not ark and on:
                 self.add(lk, "converted", target=", ".join(acls))
@@ -2979,16 +3109,20 @@ class _Writer:
                     r, _, nifs, pos, dn = at[k]          # a later deny it would now match and the source did not
                     later = [str(x[0]["id"]) for x in at[k + 1:] if x[1] and x[2] & nifs and x[4] - dn and
                              self.overlaps(r, x[0])]
-                    if r["action"] == "accept" and later:
-                        shadow.append((r, later, pos))
+                    # ... or the source's implicit deny: never open more (an ASA source's dst_if is derived, no limit)
+                    if r["action"] == "accept" and (later or not asa_src):
+                        shadow.append((r, later, pos, sorted(rch - dst_nifs - blocked) if rch is not None else []))
                         break
                     lost_dst.append(rid)
                     self.add(("rule", str(rid)), "partial", "limited to destination interfaces, which ASA ACLs cannot "
                              "express (they filter on the way in): it also matches that traffic to other interfaces")
                     break
-        for r, later, pos in sorted(shadow, key=lambda x: -x[2][0][0] if x[2] else 0):
+        for r, later, pos, extra in sorted(shadow, key=lambda x: -x[2][0][0] if x[2] else 0):
             why = (f"it would shadow later deny rule(s) {', '.join(later[:5])}: an ASA ACL cannot limit it to "
-                   f"destination interface(s) {', '.join(r['dst_if'])}, so active it also matches traffic to the others")
+                   f"destination interface(s) {', '.join(r['dst_if'])}, so active it also matches traffic to the others"
+                   if later else f"an ASA ACL cannot limit it to destination interface(s) {', '.join(r['dst_if'])} (it "
+                   "filters on the way in), so active it would also permit that traffic to " +
+                   (", ".join(extra) if extra else "other interfaces") + ", which the source denied")
             for start, acl, n in sorted(pos, reverse=True):     # bottom up: insertions keep earlier positions
                 for j in range(start, start + n):
                     self.out["acl"][j] += " inactive"
@@ -2996,6 +3130,25 @@ class _Writer:
             self.add(("rule", str(r["id"])), "disabled", why, "Split it by destination network, then remove 'inactive'.")
             self.stats["rules_disabled"] += 1
             self.n("error", "Rules", f"Rule {r['id']}: written INACTIVE: {why}.")
+        # a written port forward / static NAT no active source rule allowed (none named its public address), whose
+        # real address an active ACE names from where the NAT untranslates: on the ASA that ACE passes it
+        off = {str(x[0]["id"]) for x in shadow}
+        val = lambda x: (self.a_idx[x]["type"], self.a_idx[x].get("value")) if x in self.a_idx else x
+        for k, n in enumerate(self.m["nat"], 1):
+            pub = n.get("orig_dst")
+            if asa_src or n["kind"] not in ("static", "dnat") or pub not in swap or pub in used_pub:
+                continue                                  # (an ASA source's ACE named the real address too)
+            reals, mis = {val(e[0]) for e in swap[pub]}, {mi for e in swap[pub] for mi in e[2]}
+            hit = [str(i) for nifs, rs, i in opened if str(i) not in off and reals & {val(y) for y in rs} and
+                   ("any" in mis or nifs & mis)]
+            if hit:
+                tag = n.get("name") or f"NAT {k}"
+                why = (f"no source rule allowed traffic to its public address {pub}, yet on the ASA the ACE of rule(s) "
+                       f"{', '.join(hit[:5])} on the real address passes it once this NAT untranslates it (ASA 8.3+ "
+                       "ACLs match the real address)")
+                self.add(("nat", str(tag)), "partial", why, "Remove this NAT if the forward must stay closed.",
+                         error=True)
+                self.n("error", "NAT", f"{tag}: {why}.")
         unbound = []
         open_nifs = set()                                 # ASA source: interfaces that had no inbound ACL keep none
         if asa_src:
@@ -3038,7 +3191,7 @@ class _Writer:
             self.n("info", "Rules", f"Added 'same-security-traffic permit {x}': some rules allow traffic between "
                                     "interfaces of equal security level (or back out of the same interface).")
         if narrowed:
-            self.n("info", "Rules", f"{len(narrowed)} rule(s) with destination any were limited to the networks the "
+            self.n("info", "Rules", f"{len(narrowed)} rule(s) had their destination limited to the networks the "
                                     "source routes to their destination interface (ASA ACLs filter on the way in and "
                                     "cannot name an outgoing interface): " + ", ".join(narrowed[:15]) +
                    (" ..." if len(narrowed) > 15 else ""))
@@ -3185,7 +3338,8 @@ class _Writer:
         return [(p, int(tp), int(op)) for p in protos]
 
     def nat(self):
-        """Runs before rules(): self.swap (public name -> [(real, port triple|None)]) holds only NAT really written."""
+        """Runs before rules(): self.swap (public name -> [(real, port triple|None, mapped nameifs)]) holds only NAT
+        really written."""
         self.swap, self.pubs, bidir, jumped, snats = {}, set(), [], [], []
         for k, n in enumerate(self.m["nat"], 1):
             tag = n.get("name") or f"NAT {k}"
@@ -3303,7 +3457,7 @@ class _Writer:
             return skip("error", f"real {real} ({sr} addresses) and mapped {mapped} ({sm}) differ in size; ASA static "
                                  "NAT maps address for address", "unsupported")
         single = self.a_idx.get(real, {}).get("type") != "group" and self.a_idx.get(mapped, {}).get("type") != "group"
-        done = []                                                    # port triples (None: all ports) written
+        done = []                                         # (port triple | None: all ports, mapped nameif) written
         for ri in rifs:
             for mi in mifs:
                 if mref == "interface" and mi == "any":
@@ -3312,7 +3466,7 @@ class _Writer:
                     for pt in pts or [None]:
                         line = f"nat ({ri},{mi}) static {mref}" + (f" service {pt[0]} {pt[1]} {pt[2]}" if pt else "")
                         if self.objnat(real, line):
-                            done.append(pt)
+                            done.append((pt, mi))
                         else:
                             skip("error", f"{real} cannot be written as an object")
                 elif not pts:
@@ -3321,14 +3475,17 @@ class _Writer:
                         return skip("error", f"{real} cannot be written")
                     self.twice(f"nat ({ri},{mi}) source static {rr} {mref}" +
                                (f" destination static {sref} {sref}" if sref != "any" else ""))
-                    done.append(None)
+                    done.append((None, mi))
                 else:
                     skip("error", "a port forward limited to some sources (or to a group of servers) needs twice NAT "
                                   "with service objects; create it by hand")
         pub = n.get("orig_dst")
         if done and pub in self.pubs and pub != real:                # what rules() swaps to the real address
-            e = self.swap.setdefault(pub, [])
-            e += [(real, pt) for pt in dict.fromkeys(done) if (real, pt) not in e]
+            e = self.swap.setdefault(pub, [])                        # (real, port triple, mapped nameifs)
+            for pt in dict.fromkeys(p for p, _ in done):
+                old = next((x for x in e if x[:2] == (real, pt)), None)
+                mis = tuple(dict.fromkeys((old[2] if old else ()) + tuple(mi for p, mi in done if p == pt)))
+                e[:] = [x for x in e if x is not old] + [(real, pt, mis)]
         return bool(done)
 
     def nat_snat(self, n, ins, outs, skip):

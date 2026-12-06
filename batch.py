@@ -73,11 +73,13 @@ def ifmap_for(m, tgt, fixed):
         base = out.get(k) or {"port": "", "zone": migrate.target_zone(by[k], tgt, m.get("vendor", "")), "level": None,
                               "nameif": ""}
         out[k] = dict(base, **v)
+    taken = {v["port"].lower() for k, v in out.items() if v.get("port") and not (k not in mine and by[k]["kind"] == "vlan"
+                                                                                  and by[k].get("parent") in mine)}
     for k, row in out.items():
         i = by[k]
         if k not in mine and i["kind"] == "vlan" and i.get("parent") in mine:
             p = mine[i["parent"]]["port"]
-            row["port"] = (k if tgt == "fortigate" else f"{p}.{i['vlan']}") if p and (i.get("vlan") or tgt == "fortigate") else ""
+            row["port"] = migrate.vlan_port(i, p, tgt, taken) if p and (i.get("vlan") or tgt == "fortigate") else ""
     return out
 
 
@@ -137,7 +139,7 @@ def _notes(r, ifmap):
 def _equiv(m, tgt, r, ifmap):
     """simulate.equivalence of one file against its re-read output; None when the check itself fails (never the file)."""
     try:
-        return migrate.equivalence(m, tgt, r["files"], ifmap, SAMPLES, vdom=m.get("vdom") or "")
+        return migrate.equivalence(m, tgt, r["files"], ifmap, SAMPLES, vdom=m.get("vdom") or "", ledger=r["ledger"])
     except Exception:
         return None
 
@@ -150,14 +152,14 @@ def _row(name, v, m, r, ifmap=None, eq=None):
             st[k] = st.get(k, 0) + 1
     return [name, v, len(m["rules"])] + [st.get(k, 0) for k in SUMMARY[3:8]] + \
         [sum(1 for n in r["notes"] if n.get("level") == "error"), _notes(r, ifmap),
-         "" if eq is None else f"{len(eq['differences'])} of {eq['checked']} sampled flows"]
+         "" if eq is None else f"{len(eq['differences'])} of {eq['checked']} sampled flows" + report.cause_text(eq)]
 
 
 def run(files, target_vendor, ifmap_text=None, opts=None):
     """files: [path] or [(name, bytes)]. -> zip bytes: <file>/<outputs>, <file>/report.html, <file>/report.json,
     summary.csv (rule counts per ledger status; partial counts as changed, unsupported as manual; errors = error notes,
     or why the file failed; notes = VDOMs/contexts not read, unmapped interfaces, other manual items; differences =
-    the equivalence check, sampled, not exhaustive) and, when map
+    the equivalence check, sampled, not exhaustive, with how many are unexplained / shared zone / in the ledger) and, when map
     lines named no interface of any file, map-unused.txt. ValueError for an unknown target, bad options or an unusable
     map line."""
     if target_vendor not in migrate.VENDORS:

@@ -531,7 +531,7 @@ class TestWrite(unittest.TestCase):
         self.assertIn("set rulebase security rules r3_3 source [ SA IR ]\n", text)
         self.assertIn("set address-group nested static srv\n", text)
         self.assertIn("set rulebase security rules r4_4 source [ nested SA IR ]\n", text)
-        self.assertNotIn(" disabled yes", text)
+        self.assertEqual(re.findall(r"rules (\S+) disabled yes", text), ["r2_2"])   # App-ID ping also matches echo request
         self.assertNotIn("set address-group countries", text)
         led = {(x["kind"], x["name"]): x for x in out["ledger"]}
         self.assertEqual((led[("addr_group", "countries")]["status"], led[("addr_group", "countries")]["target"]),
@@ -542,6 +542,44 @@ class TestWrite(unittest.TestCase):
         text = write(fm)[1]
         self.assertNotIn("block-high-risk-countries_6 disabled yes", text)
         self.assertNotIn("not written: none of its members", text)
+
+    def test_typed_icmp_app_id_never_widens(self):
+        """Sweep: App-ID ping is echo request AND reply, ipv6-icmp every ICMPv6 type, so a typed ICMP service matched by
+        App-ID allowed more than the source (fgt72-small eng-ping, sfos-ipv6 LAN6_to_web, asa icmp6 echo). An allow
+        rule's App-ID half is written disabled (narrower) with a reason; untyped ICMP and deny rules stay on."""
+        m = self.model_with()
+        m["services"] += [model.svc("echo6", "icmp6", icmp_type=128), model.svc("allicmp", "icmp")]
+        m["svc_groups"].append({"name": "both", "members": ["ping", "allicmp"], "comment": ""})
+        R = lambda i, action="accept", **kw: model.rule(i, name=f"r{i}", src_if=["port1"], dst_if=["wan1"], action=action,
+                                                        **kw)
+        m["rules"] = [R(1, services=["ping"]), R(2, services=["t80", "ping"]), R(3, services=["echo6"]),
+                      R(4, services=["both"]), R(5, services=["ping"], action="deny"), R(6, services=["gre"])]
+        out, text = write(m)
+        closed_world(self, text)
+        self.assertEqual(re.findall(r"rules (\S+) disabled yes", text), ["r1_1", "r2_2-app", "r3_3"])
+        self.assertIn('rules r2_2-app description "Ark: written disabled: application ping matches more ICMP', text)
+        led = {(x["kind"], x["name"]): x for x in out["ledger"]}
+        st = lambda i: led[("rule", str(i))]["status"]
+        self.assertEqual([st(i) for i in range(1, 7)], ["disabled", "partial", "disabled", "changed", "partial", "changed"])
+        self.assertIn("rule r2_2-app written disabled", led[("rule", "2")]["reason"])
+        self.assertIn("denies more", led[("rule", "5")]["reason"])
+        self.assertIn("more ICMP types", led[("service", "echo6")]["reason"])
+        import migrate, batch
+        for f in ("fortigate/fgt72-small.conf", "fortigate/extra/lab-enterprise-hq-full.conf",
+                  "sophos/sfos-ipv6-synthetic.xml"):
+            with self.subTest(f=f):
+                data = slurp(os.path.join(HERE, "fixtures", *f.split("/")), True)
+                v = migrate.detect(data)
+                sm = migrate.read(v, data if v in migrate.BYTES_IN else batch.decode(data), os.path.basename(f))
+                ifmap = batch.ifmap_for(sm, "paloalto", {})
+                zof = migrate._zones_of(sm)
+                for k, row in ifmap.items():          # tools/eq_sweep.py --one: nothing collapsed by the map
+                    if row.get("port"):
+                        row["zone"] = re.sub(r"[^A-Za-z0-9_-]", "_", zof.get(k) or k)[:15]
+                r = migrate.run(sm, "paloalto", ifmap, {})
+                q = migrate.equivalence(sm, "paloalto", r["files"], ifmap, 2000)
+                self.assertFalse([d for d in q["differences"] if d["flow"]["proto"] in ("icmp", "icmp6")
+                                  and d["before"]["action"] != "accept" and d["after"]["action"] == "accept"])
 
     def test_dh_groups_random_key_mark_and_empty_port(self):
         """Review: DH 15/16/21 need PAN-OS 10.2 and IKEv2; the random key line carries its own Error mark; a port with

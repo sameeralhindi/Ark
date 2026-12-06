@@ -113,11 +113,11 @@ def _v6spec(t):
 
 
 def _cls(v):
-    """model.classify (IPv4 only) plus IPv6 literals."""
+    """model.classify (IPv4 only) plus IPv6 literals; 0.0.0.0/0 stays an IPv4 subnet (as '::/0' stays IPv6)."""
     if ":" in str(v):
         r = _v6spec(["range", *v.split("-")] if "-" in v else [v])
         return r if r[0] else ("fqdn", v)
-    return model.classify(v)
+    return ("subnet", v) if v == "0.0.0.0/0" else model.classify(v)
 
 
 def _safe(s):
@@ -164,7 +164,7 @@ def _ipspec(t, setctx=False):
     if n is None or not 0 <= n <= 32:
         return None, f"mask '{mk}' is not understood (non-contiguous wildcards cannot be carried)"
     net = ipaddress.IPv4Network(f"{ip}/{n}", strict=False)
-    return model.classify(str(net) if n < 32 else ip)
+    return _cls(str(net) if n < 32 else ip)
 
 
 def _port(x):
@@ -306,6 +306,7 @@ class _Reader:
         self.addrs, self.agroups, self.svcs, self.sgroups = {}, {}, {}, {}
         self.amap, self.abad, self.smap, self.sbad, self.gen = {}, {}, {}, {}, {}
         self.zones, self.ifs, self.ipsec_if, self.inside, self.tun = {}, {}, {}, {}, {}
+        self.allport = {}                                # global IP of a nat server of every port -> [its zones]
         self.default_permit, self.ospf_if = None, []     # ospf_if: (process, area, interface) from 'ospf enable'
 
     def lines(self, text):
@@ -885,11 +886,20 @@ class _Reader:
                     for pub, zone in (pubs if a and model.addr_contains(a, ip) else []):
                         if zone in (ANY, "") or r["src_if"] == [ANY] or zone in r["src_if"]:
                             add.append(pub)
+        def gone(x):                                     # every packet to it from the rule's zones is translated first
+            a = A.get(x) or {}
+            zs = self.allport.get(a.get("value")) if a.get("type") == "host" else None
+            return bool(zs) and ("" in zs or (ANY not in r["src_if"] and set(r["src_if"]) <= set(zs)))
+        drop = [x for x in r["dst"] if gone(x)]          # a global named in the (post-NAT) rule itself never matches
         add = [x for x in dict.fromkeys(add) if x not in r["dst"]]
         if add:
             r["dst"] += add
             note(self.m, "info", "nat", f"Rule {r['id']} ({r['name']}): the global address(es) {', '.join(add)} of its "
                  "nat server were added to its destinations (Huawei rules name the inside address).")
+        if drop and len(drop) < len(r["dst"]):
+            r["dst"] = [x for x in r["dst"] if x not in drop]
+            note(self.m, "info", "nat", f"Rule {r['id']} ({r['name']}): {', '.join(drop)} left out of its destinations: a "
+                 "nat server of every port translates that address before the policy.")
 
     # -- NAT ----------------------------------------------------------------------------------------------------------
     def nat_servers(self, bl):
@@ -959,6 +969,8 @@ class _Reader:
             self.m["nat"].append(n)
             if orig != "interface" and len(iips) == 1:
                 self.inside.setdefault(iips[0], []).append((orig, zone))
+            if orig != "interface" and len(gip) == 1 and not proto and not gport:
+                self.allport.setdefault(gip[0], []).append(zone)
 
     def nat_policy(self, bl, pools):
         for no, nm, lines in self.policy_rules(bl):
@@ -1335,6 +1347,7 @@ class _Reader:
 # ---- write ----------------------------------------------------------------------------------------------------------
 OPTIONS = {"keep_names", "iface_disabled", "skip:interfaces", "skip:objects"}   # what write() honours (migrate.live)
 VENDOR = {"fortigate": "FortiGate", "sophos": "Sophos", "asa": "ASA", "huawei": "Huawei"}
+PUB_PORT = ("sophos", "sonicwall")                       # source rules name a port forward's public port (research sophos.md)
 SEV = ("converted", "changed", "partial", "disabled", "manual", "unsupported", "skipped")   # ledger: most serious last
 PARTS = (("01-interfaces", ("interface",)), ("02-zones", ("zone",)), ("03-address-sets", ("address",)),
          ("04-service-sets", ("service",)), ("05-nat-address-groups", ("pool",)), ("06-routes", ("route", "routing")),
@@ -1410,10 +1423,12 @@ class _Writer:
     def say(self, level, area, msg, lk=None, status="", action="", target=""):
         self.notes.append({"level": level, "area": area, "msg": msg})
         if lk and status:
-            self.add(lk, status, msg, action, target)
+            self.add(lk, status, msg, action, target, err=level == "error")
 
-    def add(self, lk, status, reason="", action="", target="", line=None):
+    def add(self, lk, status, reason="", action="", target="", line=None, err=False):
         row = model.ledger(self.L, lk[0], lk[1], status, reason, action, target, line)
+        if err:                                          # marked # Error: even when only changed/partial
+            row["err"] = True
         self.rows.setdefault((lk[0], row["name"]), []).append(row)
 
     def fit(self, kind, name, taken, lk=None):
@@ -1438,7 +1453,7 @@ class _Writer:
         out = []
         for r in self.rows.get(lk, []):
             if r["status"] not in ("converted", "skipped"):
-                warn = r["status"] in ("changed", "partial") or r["reason"] == "disabled in the source"
+                warn = r["status"] in ("changed", "partial") and not r.get("err") or r["reason"] == "disabled in the source"
                 out.append(f"# {'Warning' if warn else 'Error'}: " + _txt(r["reason"], 2000))
         return list(dict.fromkeys(out))
 
@@ -1486,17 +1501,18 @@ class _Writer:
             self.say("error", "output", "Nothing could be written: map at least one interface.")
         led = []
         for rs in self.rows.values():
-            r = max(rs, key=lambda x: SEV.index(x["status"]))
+            r = max(rs, key=lambda x: (SEV.index(x["status"]), bool(x.get("err"))))   # an Error row keeps its reason
+            r = {k: v for k, v in r.items() if k != "err"}
             led.append(dict(r, target=r["target"] or next((x["target"] for x in rs if x["target"]), ""),
                             line=r["line"] if r["line"] is not None else next((x["line"] for x in rs if x["line"] is not None), None)))
         return {"files": self.files(host, stats), "notes": self.notes, "stats": stats, "ledger": led,
                 "renames": self.m.get("renames") or {}, "vpn_keys": list(self.keyed)}
 
     def fill(self):
-        for x, real in self.pub.items():
+        for x, n in self.pub.items():
             lk = ("addr_group" if x in self.agroups else "address", x)
             if lk not in self.rows:
-                self.add(lk, "changed", f"global address of a nat server: Huawei rules use the inside address {real}")
+                self.add(lk, "changed", f"global address of a nat server: Huawei rules use the inside address {n['trans_dst']}")
         for lst, kind in model.LISTS.items():
             for o in self.m.get(lst) or []:
                 lk = (kind, model.key_of(kind, o))
@@ -1951,16 +1967,21 @@ class _Writer:
         return f"{text}: {orig}" if orig else text
 
     def sides(self, r, tag, lk, off):
-        """(source zones, destination zones); a side with nothing mapped becomes any and disables the rule."""
-        out = []
-        for side, lst in (("source", r["src_if"]), ("destination", r["dst_if"])):
+        """(source zones, destination zones, {"src"/"dst": addresses of a side that names an IPsec tunnel}); a side with
+        nothing mapped becomes any and disables the rule."""
+        out, cut = [], {}
+        for side, key, lst in (("source", "src", r["src_if"]), ("destination", "dst", r["dst_if"])):
             if ANY in lst or not lst:
                 out.append([])
                 continue
-            zs, gone, srcset = [], [], set()
+            zs, gone, srcset, tun = [], [], set(), []
             for x in lst:
                 t = self.rzones(x)
-                srcset |= set(self.zones[x]["interfaces"]) if x in self.zones else {x}
+                if x not in self.zones and x not in self.zone_of_if and x in self.vpn_zone:
+                    tun.append(x)                        # its zone is that of the port carrying the ipsec policy
+                    srcset |= {v["interface"] for v in self.m["vpns"] if v["name"] == x}
+                else:
+                    srcset |= set(self.zones[x]["interfaces"]) if x in self.zones else {x}
                 if t is None:
                     gone.append(x)
                 else:
@@ -1973,12 +1994,45 @@ class _Writer:
             elif gone:
                 self.say("info", "rule", f"{tag}: {side} interfaces {', '.join(gone)} are not mapped and were left out of it.",
                          lk, "partial")
+            if tun:
+                cut[key] = self.tunnel_side(r, key, lst, tun, side, tag, lk, off)
             extra = sorted({y for z in zs for y in self.zmem.get(z, []) if y not in srcset})
             if extra and zs:
                 self.add(lk, "partial", f"the {side} zone(s) {', '.join(zs)} also hold {', '.join(extra)}: the rule matches "
                          "their traffic too")
             out.append(zs)
-        return out
+        return out + [cut]
+
+    def tunnel_side(self, r, key, lst, tun, side, tag, lk, off):
+        """Decrypted policy-based IPsec traffic arrives in (leaves by) the zone of the port carrying the ipsec policy,
+        together with all other traffic of that port: a permit rule side naming the tunnel is cut to the tunnel's remote
+        networks, or the rule is written disabled. -> the addresses to write on that side."""
+        names, vs = r[key], [v for v in self.m["vpns"] if v["name"] in tun]
+        via = (f"IPsec tunnel {', '.join(tun)} arrives in zone {', '.join(dict.fromkeys(self.vpn_zone[x] for x in tun))} "
+               f"with all other traffic of {', '.join(dict.fromkeys(v['interface'] for v in vs))}")
+        if r["action"] != "accept":                      # a wider deny blocks more, never less
+            self.add(lk, "partial", f"{via}: this deny rule blocks that traffic too")
+            return names
+        nets = list(dict.fromkeys(ipaddress.IPv4Network(n, strict=False) for v in vs for n in v["remote"] or ["0.0.0.0/0"]))
+        out = [y for x in names if x != ANY for y in model.flatten(x, self.agroups) if not self.within(y, nets)]
+        why = (f"its {side} also names other interfaces" if len(tun) < len(lst) else
+               "the tunnel has no remote networks to limit it to" if any(n.prefixlen == 0 for n in nets) else
+               f"its {side} {', '.join(out)} is not inside the tunnel's remote networks" if out else "")
+        if why:
+            off.append(f"{side} IPsec tunnel cannot be kept apart")
+            self.say("error", "rule", f"{tag} written DISABLED: {via}, and {why}, so the rule cannot be limited to the "
+                     "tunnel's traffic (it would allow that other traffic too). Fix it, then enable it.", lk, "disabled",
+                     "Fix, then enable it.")
+            return names
+        nets = [str(n) for n in nets]
+        self.add(lk, "partial", f"{via}: its {side} is limited to the tunnel's remote networks {', '.join(nets)} (cleartext "
+                 "packets from them arriving on that port match too)")
+        return nets if names == [ANY] else names
+
+    def within(self, x, nets):
+        t, v = self.value(x)
+        sp = _span(v) if t in ("host", "subnet", "range") else None
+        return bool(sp) and any(n.network_address <= sp[0] and sp[1] <= n.broadcast_address for n in nets)
 
     def rules(self):
         out = []
@@ -1986,7 +2040,7 @@ class _Writer:
         for n in self.m["nat"]:                          # Huawei rules match the inside (post-NAT) address
             if n["kind"] in ("dnat", "static") and n.get("enabled", True) and n["orig_dst"] not in (ANY, "", "interface") \
                     and n["trans_dst"] not in (ANY, ""):
-                self.pub.setdefault(n["orig_dst"], n["trans_dst"])
+                self.pub.setdefault(n["orig_dst"], n)
         for r in self.m["rules"]:
             lk = ("rule", str(r.get("id")))
             try:
@@ -2003,27 +2057,45 @@ class _Writer:
         deny = r["action"] != "accept"
         lose = " It was a deny rule: traffic it blocked may now be allowed by a later rule." if deny else ""
         off = []
-        sz, dz = self.sides(r, tag, lk, off)
+        sz, dz, cut = self.sides(r, tag, lk, off)
         fail = []
         dst = []
+        ven = self.m.get("vendor")
+        pre = ven not in ("asa", "huawei")              # its rules name the public (pre-NAT) address (model.py DNAT)
+        frm = f"zone {', '.join(sz)}" if sz else "any zone"
         named = {v for x in r["dst"] if x not in self.pub and x != ANY for y in model.flatten(x, self.agroups)
                  for t, v in [self.value(y)] if t == "host"}
-        for x in r["dst"]:
+        for x in cut.get("dst", r["dst"]):
             if x in self.pub and not deny:
-                y = self.pub[x]
-                self.nat_port_check(r, x, tag, lk)
+                n = self.pub[x]
+                y = n["trans_dst"]
                 t, v = self.value(y)
                 if t == "host" and v in named:
                     self.add(lk, "changed", f"destination {x} (a NAT global address) left out: the rule already names the "
                              f"inside address {v}, which Huawei rules match after the nat server")
                     continue
-                self.add(lk, "changed", f"destination {x} (a NAT global address) is written as the inside address {y}: "
-                         "Huawei rules match after the nat server")
-                x = y
+                # SonicWall/Sophos rules match the public port (research sophos.md): one that misses the forwarded port
+                # passes no forwarded traffic, and Huawei leaves the global address alone on the ports it does not forward
+                if not (ven in PUB_PORT and n.get("orig_port") and
+                        not self.svc_hits(r["services"], n.get("proto"), n["orig_port"])):
+                    self.nat_port_check(r, n, tag, lk)
+                    if pre and not self.translated(y, sz):   # Huawei has no pre-NAT destination match: not exact
+                        off.append(f"would also allow traffic sent straight to {y}")
+                        self.say("error", "rule", f"{tag} written DISABLED: destination {x} (a NAT global address) is "
+                                 f"written as the inside address {y} because Huawei rules match after the nat server, so "
+                                 f"the rule would also allow traffic from {frm} sent straight to {y}, which the source rule "
+                                 "did not. Enable it if that is acceptable (or block that traffic upstream).", lk,
+                                 "disabled", "Enable it if traffic sent straight to the inside address is acceptable.")
+                    else:
+                        self.add(lk, "changed", f"destination {x} (a NAT global address) is written as the inside address "
+                                 f"{y}: Huawei rules match after the nat server")
+                    x = y
             if x not in dst:
                 dst.append(x)
+        if pre and not deny:
+            self.inside_only(r, sz, tag, lk, off)
         res = lambda lst, f: [y for y in dict.fromkeys(f(x) or fail.append(x) for x in lst) if y]
-        src, dst, svc = res(r["src"], self.aref), res(dst, self.aref), res(r["services"], self.sref)
+        src, dst, svc = res(cut.get("src", r["src"]), self.aref), res(dst, self.aref), res(r["services"], self.sref)
         if fail:
             off.append(f"{', '.join(fail)} not on Huawei")
             self.say("error" if deny else "warn", "rule", f"{tag} written DISABLED: {', '.join(fail)} could not be written "
@@ -2031,6 +2103,9 @@ class _Writer:
                      "disabled", "Fix, then enable it.")
         src, dst, svc = ([] if "any" in v or not v else v for v in (src, dst, svc))
         neg = [k for k in ("src", "dst") if r.get(f"{k}_negate")]
+        one = {4: "0.0.0.0/0", 6: "::/0"}.get(r.get("family"))
+        if one:                                          # the source rule matches one IP family; no address is both
+            src, dst = (v or ([] if k in neg else [self.aref(one)]) for k, v in (("src", src), ("dst", dst)))
         if neg:
             off.append("negated " + " and ".join("source" if k == "src" else "destination" for k in neg) +
                        " written as -exclude: check it")
@@ -2068,9 +2143,68 @@ class _Writer:
         r["_hw"] = (nm, sz, dz, src, dst, svc, on)
         return nm, lines
 
-    def nat_port_check(self, r, pub, tag, lk):
-        n = next((x for x in self.m["nat"] if x["orig_dst"] == pub and x["kind"] in ("dnat", "static")), None)
-        if n and n.get("orig_port") and n.get("trans_port") and n["orig_port"] != n["trans_port"]:
+    def inside_only(self, r, sz, tag, lk, off):
+        """A permit rule that covers a nat server's inside address but not its global one: the source (pre-NAT) passed
+        only traffic sent straight to it, Huawei (post-NAT) also passes the forwarded traffic. A rule naming the server
+        itself is disabled; a subnet/range rule stays on with an Error (the forwarded traffic reaches only a server port
+        the same sources already reach directly, and disabling LAN or site-to-site rules would cut far more)."""
+        seen = set()
+        leaves = [self.A.get(y) or dict(zip(("type", "value"), _cls(y))) for x in r["dst"] if x != ANY
+                  for y in model.flatten(x, self.agroups, seen) if x not in self.pub]   # global addresses are swapped
+        if not leaves or any(a["type"] == "any" for a in leaves):
+            return
+        host, net = [], []
+        for p, n in self.pub.items():
+            t, ip = self.value(n["trans_dst"])
+            zs = self.rzones(n["in_if"]) if n["in_if"] not in (ANY, "") else None
+            if p in seen or t != "host" or not any(model.addr_contains(a, ip) for a in leaves) or \
+                    (sz and zs and len(zs) == 1 and zs[0] not in sz):          # the nat server's zone (nat_servers)
+                continue
+            if not n.get("orig_port") or self.svc_hits(r["services"], n.get("proto"), n.get("trans_port") or n["orig_port"]):
+                named = any(a["type"] == "host" and a.get("value") == ip for a in leaves)
+                (host if named else net).append(f"{ip} of nat server {n['name']} (global address {p})")
+        why = (f"it covers the inside address {'; '.join(host or net)} but not the global address. Huawei rules match "
+               "after the nat server, so on Huawei it also passes the traffic sent to the global address, which the "
+               "source rule did not")
+        if host:
+            off.append("would also pass nat server traffic")
+            self.say("error", "rule", f"{tag} written DISABLED: {why}. Enable it only if that traffic should pass too.", lk,
+                     "disabled", "Check it, then enable it.")
+        elif net:
+            self.say("error", "rule", f"{tag}: {why} (the same sources reach that server port directly). Accept it, or "
+                     "narrow the rule.", lk, "partial", "Accept it, or narrow the rule.")
+
+    def translated(self, y, sz):
+        """True if a nat server of every port translates each packet sent to address y from zones sz before the policy,
+        so nothing sent straight to y ever reaches a rule naming it."""
+        for p, n in self.pub.items():
+            zs = self.rzones(n["in_if"]) if n["in_if"] not in (ANY, "") else None
+            if self.value(p) == self.value(y) and not n.get("orig_port") and not n.get("proto") and \
+                    (not zs or len(zs) != 1 or (sz and set(sz) <= {zs[0]})):     # every zone, or the rule's only zone
+                return True
+        return False
+
+    def svc_hits(self, names, proto, port):
+        """True if a rule's services take a NAT's proto/port ('' proto: tcp or udp); unknown names count as a hit."""
+        p = str(port).split("-")[0]
+        if not p.isdigit():
+            return True
+        protos = {"tcp", "udp"} if proto in ("", None, "tcp-udp") else {str(proto).lower()}
+        for y in (y for x in names for y in model.flatten(x, self.sgroups)):
+            s = self.S.get(y)
+            if y == ANY or s is None or s["proto"] == "any":
+                return True
+            if s["proto"] == "ip":                       # all IP, or tcp/udp by protocol number: every port
+                if s.get("ipproto") in (None, 0) or {6: "tcp", 17: "udp"}.get(s["ipproto"]) in protos:
+                    return True
+                continue
+            sp = {"tcp", "udp"} if s["proto"] == "tcp-udp" else {s["proto"]}
+            if sp & protos and (not s.get("dst") or any(int(lo) <= int(p) <= int(hi) for lo, hi in s["dst"])):
+                return True
+        return False
+
+    def nat_port_check(self, r, n, tag, lk):
+        if n.get("orig_port") and n.get("trans_port") and n["orig_port"] != n["trans_port"]:
             self.say("warn", "nat", f"{tag}: nat {n['name']} forwards port {n['orig_port']} to {n['trans_port']}. Huawei "
                      f"rules match the inside port {n['trans_port']}: check that the rule's services include it.", lk, "partial")
 
@@ -2192,7 +2326,14 @@ class _Writer:
                 continue
             rn, sz, dz, src, dst, svc, on = r.pop("_hw")
             lk = ("rule", str(r["id"]))
-            mixed = {k: self.v4only(r[k]) for k in ("src", "dst") if any(self.v6(x) for x in r[k] if x != ANY)}
+            neg = [w for k, w in (("src_negate", "source"), ("dst_negate", "destination")) if r.get(k)]
+            if neg:                                      # a plain address list would NAT exactly what the rule excludes
+                self.say("warn", "nat", f"Rule {r['id']}: its source NAT is not written: the rule negates its "
+                         f"{' and '.join(neg)}, and a nat-policy rule naming those addresses would translate exactly the "
+                         "traffic the source excluded. Add the source NAT on the target by hand.", lk, "partial",
+                         "Add the source NAT on the target.")
+                continue
+            mixed ={k: self.v4only(r[k]) for k in ("src", "dst") if any(self.v6(x) for x in r[k] if x != ANY)}
             if None in mixed.values():                   # a side with IPv6 addresses only: its traffic needs NAT66
                 self.say("warn", "nat", f"Rule {r['id']}: its source NAT is not written: the rule holds IPv6 addresses and "
                          "IPv6 NAT (NAT66 / NPTv6) is not written. Add the IPv4 source NAT on the target.", lk, "partial",

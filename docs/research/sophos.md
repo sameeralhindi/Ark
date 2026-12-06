@@ -49,6 +49,19 @@ Limits that shape the writer:
 - Never written: passwords / MD5 keys (never read), route-maps, prefix-lists, communities, VRFs (readers note them).
 - Device access: "Dynamic routing" must be allowed for the zones facing the peers (note).
 
+## Port forwards: which port a source rule names (2026-12-06)
+
+- Sophos matches a FirewallRule on the public (pre-NAT) address and the external port; the DNAT's `TranslatedService`
+  holds the server port (research 06, DNAT notes).
+- FortiGate (VIP policies) and ASA 8.3+ rules name the server port: for a port-changing forward (public 8080 -> server
+  80) a rule naming 80 is written as is, and with `nat_mode` linked Ark adds `<rule>_fwd` for the public port.
+- SonicWall and Sophos source rules already name the public port: the access rule is matched before the NAT action, on
+  the original destination and service (SonicWall KB "Common mistakes with port forwarding", kA1VN0000000GD40AM;
+  SonicOS 8 inbound port address translation example, access rule service = the public port). A rule naming only the
+  server port never passed the forward there, so no `_fwd` rule is added (it would open the public port the source
+  dropped); the DNAT then gets the "No firewall rule allows traffic" warning, as on the source.
+- PAN-OS is left on the FortiGate path: which port its security rules name is unconfirmed (paloalto.md, open points).
+
 ## Ledger
 
 | Object | Status | Name |

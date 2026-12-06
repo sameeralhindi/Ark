@@ -380,6 +380,7 @@ def _read_kv(m, kv):
                 defaults += 1
                 continue
             _rule_refs(m, r, why, gone, have)
+            r["family"] = 6 if sfx else 4                # an access rule is IPv4 or IPv6, never both
             if sfx:
                 _pin6(m, r, have)
             m["rules"].append(r)
@@ -852,7 +853,8 @@ def _read_cli(m, text):
     have = _have(m)
     for r in m["rules"]:
         _rule_refs(m, r, r.pop("_why", []), {}, have)
-        if r.pop("_fam", 4) == 6:
+        r["family"] = r.pop("_fam", 4)                   # an access rule is IPv4 or IPv6, never both
+        if r["family"] == 6:
             _pin6(m, r, have)
     for z in m["zones"]:
         role = z.pop("role", "")
@@ -2096,8 +2098,9 @@ class _Writer:
                          "destination.", lk, "manual", "Add the public address to the rule's destination if it should pass "
                          "the port forward.")
             for side, key in (("source", "src_negate"), ("destination", "dst_negate")):
-                if r.get(key):
-                    off.append(f"negated {side} (SonicOS access rules cannot negate; written with the plain object)")
+                if r.get(key):                           # the plain object would pass exactly what the source excluded
+                    off.append(f"negated {side} ({', '.join(r[key[:3]])}) has no SonicOS equivalent: written as any")
+                    refs[key[:3]] = [("any", "")]
             sch = r.get("schedule") or ""
             if sch and sch.lower() not in ("always", "always-on", "none"):
                 off.append(f"schedule {sch} not recreated")
@@ -2115,7 +2118,9 @@ class _Writer:
             has6 = any(k in ("name6", "group6", "any6", "both") for k in kinds)
             has4 = any(k in ("name", "fqdn", "group", "both") for k in kinds)
             (s4, s6), (d4, d6) = self.split(refs["src"]), self.split(refs["dst"])
-            fams = [f for f, a, b in ((4, s4, d4), (6, s6, d6)) if a and b and (has6 if f == 6 else has4 or not has6)]
+            rf = r.get("family")                         # the source rule matches only this IP family
+            fams = [f for f, a, b in ((4, s4, d4), (6, s6, d6)) if a and b and
+                    (f == rf if rf in (4, 6) else has6 if f == 6 else has4 or not has6)]
             if not fams:
                 fq = [x[1] for x in refs["src"] + refs["dst"] if x[0] == "fqdn"]
                 deny = r["action"] != "accept" and r.get("enabled", True)

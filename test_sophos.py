@@ -726,6 +726,26 @@ class TestFeatures(unittest.TestCase):
         self.assertIn("NAT strategy 'safe'", msgs(out["notes"], "info"))
         self.assertIn("No firewall rule allows", msgs(out["notes"], "warn"))
 
+    def test_public_port_source_adds_no_fwd_rule(self):
+        """A SonicWall rule names the public port (KB 'Common mistakes with port forwarding': access rule before NAT), so
+        one for public 80/443 never passed a 8080 -> 80 forward: no '_fwd' rule may open 8080 (found by the equivalence check)."""
+        import batch, migrate
+        f = os.path.join(HERE, "fixtures", "sonicwall", "ark-synthetic-sonicos7-decoded.txt")
+        if migrate.module("sonicwall") is None or not os.path.exists(f):
+            self.skipTest("sonicwall.py or its fixture not present")
+        with open(f, "rb") as fh:
+            m = migrate.read("sonicwall", batch.decode(fh.read()), os.path.basename(f))
+        ifmap, zof = batch.ifmap_for(m, "sophos", {}), migrate._zones_of(m)
+        for k, row in ifmap.items():                   # nothing collapsed by the map, as tools/eq_sweep.py --one
+            if row.get("port"):
+                row["zone"] = re.sub(r"[^A-Za-z0-9_-]", "_", zof.get(k) or k)[:15]
+        r = migrate.run(m, "sophos", ifmap, {})
+        names = [e.findtext("Name") for e in els(r["files"][0]["content"], "FirewallRule")]
+        self.assertFalse([n for n in names if n.endswith("_fwd")], names)
+        self.assertIn("No firewall rule allows traffic to the public address of DNAT", msgs(r["notes"], "warn"))
+        q = migrate.equivalence(m, "sophos", r["files"], ifmap, 2000)
+        self.assertFalse([d for d in q["differences"] if d["before"]["action"] != "accept" and d["after"]["action"] == "accept"])
+
     def test_skip_interfaces_and_objects(self):
         """F11 skip_sections: interfaces (ports and zones must exist on the box) / objects (rules that need them disabled)."""
         m = full()

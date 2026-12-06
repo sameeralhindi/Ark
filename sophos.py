@@ -703,7 +703,8 @@ class _Reader:
                         why.append(f"{cont} exclusions on top of a {cont} list cannot be expressed")
                 if _items(ex, "Services", "Service") or _items(ex, "SourceZones", "Zone") or _items(ex, "DestinationZones", "Zone"):
                     why.append("zone/service exclusions cannot be expressed")
-            if _txt(e, "IPFamily").lower() == "ipv6" and r["src"] == r["dst"] == [ANY]:
+            r["family"] = 6 if _txt(e, "IPFamily").lower() == "ipv6" else 4    # a rule holds one family (default IPv4)
+            if r["family"] == 6 and r["src"] == r["dst"] == [ANY]:
                 r["src"] = [self.net("Any IPv6")]         # an IPv6 any/any rule must not become an IPv4 one
             sch = _txt(pol, "Schedule")
             if sch and sch.lower() not in ("all the time", "null", "none"):
@@ -1883,8 +1884,8 @@ class _Writer:
 
     def fwd(self, rule, dn, pub, info):
         """Does the rule pass port forward `dn` on Sophos, which matches the PUBLIC address and port? -> 'ok', 'no' (the
-        rule is about other ports) or 'bad' (it names the server port of a forward that changes the port: the rules
-        loop then adds an allowing rule (nat_mode linked) or warns)."""
+        rule is about other ports) or 'bad' (a FortiGate/ASA-style rule names the server port of a forward that changes
+        the port: the rules loop then adds an allowing rule (nat_mode linked) or warns)."""
         if not info or rule["svc"] == ANY:
             return "ok"
         have = analyze.sset(rule["services"], self.svcs, self.sgroups)
@@ -1894,7 +1895,8 @@ class _Writer:
             return bool(r) and analyze.scov(have, ({"_p"}, [model.svc("_p", info[0], dst=[list(r)])]))
         if cov(info[1]):
             return "ok"
-        if info[2] == info[1] or not cov(info[2]):
+        # SonicWall and Sophos rules match the public port too: one naming only the server port never passed this forward
+        if info[2] == info[1] or not cov(info[2]) or self.m.get("vendor") in ("sonicwall", "sophos"):
             return "no"
         if (rule["tag"], dn) not in self.fwd_warned:
             self.fwd_warned.add((rule["tag"], dn))
@@ -1989,7 +1991,8 @@ class _Writer:
             if b1 or b2 or b3:
                 why.append("groups written without some members: " + ", ".join(b1 + b2 + b3))
             sf, df = self.families(r.get("src")), self.families(r.get("dst"))
-            fams = sorted(sf & df if sf is not None and df is not None else sf or df or {4})
+            rf = {r["family"]} if r.get("family") in (4, 6) else None    # the source rule matches only this family
+            fams = sorted((sf & df if sf is not None and df is not None else sf or df or rf or {4}) & (rf or {4, 6}))
             fq = [x for k in ("src", "dst") for y in r.get(k) or [] for x in model.flatten(y, self.agroups)
                   if (self.addr.get(x) or {}).get("type") == "fqdn"]
             fq = f"Sophos FQDN hosts resolve IPv4 only, so IPv6 traffic for {', '.join(dict.fromkeys(fq))} is not " \

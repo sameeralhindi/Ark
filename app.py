@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, support
 
 APP = "Ark"
-VERSION = "2026.12.05.03"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.06.01"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
@@ -343,7 +343,8 @@ class H(BaseHTTPRequestHandler):
             if run is not STATE["mig"]:
                 files = files[1:2]                          # FortiGate to FortiGate: file B, written for the new firmware
             m = source_model()
-            res = migrate.equivalence(m, STATE["tgt_vendor"], files, ifmap, vdom=m.get("vdom") or "")
+            res = migrate.equivalence(m, STATE["tgt_vendor"], files, ifmap, vdom=m.get("vdom") or "",
+                                      ledger=run.get("ledger"))
             STATE["equiv"] = (run, res)
             return self.send(dict(res, target=STATE["tgt_vendor"]))
         if u.path in ("/api/rename", "/api/rename/undo"):   # bulk rename of the source objects; undo shares the merge history

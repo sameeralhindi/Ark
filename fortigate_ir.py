@@ -740,7 +740,9 @@ def _read_policies(m, T, S, ifs, amap, bad, smap, sbad, pools, central, amap6, b
             log=e.get1("logtraffic") == "all", nat=e.get1("nat") == "enable" and not central, pool=pool if not central else "",
             users=users, schedule="" if sc == "always" else sc, comment=e.get1("comments"),
             profiles={PROFILE_KIND.get(k, k): e.get1(k) for k in PROFILE_FIELDS if e.get1(k)} if e.get1("utm-status") == "enable" else {},
-            src_negate=neg[0], dst_negate=neg[1]))
+            src_negate=neg[0], dst_negate=neg[1],
+            # a policy matches only the families it names addresses for ('all' in srcaddr is IPv4 only, 6.4.0)
+            **({"family": 4 if has4 else 6} if has4 != has6 else {})))
     for sc, ids in used_sched.items():
         note(m, "warn", "schedule", f"Schedule '{sc}' ({sched.get(sc, 'not defined in this file')}) limits policies "
              f"{', '.join(ids)} to those times. A target that cannot recreate it gets these rules disabled.")
@@ -771,21 +773,25 @@ def _read_central_snat(m, T, amap, pools):
 
 
 def _read_routes(m, T, ifs, amap, sdwan, amap6):
-    addrs = {a["name"]: a for a in m["addresses"]}
+    addrs, groups = {a["name"]: a for a in m["addresses"]}, {g["name"]: g for g in m["addr_groups"]}
     for e, f in [(e, 4) for e in T("router static")] + [(e, 6) for e in T("router static6")]:
         tag = f"Static route {e.name}" if f == 4 else f"IPv6 static route {e.name}"
         gw, dev = (e.get1("gateway") if e.get1("gateway") not in ("0.0.0.0", "::") else ""), e.get1("device")
         dst = (cidr(e.get("dst")) or "0.0.0.0/0") if f == 4 else e.get1("dst", "::/0")
         drop = lambda msg: _gone(m, "warn", "route", "route", model.key_of("route", {"dst": dst or e.get1("dstaddr") or e.name,
                                  "gateway": gw, "interface": dev}), msg, "manual")
-        if e.get1("dstaddr"):
-            a = addrs.get(e.get1("dstaddr") if f == 4 else amap6.get(e.get1("dstaddr")))
-            dst = a["value"] if a and a["type"] in ("host", "subnet") else ""
+        dsts = [dst]
+        if e.get1("dstaddr"):                            # an address or an address group (allow-routing): a route per member
+            nm = (amap if f == 4 else amap6).get(e.get1("dstaddr"))
+            dsts = [addrs[y]["value"] if addrs.get(y, {}).get("type") in ("host", "subnet") else ""
+                    for y in model.flatten(nm, groups)] if nm else [""]
+            dst = ", ".join(dsts) if all(dsts) else ""
         try:
-            n = ipaddress.ip_network(dst, strict=False)
-            if n.version != f or gw and ipaddress.ip_address(gw).version != f:
+            nets = [ipaddress.ip_network(x, strict=False) for x in dsts]
+            if not nets or any(n.version != f for n in nets) or gw and ipaddress.ip_address(gw).version != f:
                 raise ValueError
-            dst = str(n)
+            dsts = list(dict.fromkeys(str(n) for n in nets))
+            dst = ", ".join(dsts)
         except ValueError:
             drop(f"{tag} not converted: its destination is not a plain subnet.")
             continue
@@ -806,7 +812,7 @@ def _read_routes(m, T, ifs, amap, sdwan, amap6):
                 drop(f"{tag} ({dst}) goes through SD-WAN zone {', '.join(zones)}, which has no members; not converted.")
                 continue
             for p, mgw, mon in mem:
-                m["routes"].append(rt(dst, (mgw if f == 4 else "") or gw, p, dist, on and mon, com))
+                m["routes"] += [rt(x, (mgw if f == 4 else "") or gw, p, dist, on and mon, com) for x in dsts]
             note(m, "warn" if len(mem) > 1 else "info", "route", f"{tag} ({dst}) via SD-WAN zone {', '.join(zones)} became "
                  f"one route per member port ({', '.join(p for p, _, _ in mem)})" + (
                      ", all with the same distance and priority: traffic is shared between them (equal-cost), and fails "
@@ -816,7 +822,7 @@ def _read_routes(m, T, ifs, amap, sdwan, amap6):
         if dev and dev not in ifs:
             drop(f"{tag} ({dst}) uses interface {dev}, which is not in this VDOM; not converted.")
             continue
-        m["routes"].append(rt(dst, gw, dev, dist, on, com))
+        m["routes"] += [rt(x, gw, dev, dist, on, com) for x in dsts]
 
 
 def _read_vpns(m, T, amap):
@@ -1948,7 +1954,8 @@ class _Writer:
                          "(disabled) or left out.", lk, "manual" if "not mapped" in why else "unsupported",
                          "Create it on the target by hand.")
                 self.vip_fail.append((None, None, lk))
-                self.nat_failed.add(n["orig_dst"])
+                if n["orig_dst"] not in (ANY, "interface", ""):   # only a real public address loses its meaning
+                    self.nat_failed.add(n["orig_dst"])
                 continue
             for pr in protos:
                 lines = [f"set extip {_pstr(ext)}", f"set mappedip {_q(_pstr(mapped))}", f"set extintf {_q(ei)}"] + src
@@ -1988,8 +1995,11 @@ class _Writer:
             pf = [(self.vip_info.get(v) or {}).get("pf") for v in vs]
             if not all(pf):                              # a 1:1 VIP takes every port
                 return vs
-            vs = [v for v, f in zip(vs, pf) if self.covers(r["services"], f[0], f[1])]
-            if not self.within(r["services"], pf):
+            # a FortiGate source policy names the mapped (server) port and matches only what its VIP translates; x is
+            # then the reader's stand-in for the VIP, not an address of the source, so it is never written as one
+            fgt = self.m.get("vendor") == "fortigate"
+            vs = [v for v, f in zip(vs, pf) if self.covers(r["services"], f[0], f[2] if fgt else f[1])]
+            if not fgt and not self.within(r["services"], pf):
                 vs += self.aref(x) or []                 # traffic to the public address on ports no port forward takes
             return vs or None
         a = self.A.get(x)
@@ -2143,12 +2153,17 @@ class _Writer:
                      "FortiGate policies do not filter. Set allowaccess on the interface, or add a local-in policy.",
                      lk, "manual", "Set allowaccess or a local-in policy on the target.")
             return None
+        nz = [x for x in r["src_if"] + r["dst_if"] if self.tif(x) is None]
+        zm = [x for x in nz if x in self.in_zone]
+        why = ("" if len(zm) == len(nz) else "not mapped, or ") + "FortiOS refuses a zone member in a policy" if zm else \
+            "not mapped"
         if not si or not di:
-            self.say(lvl, "rule", f"{tag} not written: interfaces {', '.join(gone)} cannot be used on the target (not mapped).{lose}",
-                     lk, "manual", "Map its interfaces, or create it on the target by hand.")
+            self.say(lvl, "rule", f"{tag} not written: interfaces {', '.join(gone)} cannot be used on the target ({why}).{lose}",
+                     lk, "manual", "Use the zone in the rule, or take the port out of the zone (map the rest), or create "
+                     "it on the target by hand." if zm else "Map its interfaces, or create it on the target by hand.")
             return None
         if gone:
-            self.say("info", "rule", f"{tag}: interfaces {', '.join(gone)} cannot be used on the target (not mapped) and were left out of it.",
+            self.say("info", "rule", f"{tag}: interfaces {', '.join(gone)} cannot be used on the target ({why}) and were left out of it.",
                      lk, "partial")
         fail, off = [], []                               # off: why it is written disabled (F5), for its comment
 
@@ -2163,8 +2178,9 @@ class _Writer:
             return res
         # one FortiOS 7.x policy carries both families (srcaddr/dstaddr + srcaddr6/dstaddr6). 'any', FQDN and geo
         # addresses count for IPv6 only in a rule that names IPv6 addresses (ASA 'any' is both; a FortiGate 'all' is IPv4)
-        has6 = any(6 in self.fam(x) for x in r["src"] + r["dst"])
-        in4 = lambda x: x == ANY or self.fam(x) != {6}
+        rf = r.get("family")                             # the source rule matches only this IP family
+        has6 = rf != 4 and (rf == 6 or any(6 in self.fam(x) for x in r["src"] + r["dst"]))
+        in4 = lambda x: rf != 6 and (x == ANY or self.fam(x) != {6})
         in6 = lambda x: has6 and (x == ANY or 6 in self.fam(x) or self.fam(x) == {0} and x not in self.agroups)
         s4, d4, s6, d6 = ([x for x in r[k] if f(x)] for f in (in4, in6) for k in ("src", "dst"))
         p4, p6 = bool(s4 and d4), bool(s6 and d6)
@@ -2186,12 +2202,15 @@ class _Writer:
                      f"out of it. Create them, add them to the policy and enable it.{lose}", lk, "disabled", "Fix, then enable it.")
         src, dst, svc = (["all"] if "all" in src else src), (["all"] if "all" in dst else dst), (["ALL"] if "ALL" in svc else svc)
         src6, dst6 = (["all"] if "all" in src6 else src6), (["all"] if "all" in dst6 else dst6)
-        if p4 and self.m.get("vendor") != "fortigate" and "all" not in dst:     # ASA/Sophos rules name the real (post-NAT) address
-            add = [v for v in self.real_vips(r) if v not in dst]
-            if add:
-                dst += add
-                acc["real_vip"].append(r["id"])
-                self.add(lk, "changed", f"VIPs {', '.join(add)} added as destinations so the NAT applies")
+        add = [v for v in self.real_vips(r) if v not in dst] if p4 and self.m.get("vendor") != "fortigate" and "all" not in dst else []
+        if add and self.m.get("vendor") == "asa":        # ASA 8.3+ rules name the real (post-NAT) address
+            dst += add
+            acc["real_vip"].append(r["id"])
+            self.add(lk, "changed", f"VIPs {', '.join(add)} added as destinations so the NAT applies")
+        elif add:                                        # PAN-OS, Sophos...: rules match the public address; flag, never widen
+            self.say("warn", "nat", f"{tag}: its destination is the real server of VIPs {', '.join(add)}. The source rule "
+                     "matches the public (pre-NAT) address, so it does not pass that NAT's traffic, and neither does this "
+                     f"policy. If it should, add {', '.join(add)} to its dstaddr.")
         vips = [v for x in dst for v in self.vipgrp.get(x, [x]) if v in self.vip_lines]
         self.vip_used.update(vips + [x for x in dst if x in self.vipgrp])
         for v in vips if r["action"] == "accept" else []:

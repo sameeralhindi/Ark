@@ -24,6 +24,19 @@ for Ark from the sources below, not a device export).
   IPv4 object gets `_v6` (info note). Rules carry `srcaddr6`/`dstaddr6` beside the IPv4 fields; FortiGate `all` becomes
   `all_v4` / `all_v6` when a rule names both families. 6.2 `policy6` is read too. Interface `ip6` (static only; other
   ip6-modes and ip6 settings such as `ip6-allowaccess` are notes). `router static6` -> routes.
+- IP family of a policy (2026-12-06): IPv4 traffic matches `srcaddr`/`dstaddr`, IPv6 traffic `srcaddr6`/`dstaddr6`
+  (6.4.0 consolidated policy, above), so a policy that names only one family (`all` included: it is the IPv4 table's
+  object) never passes the other. A rule naming one family gets the model rule key `"family": 4 | 6` (a 6.2 `policy6`
+  rule: 6); a dual-family rule has none. The model's `any` stays family-free; `all` is not turned into `all_v4` for
+  IPv4-only rules because every writer special-cases `any` (that experiment changed hundreds of sweep flows). The
+  FortiGate writer honours the key from any source (`family` 6: only `srcaddr6`/`dstaddr6`; 4: only `srcaddr`/`dstaddr`).
+  The simulator and the other writers do not read it yet (sweep runner's cross-module list).
+- Static route `dstaddr` (IPv4 `router static`, IPv6 `router static6` with `dstaddr6` objects): "Name of firewall address
+  or address group" (datasources `firewall.address.name`, `firewall.addrgrp.name`; the object needs `allow-routing
+  enable`) per the [7.2.4 CLI reference, router static](https://docs.fortinet.com/document/fortigate/7.2.4/cli-reference/577620)
+  and [Fortinet community: named address objects and groups in static routes](https://community.fortinet.com/fortigate-3/technical-tip-how-to-add-named-address-objects-or-named-address-groups-in-the-static-routes-95793).
+  The VPN wizard writes such a route to the remote group. Ark writes one model route per group member (same gateway,
+  device, distance); a member that is not a host/subnet drops the whole route (ledger `manual`).
 - NAT66/NAT64/NAT46 (`vip6`, `vip64`, `vip46`, `ippool6`, `policy64`/`policy46`, `nat64`/`nat46` policies, NAT on the
   IPv6 part of a policy): note + ledger row, never converted.
 - BGP: AS, router ID, neighbors (remote AS, description, update source, shutdown, eBGP multihop TTL), `network` and
@@ -41,6 +54,13 @@ for Ark from the sources below, not a device export).
   when a non-FortiGate source rule has NAT and both families is the IPv6 part split into `<name>_v6` without NAT (IPv6
   NAT is a note; ledger `changed`). A rule whose sources are only IPv4 and destinations only IPv6 (or the reverse) is
   `skipped` (it matches nothing).
+- DNAT and rule destinations (2026-12-06): a FortiGate policy matches a VIP's external IP when the VIP is in `dstaddr`
+  (09-cross-vendor-mapping.md, static 1:1 row). Only ASA 8.3+ ACLs name the real (post-NAT) address, so only for an
+  ASA source are VIPs whose mapped IP is a rule destination added to that policy. PAN-OS (paloalto.md: rules match the
+  pre-NAT address) and Sophos (09-cross-vendor-mapping.md notes: rules name the PUBLIC address) rules that name the
+  real server never passed the NAT: a warning says so and nothing is added (adding it accepted traffic to the public
+  address that the source denied). A DNAT that cannot be a VIP (e.g. PAN-OS destination `any` with a source condition)
+  keeps its own Error; rules with destination `any` are still written (`all`).
 - Interfaces: `config ipv6 / set ip6-address`. Routes: IPv6 to `router static6` (device from the port map, or the mapped
   interface whose IPv6 subnet holds the gateway); a route mixing families is `unsupported`.
 - BGP/OSPF: the basic sections above, interfaces (update source, passive) through the port map. Ledger rows: the

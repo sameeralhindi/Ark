@@ -52,7 +52,7 @@ member (Ark writes its own object, e.g. `HTTP_2`).
 - Destination NAT (`nat server`) is applied before the security policy: Huawei rules name the INSIDE address and port.
   The reader adds the global address to such rules (model contract: rules name the public address); the writer swaps
   public -> inside (or drops it when the rule already names the inside address) and warns when a port forward changes
-  the port (the rule must allow the inside port).
+  the port (the rule must allow the inside port). See "Equivalence fixes (2026-12-06)" for what that swap cannot keep.
 - Every interface must be in a zone for traffic to pass; one zone per interface. The writer uses the ifmap `zone`, else
   the source zone (LAN/inside/internal -> trust, WAN/outside/external -> untrust, DMZ -> dmz, LOCAL -> local), else one
   custom zone per interface that rules or NAT name. Custom zone priorities 80, 75, ... must be unique on the box.
@@ -152,3 +152,34 @@ Open questions (IPv6 / routing):
 - `import-route X route-policy P` (BGP and OSPF) is no longer carried: written without its route-policy it would import
   every X route. It goes to `lost` (ledger `partial` on every target). `import-route` with only cost / type keeps the protocol.
 - A `bgp` section where no peer is written is `partial` ("peers with nobody").
+
+## Equivalence fixes (2026-12-06)
+Evidence that the policy sees the post-NAT address: the HiSecEngine USG6000F typical configuration example for
+destination NAT of Internet users to intranet servers writes the NAT policy on the public 1.1.10.10/32 and the security
+policy on the private server subnet 10.2.0.0/24 (seen through a search summary; the page renders with JavaScript):
+https://support.huawei.com/enterprise/en/doc/EDOC1100387632/ba285225/cli-example-for-configuring-bidirectional-nat-source-nat--dynamic-destination-nat-for-internet-users-to-access-intranet-servers
+No pre-NAT destination match for a security-policy rule was found in any source, so the consequences below are fixed:
+- A rule naming the inside address also passes packets sent straight to that address (no translation). FortiGate VIP,
+  PAN-OS, Sophos and SonicWall rules match only the public address (model contract; paloalto.md, sophos.md,
+  sonicwall.md), so for those sources the swapped rule is written DISABLED with an Error mark and a `disabled` ledger
+  row ("would also allow traffic from zone Z sent straight to Y"). ASA and Huawei sources already match the inside
+  address: unchanged. Not flagged when a nat server of every port (zone covering the rule) translates every packet to
+  that address first.
+- Sources whose rules name the public port (Sophos, SonicWall; sophos.md "Port forwards"): a rule whose services miss
+  the forward's public port never passed the forward there, so the global address is kept as written (exact: the nat
+  server leaves the other ports of the global address alone). Only a rule that takes the public port is swapped.
+- The reverse: a permit rule from a pre-NAT source that covers a nat server's inside address but not its global one
+  also passes, on Huawei, the forwarded traffic (when the nat server's zone and inside port fall in the rule). A rule
+  naming the server host itself is written DISABLED (Error, ledger `disabled`). A subnet/range rule that merely holds
+  the server stays on with an Error mark and a `partial` ledger row: the forwarded traffic reaches only a server port
+  the same sources already reach directly, and disabling LAN / site-to-site rules would cut far more (owner's choice
+  to make it strict: 7 + 6 such rules in fwf60d-old-full / fgt72-hq-vdom / viewer-100f-vdom).
+- Policy-based IPsec: decrypted traffic arrives in (and leaves by) the zone of the port carrying the ipsec policy,
+  with all other traffic of that port. A permit rule whose side names the tunnel is limited to the tunnel's remote
+  networks (ledger `partial`, which also says cleartext packets from those networks on that port still match); when
+  the side also names other interfaces, the remote is any, or its addresses fall outside the remote, the rule is
+  written DISABLED (Error). A deny rule is left wider (it blocks more, never less) with a `partial` row.
+- Reader: a nat server of every port (no protocol, no port) translates every packet to its global address from its
+  zone before the policy, so a rule that names that global address directly (as a host member) never matches it; the
+  reader leaves it out of the rule's destinations when the zone covers all the rule's source zones and something else
+  is left.

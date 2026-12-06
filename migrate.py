@@ -4,7 +4,7 @@ FortiGate -> FortiGate keeps the dedicated engine in convert.py (full config, ha
 through model.py: source module read() -> Model -> target module write().
 """
 import copy, html, importlib, io, ipaddress, re, tarfile
-import model
+import model, names
 from model import ANY
 
 VENDORS = {"fortigate": ("fortigate_ir", "FortiGate"), "sophos": ("sophos", "Sophos Firewall"), "asa": ("asa", "Cisco ASA"),
@@ -243,13 +243,23 @@ def default_ifmap(src, tgt_vendor, tgt_ports, suggest=False):
             if port:
                 out[n]["port"] = port
                 taken_ports.add(port)
-    for name, row in out.items():                        # VLAN: parent's new port + .vlan (FortiGate keeps its own name)
+    taken = {row["port"].lower() for row in out.values() if row["port"]}
+    for name, row in out.items():                        # VLAN: parent's new port + .vlan (FortiGate names it itself)
         i = by[name]
         if i["kind"] == "vlan" and not row["port"]:
             parent = out.get(i.get("parent"), {}).get("port")
             if parent and (i.get("vlan") or tgt_vendor == "fortigate"):     # untagged subinterface: no ".None" port
-                row["port"] = name if tgt_vendor == "fortigate" else f"{parent}.{i.get('vlan')}"
+                row["port"] = vlan_port(i, parent, tgt_vendor, taken)
     return out
+
+
+def vlan_port(i, parent, tgt_vendor, taken):
+    """A source VLAN's port on the target: the parent's new port + .vlan; on FortiGate its own name, cut to FortiOS's
+    15 characters (a Huawei GigabitEthernet1/0/1.10 would be refused, docs/research/12-open-source-designs.md:191).
+    taken: lower-case ports already used (updated)."""
+    if tgt_vendor == "fortigate":
+        return names.fit("fortigate", "interface", i["name"], taken)[0]
+    return f"{parent}.{i.get('vlan')}"
 
 
 def interface_rows(m):
@@ -688,10 +698,12 @@ def run(src_model, tgt_vendor, ifmap, opts=None, vpn_keys=None, decisions=None):
             "vpn_keys": written, "report_ready": True, "marks": out.get("marks") or marks(out.get("files") or [])}
 
 
-def equivalence(src_model, tgt_vendor, files, ifmap=None, samples=5000, vdom=""):
+def equivalence(src_model, tgt_vendor, files, ifmap=None, samples=5000, vdom="", ledger=None):
     """simulate.equivalence of the source model against the target reader's read() of Ark's own output.
     files: run()["files"] (or the FortiGate to FortiGate file B); the first file is the whole configuration.
-    ifmap: the map run() used ({src: {port}}); vdom: the VDOM a FortiGate output is read in (FortiGate target)."""
+    ifmap: the map run() used ({src: {port}}); vdom: the VDOM a FortiGate output is read in (FortiGate target).
+    ledger: run()["ledger"]; each difference then gets "cause" {kind, text} (see causes()), unexplained ones first, and
+    the result "causes" {kind: count}."""
     import simulate
     if not files:
         raise ValueError("There is no output to check: convert first.")
@@ -709,6 +721,84 @@ def equivalence(src_model, tgt_vendor, files, ifmap=None, samples=5000, vdom="")
     res = simulate.equivalence(src_model, out, samples, ifmap)
     if up:
         res["skipped"].append(up)
+    causes(res, src_model, out, tgt_vendor, ifmap, ledger)
+    return res
+
+
+CAUSE_ORDER = {"": 0, "shared": 1, "ledger": 2}       # unexplained first: those are the ones to check by hand
+NOT_CLEAN = ("disabled", "partial", "manual", "unsupported", "skipped")
+
+
+def causes(res, src_model, out_model, tgt_vendor, ifmap, ledger):
+    """Label each equivalence difference with why it is there (in place; differences sorted unexplained first):
+    "shared": a flow interface the deciding source rule does not name shares a target zone / port with one it names
+    (the rule behind the output rule that decided it after); "ledger": that rule, or the source rule that decided
+    before, has a ledger row that is not clean (already in the review); "": no known cause. A before rule not active
+    on the target (disabled / manual / unsupported / skipped) explains the difference ahead of a shared zone; a
+    'partial' row never explains a flow the output allows and the source denied (its reason may be about something
+    else, e.g. profiles)."""
+    led = {str(x["name"]): x for x in ledger or [] if x.get("kind") == "rule"}
+    by_id = {str(r["id"]): r for r in src_model.get("rules") or []}
+    by_name = {}
+    for r in src_model.get("rules") or []:
+        by_name.setdefault(r.get("name") or "", []).append(r)
+    target = {}                                          # output rule name -> source rule id (the writer's ledger target)
+    for x in led.values():
+        for t in set(str(x.get("target") or "").split(", ")) - {""}:
+            target[t] = x["name"] if t not in target else None    # None: several rules share it (ASA ACL names)
+    outs = {str(r["id"]): r for r in out_model.get("rules") or []}
+    zones = {z["name"]: set(z.get("interfaces") or []) for z in src_model.get("zones") or []}
+    for i in src_model.get("interfaces") or []:
+        if i.get("zone"):
+            zones.setdefault(i["zone"], set()).add(i["name"])
+
+    def origin(o):
+        """The source rule an output rule was written from, or None."""
+        n = o.get("name") or ""
+        k = target.get(n)
+        if k is None:                                    # the writer's comment: 'Ark from h v rule 9 line 252', ASA
+            c = re.search(r"^(?:Ark from .*? )?rule (\S+?)(?: line \d+|:)?(?: |$)|_#(\S+?)(?: /|$)",   # 'rule X' / 'Name_#9'
+                          o.get("comment") or "")
+            k = c and (c.group(1) or c.group(2))
+        if k not in by_id:                               # split per zone pair: Deny_All_id9_2
+            k = next((target[t] for t in sorted(target, key=len, reverse=True)
+                      if target[t] and n.startswith((t + "_", t + "-"))), None)
+        if k in by_id:
+            return by_id[k]
+        return by_name[n][0] if len(by_name.get(n, ())) == 1 else None   # FortiGate to FortiGate keeps the names
+
+    def where(n):                                        # where the map sends source interface n
+        row = (ifmap or {}).get(n) or {}
+        w = {("port", row["port"])} if row.get("port") else set()
+        return w | {("zone", row["zone"])} if tgt_vendor in ZONES and row.get("zone") else w
+
+    def shared(r, key, n):
+        lst = r.get(key) or []
+        if not n or not lst or ANY in lst or n in lst or any(n in zones.get(x, ()) for x in lst):
+            return None
+        for x in dict.fromkeys(y for x in lst for y in sorted(zones.get(x) or [x])):
+            hit = sorted(where(x) & where(n))
+            if hit:
+                return (f"{n} and {x} share {hit[0][0]} {hit[0][1]} on the target: rule {r.get('name') or r['id']}, "
+                        f"written for {x}, now also matches {n}. Give them separate {hit[0][0]}s in the map to keep "
+                        "them apart.")
+        return None
+
+    for d in res["differences"]:
+        o = outs.get(d["after"]["id"])
+        src, f, b = origin(o) if o else None, d["flow"], led.get(d["before"]["id"])
+        sh = src is not None and (shared(src, "src_if", f["src_if"]) or (not src.get("guessed") and shared(src, "dst_if", f["dst_if"])))
+        rows = [(d["before"]["rule"], b)] + ([(src.get("name") or str(src["id"]), led.get(str(src["id"])))] if src is not None else [])
+        widen = d["after"]["action"] == "accept"         # allowed now, denied before: 'partial' never explains that
+        bad = next(((n, x) for n, x in rows if x and x["status"] in NOT_CLEAN and not (widen and x["status"] == "partial")), None)
+        if sh and not (b and b["status"] in NOT_CLEAN and b["status"] != "partial"):  # a before rule not active wins
+            d["cause"] = {"kind": "shared", "text": sh}
+        elif bad:
+            d["cause"] = {"kind": "ledger", "text": f"{bad[0]}: {bad[1]['status']}" + (f": {bad[1]['reason']}" if bad[1].get("reason") else "")}
+        else:
+            d["cause"] = {"kind": "", "text": "No known cause: check this rule by hand."}
+    res["differences"].sort(key=lambda d: CAUSE_ORDER[d["cause"]["kind"]])
+    res["causes"] = {k: sum(d["cause"]["kind"] == k for d in res["differences"]) for k in CAUSE_ORDER}
     return res
 
 

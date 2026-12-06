@@ -50,6 +50,17 @@ class Batch(unittest.TestCase):
         self.assertNotIn(hw["GigabitEthernet1/0/0"]["target"], ("", "Port2"))    # suggestion, never the mapped port
         self.assertEqual((sf["Port3"]["target"], sf["Port1"]["target"]), ("Port7", "Port1"))
 
+    def test_fortigate_vlan_names_and_difference_causes(self):
+        """A VLAN following its mapped parent onto FortiGate gets a name FortiOS accepts (15 characters), so it is written;
+        summary.csv's differences say how many are unexplained / shared zone / in the ledger."""
+        zf, rows = unzip(batch.run([HW, FIX("fortigate", "fgt72-small.conf")], "fortigate", "GigabitEthernet1/0/1 -> port2\n"))
+        led = {x["name"]: x for x in json.loads(zf.read("usg6650-synthetic-full/report.json"))["ledger"] if x["kind"] == "interface"}
+        self.assertEqual(led["GigabitEthernet1/0/1.10"]["target"], "GigabitEthe1.10")
+        self.assertNotEqual(led["GigabitEthernet1/0/1.10"]["status"], "manual")
+        d = rows[1]["differences"]
+        self.assertRegex(d, r"^0 of \d+ sampled flows$" if d.startswith("0 ") else
+                         r"^\d+ of \d+ sampled flows: \d+ unexplained, \d+ shared zone, \d+ in the ledger$")
+
     def test_parse_ifmap(self):
         got = batch.parse_ifmap("a -> p1 zone=L-1 nameif=in level=250  # c\nb -> -\nc ->\n\n# x\n")
         self.assertEqual(got, {"a": {"port": "p1", "zone": "L_1", "nameif": "in", "level": 100}, "b": {"port": ""},

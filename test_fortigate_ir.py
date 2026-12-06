@@ -607,15 +607,15 @@ class ReviewRegressions(unittest.TestCase):
         m.update(kw)
         return m
 
-    def test_1_sophos_dnat_on_real_address_gets_vip(self):
+    def test_1_sophos_rule_on_real_address_gets_no_vip(self):
         import sophos
         with open(os.path.join(HERE, "fixtures", "sophos", "sfos-synthetic-full.xml"), encoding="utf-8") as f:
             m = sophos.read(f.read())
         ifmap = {i["name"]: {"port": i["name"].lower()} for i in m["interfaces"]}
         out, d, pol = self.write(m, ifmap)
-        self.assertEqual(pol["WAN to web"].get("dstaddr"), ["web-srv", "DNAT web"])
-        vip = d["firewall vip"][0]
-        self.assertEqual((vip.get1("extip"), vip.get1("mappedip"), vip.get1("extport")), ("203.0.113.2", "172.16.10.10", "443"))
+        # Sophos matches the public address: a rule naming the real server never passed the DNAT (sweep finding)
+        self.assertEqual(pol["WAN to web"].get("dstaddr"), ["web-srv"])
+        self.assertTrue(any("real server of VIPs DNAT web" in x for x in msgs(out["notes"], "warn")))
         # a DNAT no rule reaches is a warning, not an info line
         m = self.pub(rules=[model.rule(1, src_if=["in"], dst_if=["out"], action="accept")],
                      nat=[model.nat("n1", "dnat", in_if="out", orig_dst="Pub", trans_dst="Real", proto="tcp", orig_port="443")])
@@ -624,7 +624,7 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(any("VIPs n1 not written" in x for x in msgs(out["notes"], "warn")))
 
     def test_1b_real_address_vip_respects_nat_interface(self):
-        m = self.pub(zones=[{"name": "WAN", "interfaces": ["out"]}, {"name": "LAN", "interfaces": ["in"]}],
+        m = self.pub(vendor="asa", zones=[{"name": "WAN", "interfaces": ["out"]}, {"name": "LAN", "interfaces": ["in"]}],
                      rules=[model.rule("from-wan", src_if=["WAN"], dst_if=["LAN"], dst=["Real"], action="accept"),
                             model.rule("from-lan", src_if=["LAN"], dst_if=["LAN"], dst=["Real"], action="accept")],
                      nat=[model.nat("n1", "static", in_if="out", orig_dst="Pub", trans_dst="Real")])
@@ -1463,6 +1463,94 @@ class IPv6AndRouting(unittest.TestCase):
                     self.assertIn("config router ospf", text, f)
                     seen["ospf"] += 1
         self.assertTrue(all(seen.values()), seen)
+
+
+class EquivalenceFindings(unittest.TestCase):
+    """Equivalence sweep findings (tools/eq_sweep.py, 2026-12-06)."""
+    def run_eq(self, path, target):
+        import migrate, batch
+        with open(os.path.join(HERE, "fixtures", *path.split("/")), "rb") as f:
+            data = f.read()
+        v = migrate.detect(data)
+        m = migrate.read(v, data if v in migrate.BYTES_IN else batch.decode(data), os.path.basename(path))
+        ifmap = batch.ifmap_for(m, target, {})
+        r = migrate.run(m, target, ifmap, {})
+        return m, r, migrate.equivalence(m, target, r["files"], ifmap, 2000, vdom=m.get("vdom") or "")["differences"]
+
+    def policies(self, r):
+        root = fgt.parse(r["files"][0]["content"])
+        return {e.get1("name"): e for c in root.children if c.kind == "config" and c.name == "firewall policy"
+                for e in c.edits()}
+
+    def test_route_to_address_group_is_one_route_per_member(self):
+        # FortiOS router static dstaddr takes an address or an address group (allow-routing); the VPN wizard writes a group
+        m, r, diff = self.run_eq("fortigate/extra/lab-enterprise-hq-full.conf", "asa")
+        routes = [(x["dst"], x["interface"]) for x in m["routes"]]
+        self.assertIn(("10.10.10.0/24", "To-BR1"), routes)
+        self.assertIn(("10.10.20.0/24", "To-BR1"), routes)
+        self.assertTrue(any("blackhole" in x["reason"] for x in m["ledger"] if x["kind"] == "route"))   # route 3 stays a note
+        import ipaddress
+        br1 = [ipaddress.ip_network(n) for n in ("10.10.10.0/24", "10.10.20.0/24")]
+        self.assertFalse([x for x in diff if ":" not in x["flow"]["dst"]
+                          and any(ipaddress.ip_address(x["flow"]["dst"]) in n for n in br1)])
+
+    def test_policy_family(self):
+        # a policy matches only the families it names addresses for: 'all' in srcaddr/dstaddr is IPv4 (6.4.0)
+        r = {x["id"]: x for x in load("fgt72-small.conf")["rules"]}
+        self.assertEqual((r["6"].get("family"), r["9"].get("family"), r["20"].get("family")), (4, 4, 6))
+        self.assertNotIn("family", {x["id"]: x for x in load(V6)["rules"]}["1"])      # both families: no key
+        rule = lambda fam: model.rule(1, src_if=["in"], dst_if=["out"], action="accept", family=fam)
+        for fam, want4, want6 in ((6, None, ["all"]), (4, ["all"], None), (None, ["all"], None)):
+            m = mk(vendor="asa", interfaces=[model.iface("in"), model.iface("out")], rules=[rule(fam)])
+            out = F.write(m, {"ifmap": {"in": {"port": "port1"}, "out": {"port": "wan1"}}})
+            p = closed_world(self, out["files"][0]["content"], ["port1", "wan1"])["firewall policy"][0]
+            self.assertEqual((p.get("srcaddr"), p.get("srcaddr6"), p.get("dstaddr6")), (want4, want6, want6), fam)
+
+    def test_real_address_vips_only_for_asa_sources(self):
+        # PAN-OS (and Sophos) rules match the pre-NAT address: adding the VIP of a NAT to the real address widened
+        m, r, diff = self.run_eq("paloalto/extra/batfish-security-rules-original-flow.txt", "fortigate")
+        self.assertEqual(diff, [])
+        self.assertNotIn("TRANSLATE_2_TO_1", self.policies(r)["PERMIT_DST_1_id1"].get("dstaddr"))
+        self.assertEqual(self.run_eq("sophos/sfos-synthetic-full.xml", "fortigate")[2], [])
+
+    def test_vip_stand_in_is_not_written_as_an_address(self):
+        # rule 3 names port-forward VIP HQ-Web-VIP-8080 with service ALL: a FortiGate policy matches only what the VIP
+        # translates, so the reader's stand-in address (the extip) must not be added (it opened the extip on every port)
+        m, r, diff = self.run_eq("fortigate/extra/lab-enterprise-hq-full.conf", "fortigate")
+        dsts = [p.get("dstaddr") for p in self.policies(r).values() if "HQ-Web-VIP-8080" in (p.get("dstaddr") or [])]
+        self.assertEqual(dsts, [["HQ-Web-VIP-8080"]])
+        self.assertNotIn("HQ-Web-VIP-8080_2", r["files"][0]["content"])
+        self.assertEqual(diff, [])
+        # a port-changing forward: the policy names the mapped port (HTTP for 8080 -> 80) and keeps its VIP
+        m = load("fgt72-small.conf")
+        vip = next(n for n in m["nat"] if n["kind"] == "dnat" and n.get("orig_port"))
+        m["nat"] = [dict(vip, orig_port="8080", trans_port="80")]
+        m["rules"] = [model.rule(1, src_if=[vip["in_if"]], dst_if=["any"], dst=[vip["orig_dst"]], services=["HTTP"],
+                                 action="accept", family=4)]
+        m["services"].append(model.svc("HTTP", "tcp", [[80, 80]]))
+        ports = sorted({i["name"] for i in m["interfaces"]})
+        out = F.write(m, {"ifmap": {p: {"port": p} for p in ports}})
+        p = closed_world(self, out["files"][0]["content"], ports)["firewall policy"][0]
+        self.assertEqual(p.get("dstaddr"), [vip["orig_dst"]])
+
+    def test_zone_member_reason_names_the_zone_rule(self):
+        # port2/port3 mapped into target zone internal-zone: the reason must not send the engineer to the port map
+        import migrate, batch
+        m = load("fgt72-small.conf")
+        ifmap, zof = batch.ifmap_for(m, "fortigate", {}), migrate._zones_of(m)
+        for k, row in ifmap.items():
+            if row.get("port") and zof.get(k):
+                row["zone"] = zof[k]
+        r = migrate.run(m, "fortigate", ifmap, {})
+        row = next(x for x in r["ledger"] if x["kind"] == "rule" and x["name"] == "1")
+        self.assertIn("(FortiOS refuses a zone member in a policy)", row["reason"])
+        self.assertNotIn("not mapped", row["reason"])
+
+    def test_failed_dnat_with_any_destination_keeps_dst_any_rules(self):
+        m, r, diff = self.run_eq("paloalto/panos-batfish-destination-nat-brace.txt", "fortigate")
+        self.assertEqual(self.policies(r)["PERMIT_ALL_id1"].get("dstaddr"), ["all"])
+        self.assertTrue(any("NAT DEST_NAT_NAME1 not written" in x["msg"] for x in r["notes"]))
+        self.assertEqual(diff, [])
 
 
 if __name__ == "__main__":

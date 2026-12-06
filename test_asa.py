@@ -551,11 +551,12 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(r["OUTSIDE_IN:3"]["dst_if"], ["inside"])
         self.assertTrue(r["OUTSIDE_IN:3"]["guessed"])
         self.assertEqual(r["OUTSIDE_IN:5"]["dst_if"], ["inside", "dmz", "outside"])      # two nets + IPv6 via ::/0
-        self.assertEqual(r["OUTSIDE_IN:6"]["dst_if"], ["inside", "users", "dmz"])         # any: mode A, no mgmt/spare/self/same level
+        # any: mode A, no mgmt/spare/same level; outside itself too: the config permits intra-interface (hairpin)
+        self.assertEqual(r["OUTSIDE_IN:6"]["dst_if"], ["outside", "inside", "users", "dmz"])
         self.assertEqual(r["OUTSIDE_IN:21"]["dst_if"], ["inside"])                       # static route
         self.assertEqual(r["INSIDE_IN:2"]["dst_if"], ["inside"])                         # intra-interface permitted
         self.assertEqual(r["INSIDE_IN:4"]["dst_if"], ["outside"])                        # default route
-        self.assertEqual(r["OUTSIDE_IN:16"]["dst_if"], ["inside", "users", "dmz"])       # FQDN: all but source
+        self.assertEqual(r["OUTSIDE_IN:16"]["dst_if"], ["outside", "inside", "users", "dmz"])   # FQDN: as any
         self.assertTrue(any("OUTSIDE_IN:16" in x and "FQDN" in x for x in msgs(self.m)))
 
     def test_order_and_out_acl(self):
@@ -584,7 +585,14 @@ class Synthetic(unittest.TestCase):
         self.assertEqual((n["LAN-nat"]["kind"], n["LAN-nat"]["trans_src"]), ("snat", "interface"))
         self.assertEqual(n["USERS-nat"]["trans_src"], "POOL")
         self.assertEqual(a["POOL"]["pool"], "overload")                            # pat-pool wins over dynamic use
-        self.assertEqual(self.r["OUTSIDE_IN:3"]["dst"], ["h_10.1.1.10", "WEB-PUB"])   # port forward's public address
+        # a port forward untranslates only its port: the public address gets a copy of the rule limited to it (real
+        # port 80, as ASA/FortiGate rules match), right after the rule; never the rule's other services
+        self.assertEqual(self.r["OUTSIDE_IN:3"]["dst"], ["h_10.1.1.10"])
+        ids = [x["id"] for x in self.m["rules"]]
+        pf = self.m["rules"][ids.index("OUTSIDE_IN:3") + 1]
+        self.assertEqual((pf["id"], pf["dst"], pf["src_if"]), ("OUTSIDE_IN:3+WEB-PUB", ["WEB-PUB"], ["outside"]))
+        self.assertEqual([(s["proto"], s["dst"]) for s in self.m["services"] if s["name"] in pf["services"]],
+                         [("tcp", [[80, 80]])])
         self.assertEqual(a[n["DMZ-NET-nat"]["orig_dst"]]["value"], "198.51.100.0/24")
         self.assertEqual(a[n["RNG-nat"]["orig_dst"]]["value"], "198.51.100.50-198.51.100.60")
         self.assertTrue(any("V6" in x and "IPv6" in x for x in msgs(self.m)))
@@ -816,10 +824,12 @@ class Writer(unittest.TestCase):
         self.note("twice NAT scoped by source and destination")
 
     def test_vip_swap_to_real(self):
-        # FortiGate policies match the REAL port: HTTP (80) does not reach the 80->8080 forward, DNS reaches 53->53
-        self.has("access-list outside_access_in extended permit tcp any4 object SRV eq 53")
-        self.has("access-list outside_access_in extended permit udp any4 object SRV eq 53")
-        self.assertNotRegex(self.t, r"access-list .*(eq 8080|SRV-PUB)")
+        # FortiGate policies match the REAL port: HTTP (80) does not reach the 80->8080 forward, DNS reaches 53->53;
+        # inactive: an ACE on the real address also passes traffic sent straight to it (FortiGate matches the VIP)
+        self.has("access-list outside_access_in extended permit tcp any4 object SRV eq 53 inactive")
+        self.has("access-list outside_access_in extended permit udp any4 object SRV eq 53 inactive")
+        self.note("Rule 2", "sent straight to", "INACTIVE", "Enable it if that is acceptable")
+        self.assertNotRegex(self.t, r"access-list \S+ extended .*(eq 8080|SRV-PUB)")     # remarks may name it
         self.note("2: SRV-PUB -> SRV")
         self.note("Rule 2", "port forward", "not written")                    # VIP + NAT: no useless twice NAT
         self.assertNotIn("nat (outside,dmz)", self.t)
@@ -863,19 +873,21 @@ class Writer(unittest.TestCase):
         self.note("Rule 12", "cannot be written", "INACTIVE")
         self.note("Rule 13", "cannot be written", "INACTIVE")
         self.assertEqual(self.out["stats"]["rules_left_out"], 1)
-        self.assertEqual(self.out["stats"]["rules_disabled"], 7)                 # 3 4 8 10 11 12 13
+        self.assertEqual(self.out["stats"]["rules_disabled"], 9)                 # 2 3 4 8 9 10 11 12 13
 
     def test_cycle_flattened(self):
         self.assertIn("object-group network CYC1", self.t)
-        self.has("access-list inside_access_in extended permit object ALL_TCP any4 object-group CYC1")
+        # CYC1 (SRV on dmz, LAN0 on port1) never routes out wan1: on the source rule 9 matched nothing
+        self.has("access-list inside_access_in extended permit object ALL_TCP any4 object-group CYC1 inactive")
 
     def test_disabled_and_same_security(self):
         self.has("access-list inside_access_in extended permit ip any4 any4 inactive")
-        self.has("same-security-traffic permit inter-interface")           # rule 4: inside -> inside2 (both 100)
-        self.assertNotIn("intra-interface", self.t)                         # rule 7 (port1 -> port1) is disabled
+        self.assertNotIn("same-security-traffic", self.t)   # rule 4 (inside -> inside2) is inactive (schedule), 7 off
 
     def test_dst_if_lost_note(self):
-        self.note("limited to destination interfaces")
+        """An accept whose ACE reaches beyond its destination interfaces is written inactive (Error), never partial."""
+        self.note("Rule 9", "INACTIVE", "cannot limit it to destination interface(s) wan1", "to dmz")
+        self.assertEqual(rows(self.out)[("rule", "9")]["status"], "disabled")
 
     def test_nat_written(self):
         t = self.t
@@ -933,8 +945,12 @@ class Writer(unittest.TestCase):
                  "Port2": {"port": "GigabitEthernet0/0", "nameif": "outside", "level": 0}}
         out = asa.write(m, {"ifmap": ifmap})
         t = out["files"][0]["content"]
-        self.assertEqual(t.count("extended permit ip any4 any4\n"), 2)          # r1: WAN has no default route here
-        self.assertEqual(len(re.findall(r"extended permit ip any4 object-group ark_net_\d+\n", t)), 2)   # r2: LAN nets
+        self.assertNotIn("extended permit ip any4 any4\n", t)
+        g = re.findall(r"extended permit ip any4 object-group (ark_net_\d+)\n", t)      # r1, r1, r2, r2
+        self.assertEqual(len(g), 4)
+        wan = re.search(rf"object-group network {g[0]}\n((?: .*\n)+)", t)[1]   # r1: WAN has no default route here,
+        self.assertIn("n_128.0.0.0_1", wan)                                     # so: all the LAN does not route
+        self.assertNotRegex(wan, r"n_10\.0\.[03]\.0_24")
         self.assertIn("extended permit ip any4 any4 inactive\n", t)          # r3 (to LOCAL): F5, inactive
         self.assertIn("same-security-traffic permit inter-interface", t)
         self.assertIn("same-security-traffic permit intra-interface", t)
@@ -1107,12 +1123,14 @@ class ReviewFixes(unittest.TestCase):
             self.clean(notes)
             return [l.split(" extended ")[1] for l in t.splitlines() if l.startswith("access-list outside_access_in "
                                                                                      "extended permit")], notes
-        acl, _ = run("fortigate", [ANY])
-        self.assertEqual(acl, ["permit tcp any4 object ws eq 80", "permit tcp any4 object ws2 eq 22"])
+        acl, _ = run("fortigate", [ANY])                     # inactive: the ACE also passes traffic sent to ws directly
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80 inactive", "permit tcp any4 object ws2 eq 22 inactive"])
         acl, _ = run("fortigate", ["HTTP"])                  # FortiGate: the policy service is the real port
-        self.assertEqual(acl, ["permit tcp any4 object ws eq 80"])
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80 inactive"])
         acl, _ = run("sophos", ["ALT"])                      # Sophos: the rule names the public service
-        self.assertEqual(acl, ["permit tcp any4 object ws eq 80"])
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80 inactive"])
+        acl, _ = run("huawei", [ANY])                        # Huawei rules already match the inside address: active
+        self.assertEqual(acl, ["permit tcp any4 object ws eq 80", "permit tcp any4 object ws2 eq 22"])
         acl, notes = run("sophos", ["HTTP"])
         self.assertEqual(acl, [])
         self.assertTrue(any("Rule 6" in n["msg"] and "let nothing through" in n["msg"] for n in notes))
@@ -1336,7 +1354,7 @@ class AsaStage(unittest.TestCase):
         want = {(k, str(model.key_of(k, o))) for lst, k in model.LISTS.items() for o in m[lst]}
         self.assertEqual(want - set(led), set())
         for key, st in ((("rule", "6"), "manual"), (("rule", "3"), "disabled"), (("rule", "1"), "changed"),
-                        (("rule", "5"), "partial"), (("rule", "2"), "changed"), (("address", "GEO-CN"), "unsupported"),
+                        (("rule", "5"), "partial"), (("rule", "2"), "disabled"), (("address", "GEO-CN"), "unsupported"),
                         (("interface", "ssl.root"), "skipped"), (("nat", "off"), "skipped"),
                         (("nat", "vip-range"), "unsupported"), (("nat", "snat-if"), "converted"),
                         (("route", "10.60.0.0/16 via 10.0.0.253 on port1"), "skipped"), (("vpn", "to-branch"), "manual"),
@@ -1358,7 +1376,7 @@ class AsaStage(unittest.TestCase):
         for x in lines:
             if " remark " in x:
                 self.assertLessEqual(len(x.split(" remark ", 1)[1]), 100, x)
-        self.assertEqual(out["stats"]["rules_disabled"], 7)
+        self.assertEqual(out["stats"]["rules_disabled"], 9)                    # + rule 9 (never routed to wan1), 2 (VIP)
 
     def test_marks_and_header_counts(self):
         import migrate
@@ -1698,9 +1716,10 @@ class ReviewRound2(unittest.TestCase):
         self.assertEqual(self.led[("rule", "1")]["status"], "changed")
 
     def test_widened_permit_before_a_deny_is_written_inactive(self):
-        m = model.empty("fortigate", hostname="E8")                       # no default route: wan1 cannot be narrowed
+        m = model.empty("fortigate", hostname="E8")                       # policy routes: wan1 cannot be narrowed
         m["interfaces"] = [model.iface("lan", ip="10.1.0.1/16", role="lan"), model.iface("wan1", mode="dhcp", role="wan"),
                            model.iface("dmz", ip="172.16.0.1/24", role="dmz")]
+        m["notes"] = [{"level": "warn", "area": "route", "msg": "2 policy routes were not converted."}]
         m["services"] = [model.svc("SMB", "tcp", [[445, 445]])]
         m["rules"] = [model.rule("1", src_if=["lan"], dst_if=["wan1"], action="accept"),
                       model.rule("2", src_if=["lan"], dst_if=["dmz"], services=["SMB"], action="deny")]
@@ -1709,14 +1728,23 @@ class ReviewRound2(unittest.TestCase):
         lines = out["files"][0]["content"].splitlines()
         i = lines.index("access-list inside_access_in extended permit ip any4 any4 inactive")
         self.assertRegex(lines[i - 1], r"remark Ark: it would shadow later deny rule\(s\) 2: .*\[rule 1\]$")
-        self.assertIn("access-list inside_access_in extended deny object SMB any4 object n_172.16.0.0_24", lines)
+        self.assertIn("access-list inside_access_in extended deny object SMB any4 any4", lines)   # blocks more: safe
+        self.assertEqual(rows(out)[("rule", "2")]["status"], "partial")
         self.assertEqual(rows(out)[("rule", "1")]["status"], "disabled")
         self.assertTrue(any(n["level"] == "error" and "Rule 1" in n["msg"] and "shadow" in n["msg"] for n in out["notes"]))
-        m["services"].append(model.svc("HTTPS", "tcp", [[443, 443]]))          # disjoint from the deny: stays active
-        m["rules"][0]["services"] = ["HTTPS"]
+        m["services"].append(model.svc("HTTPS", "tcp", [[443, 443]]))          # disjoint from the deny: the source's
+        m["rules"][0]["services"] = ["HTTPS"]                                   # implicit deny still covers lan->dmz
         out = asa.write(m, {"ifmap": ifmap})
-        self.assertIn("access-list inside_access_in extended permit object HTTPS any4 any4\n", out["files"][0]["content"])
-        self.assertEqual(rows(out)[("rule", "1")]["status"], "partial")
+        self.assertIn("access-list inside_access_in extended permit object HTTPS any4 any4 inactive\n",
+                      out["files"][0]["content"])
+        self.assertEqual(rows(out)[("rule", "1")]["status"], "disabled")
+        self.assertRegex(rows(out)[("rule", "1")]["reason"], r"would also permit that traffic to dmz, which the source")
+        m["notes"] = []                       # the static table is all: wan1 = every network not routed elsewhere
+        out = asa.write(m, {"ifmap": ifmap})
+        t = out["files"][0]["content"]
+        g = re.search(r"access-list inside_access_in extended permit object HTTPS any4 object-group (ark_net_\d+)\n", t)[1]
+        self.assertNotRegex(re.search(rf"object-group network {g}\n((?: .*\n)+)", t)[1], r"n_10\.1\.0\.0|n_172\.16\.0\.0")
+        self.assertEqual(rows(out)[("rule", "1")]["status"], "changed")
 
     def test_crypto_acl_keeps_the_phase2_pairs_pfs_and_lifetime(self):
         acl = re.findall(r"(?m)^access-list vpn-a_cryptomap .*$", self.t)
@@ -2226,6 +2254,157 @@ class Ipv6Routing(unittest.TestCase):
                 self.assertIn("2001:db8:10::80", blob)
                 for k in SECRETS:
                     self.assertNotIn(k, blob)
+
+
+def sweep(rel, tgt="asa"):
+    """Public fixture -> (source model, run, output text, ledger by (kind, name)) with the suggested map, as
+    tools/eq_sweep.py does."""
+    import migrate, batch
+    data = open(os.path.join(HERE, "fixtures", rel), "rb").read()
+    v = migrate.detect(data)
+    m = migrate.read(v, data if v in migrate.BYTES_IN else batch.decode(data), os.path.basename(rel))
+    out = migrate.run(m, tgt, batch.ifmap_for(m, tgt, {}), {})
+    return m, out, out["files"][0]["content"], {(r["kind"], r["name"]): r for r in out["ledger"]}
+
+
+def group_nets(t, line_re):
+    """Networks of the object-group an ACE (regex with one group: its name) names, via the written objects."""
+    import ipaddress
+    g = re.search(line_re, t)[1]
+    body = re.search(rf"object-group network {re.escape(g)}\n((?: .*\n)+)", t)[1]
+    out = []
+    for o in re.findall(r"network-object object (\S+)", body):
+        b = re.search(rf"object network {re.escape(o)}\n (subnet|host) (\S+)(?: (\S+))?", t)
+        out.append(ipaddress.ip_network(b[2] if b[1] == "host" else f"{b[2]}/{b[3]}" if b[3] else b[2]))
+    return out
+
+
+class EquivalenceRound(unittest.TestCase):
+    """Sweep differences (tools/eq_sweep.py --one ... asa) traced to the ASA module: ground truth is the device."""
+
+    def test_reader_mode_a_keeps_the_ingress_with_intra_interface(self):
+        """08-cisco-asa-format.md: with 'same-security-traffic permit intra-interface' the ingress ACL also passes
+        hairpin traffic, so 'any' fans out to the ingress interface too."""
+        m = asa.read(fix("asa98-dc-synthetic.cfg"))
+        self.assertEqual(m["same_security"], ["inter-interface"])            # for the simulator
+        s = asa.read(SYN)
+        self.assertEqual(s["same_security"], ["intra-interface"])
+        self.assertIn("outside", by_id(s)["OUTSIDE_IN:6"]["dst_if"])
+
+    def test_writer_hairpin_for_destination_any(self):
+        """A PAN-OS from-any/to-any rule matches U-turn traffic (model dst_if any = every interface, the ingress
+        too): the ASA needs intra-interface. An ASA source's global rules (read as any) keep the box's setting."""
+        _, _, t, _ = sweep("paloalto/extra/batfish-nat-service.txt")
+        self.assertIn("same-security-traffic permit intra-interface\n", t)
+        _, _, t, _ = sweep("asa/asa98-dc-synthetic.cfg")
+        self.assertNotIn("intra-interface", t)
+
+    def test_inactive_rules_open_no_same_security(self):
+        """sonicos7 doc rule 2 (LAN->LAN) is written inactive for its schedule: no intra-interface for it, so
+        outside->outside to the port forward's server is not hairpinned (the SonicWall denies WAN->WAN)."""
+        _, _, t, led = sweep("sonicwall/sonicos7-cli-doc-examples.txt")
+        self.assertNotIn("same-security-traffic", t)
+        self.assertNotIn("limited to destination interfaces", led[("rule", "1")]["reason"])
+
+    def test_destination_limit_on_named_networks_is_written_as_routed_networks(self):
+        """bf-firewall_vi_policy rule 2: any -> zone1 (port2, port3), dst addr2 10.0.0.0/16. On the FortiGate only
+        the parts routed to port2/port3 match; the ACE names exactly those, not all of addr2 (any egress)."""
+        _, _, t, led = sweep("fortigate/extra/bf-firewall_vi_policy.conf")
+        self.assertIn("access-list inside2_access_in extended permit ip any4 object n_10.0.2.0_23\n", t)
+        self.assertNotRegex(t, r"permit ip any4 object addr2\b")
+        self.assertEqual(led[("rule", "2")]["status"], "changed")
+
+    def test_wan_without_default_route_is_everything_not_routed_elsewhere(self):
+        """usg6000v1 tr_to_un (trust -> untrust, dst any) with no default route: written as every network not routed
+        to the other interfaces, so trust -> dmz (10.0.3.0/24 etc.) is no longer opened (default deny on the USG)."""
+        m, _, t, led = sweep("huawei/usg6000v1-zones-policy-lab.cfg")
+        nets = group_nets(t, r"access-list inside_access_in extended permit ip object-group ark_net_\d+ "
+                             r"object-group (ark_net_\d+)\n")
+        import ipaddress
+        inside = [ipaddress.ip_interface(i["ip"]).network for i in m["interfaces"] if i.get("ip")
+                  and i["name"] != "GigabitEthernet1/0/0"]
+        self.assertTrue(inside)
+        self.assertFalse([n for n in nets for x in inside if n.overlaps(x)], inside)
+        self.assertTrue(any(ipaddress.ip_address("203.0.113.7") in n for n in nets))
+        self.assertEqual(led[("rule", "2")]["status"], "changed")
+
+    def test_sophos_info_note_is_not_dynamic_routing(self):
+        """sfos-ipv6-synthetic rule 3 LAN6_out_any (LAN -> WAN, Any IPv6): the Sophos 'export holds no dynamic routing'
+        info note no longer blocks narrowing, so LAN -> DMZ IPv6 (2001:db8:20::/64) is not opened."""
+        import ipaddress
+        _, _, t, led = sweep("sophos/sfos-ipv6-synthetic.xml")
+        nets = group_nets(t, r"access-list inside_access_in extended permit ip any6 object-group (ark_net_\d+)\n")
+        self.assertFalse(any(ipaddress.ip_address("2001:db8:20::80") in n for n in nets))
+        self.assertTrue(any(ipaddress.ip_address("2001:4860::8888") in n for n in nets))
+        self.assertEqual(led[("rule", "3")]["status"], "changed")
+
+    def test_accept_beyond_its_destination_interfaces_is_inactive_with_an_error(self):
+        """The source's implicit deny counts like a later deny: an accept that cannot be narrowed (FQDN destination,
+        here fgt72-small rule 4 plc-updates) is written inactive with an Error and a 'disabled' row, never partial."""
+        _, out, t, led = sweep("fortigate/fgt72-small.conf")
+        self.assertEqual(led[("rule", "4")]["status"], "disabled")
+        self.assertIn("which the source denied", led[("rule", "4")]["reason"])
+        self.assertRegex(t, r"(?m)^! Error: rule 4: an ASA ACL cannot limit it to destination interface")
+        self.assertFalse([r for r in out["ledger"] if r["kind"] == "rule" and r["status"] == "partial" and
+                          "limited to destination interfaces" in r["reason"]])
+
+    def test_bgp_learning_by_the_wan_only_still_narrows(self):
+        """MP-BGP neighbors on the WAN only (sonicos7 ipv6-routing): 'v6 out' (LAN -> WAN) is every IPv6 network
+        not routed elsewhere; OSPFv2 on X0 does not stop IPv6 narrowing. lab-htl (BGP on port1/port5): an inter-VLAN
+        rule is narrowed with the learned-route caveat in its ledger row."""
+        import ipaddress
+        _, _, t, led = sweep("sonicwall/ark-synthetic-sonicos7-ipv6-routing.txt")
+        nets = group_nets(t, r"access-list inside_access_in extended permit ip object v6_LAN object-group (ark_net_\d+)\n")
+        self.assertTrue(any(ipaddress.ip_address("2001:db9::1") in n for n in nets))      # (a v6 /32 object)
+        self.assertFalse(any(ipaddress.ip_address("2001:db8:10::5") in n for n in nets))   # X0's own network
+        _, _, t, led = sweep("fortigate/extra/lab-htl-fav1.conf")
+        self.assertEqual(led[("rule", "21")]["status"], "changed")
+        self.assertIn("BGP/OSPF also learn routes by port1, port5", led[("rule", "21")]["reason"])
+        self.assertNotRegex(t, r"(?m)^access-list \S+ extended permit ip any4 any4$")      # rule 100 no longer
+
+    def test_ipv6_slash_32_literal_is_a_subnet(self):
+        m = model.empty("fortigate", hostname="V6")
+        m["interfaces"] = [model.iface("lan", ip6="2001:db8:10::1/64", role="lan"),
+                           model.iface("wan", ip6="2001:db8:ffff::2/64", role="wan")]
+        m["routes"] = [model.route("::/0", "2001:db8:ffff::1", "wan")]
+        m["addresses"] = [model.addr("v6net", "subnet", "2001:db8:10::/64")]
+        m["rules"] = [model.rule("1", src_if=["lan"], dst_if=["wan"], src=["v6net"], action="accept")]
+        t = asa.write(m, {"ifmap": {"lan": {"port": "Gi0/1", "nameif": "inside", "level": 100},
+                                    "wan": {"port": "Gi0/0", "nameif": "outside", "level": 0}}})["files"][0]["content"]
+        self.assertIn(" subnet 2001:db9::/32\n", t)
+        self.assertNotIn("host 2001:db9::", t)
+
+    def test_eui64_connected_network_is_in_the_routing_view(self):
+        """'ipv6 address X/64 eui-64': the ASA routes that /64 as connected (the address comes from the MAC)."""
+        m = asa.read(fix("asa95-stig-fw.cfg"))
+        i = {x["name"]: x for x in m["interfaces"]}
+        self.assertEqual((i["INSIDE"]["ip6"], i["INSIDE"]["net6"]), ("", "2001:c5fc:ffff:a5a0::/64"))
+        self.assertIn({"dst": "2001:c5fc:ffff:a5a0::/64", "gateway": "", "interface": "INSIDE", "source": "connected"},
+                      asa.connected_routes(m))
+
+    def test_port_forward_ace_only_where_the_nat_untranslates(self):
+        """sonicos7 rule 1 'Web in' (WAN = X1 + X3): the NAT translates on X1 only, so the ACE on the real server is
+        written on outside only; on outside2 it could pass nothing but traffic sent straight to the real address."""
+        _, _, t, led = sweep("sonicwall/ark-synthetic-sonicos7.exp")
+        self.assertRegex(t, r"access-list outside_access_in extended permit tcp any4 object Web_Server_Private eq 80")
+        self.assertNotRegex(t, r"access-list outside2_access_in .*Web_Server_Private")
+
+    def test_real_address_exposure_is_an_error(self):
+        """ASA 8.3+ ACLs match the real address after NAT (08-cisco-asa-format.md:259), so a FortiGate VIP rule's ACE
+        also admits traffic sent straight to the server: written inactive, with an Error mark and a 'disabled' row."""
+        _, _, t, led = sweep("fortigate/fgt74-vigil-demo.conf")
+        self.assertRegex(t, r"(?m)^! Error: rule 1: destination web-vip \(a NAT public address\) is written as the real "
+                            r"address 10\.20\.30\.10 .* sent straight to 10\.20\.30\.10, which the source rule did not")
+        self.assertRegex(t, r"(?m)^access-list outside_access_in extended permit .* object h_10\.20\.30\.10 log inactive$")
+        self.assertEqual(led[("rule", "1")]["status"], "disabled")
+
+    def test_forward_no_rule_allowed_is_an_error(self):
+        """sfos-synthetic-full: 'DNAT web' forwards #Port2:443, but rule 2 names the real web-srv, not the public
+        address (Sophos rules match the pre-NAT destination): on the ASA rule 2's ACE would pass the forward."""
+        _, out, t, led = sweep("sophos/sfos-synthetic-full.xml")
+        self.assertRegex(t, r"(?m)^! Error: nat DNAT web: no source rule allowed traffic to its public address")
+        self.assertEqual(led[("nat", "DNAT web")]["status"], "partial")
+        self.assertTrue(any(n["level"] == "error" and "DNAT web" in n["msg"] for n in out["notes"]))
 
 
 def flatten_vals(m, name):

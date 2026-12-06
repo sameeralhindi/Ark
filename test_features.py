@@ -4,7 +4,7 @@ import base64, copy, csv, datetime, glob, http.client, io, json, os, sys, thread
 from http.server import ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import analyze, migrate, model, names, support
+import analyze, batch, migrate, model, names, report, support
 
 FIX = lambda *p: os.path.join(HERE, "fixtures", *p)
 
@@ -1059,8 +1059,10 @@ class Endpoints(unittest.TestCase):
         self.assertEqual((q["label"], q["target"]), ("sampled, not exhaustive", "paloalto"))
         self.assertGreater(q["checked"], 20)
         for d in q["differences"]:
-            self.assertEqual(set(d), {"flow", "before", "after"})
+            self.assertEqual(set(d), {"flow", "before", "after", "cause"})
             self.assertNotEqual(d["before"]["action"] == "accept", d["after"]["action"] == "accept")
+            self.assertIn(d["cause"]["kind"], ("", "shared", "ledger"))                 # the run's ledger was passed
+        self.assertEqual(sum(q["causes"].values()), len(q["differences"]))
         rep = self.ok("GET", "/api/download/report.html?kind=post").decode()
         for t in ("Equivalence check", "sampled, not exhaustive", "Capacity of the new box", "test limit"):
             self.assertIn(t, rep)
@@ -1076,6 +1078,7 @@ class Endpoints(unittest.TestCase):
         q = json.loads(self.ok("POST", "/api/equivalence", {}))
         self.assertGreater(q["checked"], 0)
         self.assertEqual(q["target"], "fortigate")
+        self.assertEqual(sum(q["causes"].values()), len(q["differences"]))
 
     def test_bulk_rename(self):
         """/api/rename (preview, apply) and /api/rename/undo; applied names reach the conversion and survive an ASA re-read."""
@@ -1222,7 +1225,7 @@ class ReviewRound(unittest.TestCase):
         m, ifm, out = self.conv(self.V6, "asa")
         s = out["files"][0]["content"]
         self.assertIn("nat (inside,outside) after-auto source dynamic LAN4 interface\n", s)      # IPv4 part of rule 1
-        self.assertIn("IPv4 part only", self.led(out, "rule", "1")["reason"])
+        self.assertEqual(self.led(out, "rule", "1")["status"], "disabled")   # supersedes the NAT 'partial' row
         self.assertIn("deny ip object web6 object updates6 inactive", s)                          # FQDN is fqdn v4
         r4 = self.led(out, "rule", "4")
         self.assertEqual(r4["status"], "disabled")
@@ -1290,17 +1293,85 @@ class ReviewRound(unittest.TestCase):
         m, ifm, out = self.conv(self.V6, "asa")                                 # interfaces written shut down (default)
         self.assertIn("\n shutdown\n", out["files"][0]["content"])
         q = migrate.equivalence(m, "asa", out["files"], ifm, 2000)
-        self.assertEqual(q["differences"], [])
+        # rule 1 is written inactive (an ASA ACL cannot keep its wan1-only limit): expected, ledger 'disabled'
+        self.assertEqual({(x["before"]["rule"], x["after"]["rule"]) for x in q["differences"]},
+                         {("lan-out-dual", "(implicit deny)")})
         self.assertTrue(any("taken as up" in x for x in q["skipped"]))
         import simulate                                                          # a /64 narrowed inside: still seen
         a = model.empty("fortigate")
-        a["interfaces"] = [model.iface("p1", ip="10.0.0.1/24"), model.iface("p2", ip="10.1.0.1/24")]
+        # n6 connected on p2: a destination the source has no route for is not checked (simulate.py)
+        a["interfaces"] = [model.iface("p1", ip="10.0.0.1/24"), model.iface("p2", ip="10.1.0.1/24", ip6="2001:db8::1/64")]
         a["addresses"] = [model.addr("n6", "subnet", "2001:db8::/64")]
         a["rules"] = [model.rule(1, src_if=["p1"], dst_if=["p2"], dst=["n6"], action="accept")]
         b = copy.deepcopy(a)
         b["addresses"] = [model.addr("n6", "subnet", "2001:db8::/64"), model.addr("hole", "subnet", "2001:db8:0:0:7000::/66")]
         b["rules"].insert(0, model.rule(0, src_if=["p1"], dst_if=["p2"], dst=["hole"], action="deny"))
         self.assertTrue(simulate.equivalence(a, b, 500)["differences"])
+
+
+class EquivalenceCauses(unittest.TestCase):
+    """Each equivalence difference says why it is there (migrate.causes); the suggested map writes on FortiGate."""
+    HQ, SMALL, HW = FIX("fortigate", "fgt72-hq-vdom.conf"), FIX("fortigate", "fgt72-small.conf"), FIX("huawei", "usg6650-synthetic-full.cfg")
+
+    def read(self, path, vdom=""):
+        data = raw(path)
+        v = migrate.detect(data)
+        return migrate.read(v, data if v in migrate.BYTES_IN else data.decode("utf-8"), os.path.basename(path),
+                            {"vdom": vdom} if vdom else None)
+
+    def test_shared_zone(self):
+        """Two OFFICE VLANs mapped into one PAN-OS zone: guest traffic now matches the LAN's internet rule."""
+        m = self.read(self.HQ, "OFFICE")
+        R = lambda p, z: {"port": p, "zone": z, "level": None, "nameif": ""}
+        ifmap = {"wan1": R("ethernet1/1", "untrust"), "LAG-CORE": R("ethernet1/2", "core"), "VL10-DATA": R("ethernet1/2.10", "LAN"),
+                 "VL50-GUEST": R("ethernet1/2.50", "LAN"), "VL100-SRV": R("ethernet1/2.100", "SRV")}
+        r = migrate.run(m, "paloalto", ifmap, {})
+        q = migrate.equivalence(m, "paloalto", r["files"], ifmap, 2000, ledger=r["ledger"])
+        d = [x for x in q["differences"] if x["cause"]["kind"] == "shared"]
+        self.assertTrue(d)
+        self.assertEqual((d[0]["flow"]["src_if"], d[0]["after"]["action"]), ("VL50-GUEST", "accept"))
+        self.assertIn("VL50-GUEST and VL10-DATA share zone LAN on the target", d[0]["cause"]["text"])
+        self.assertEqual(q["causes"]["shared"], len(d))
+        self.assertEqual(sum(q["causes"].values()), len(q["differences"]))
+
+    def test_ledger_and_unexplained(self):
+        """A rule Ark writes disabled (plc-updates: FQDN destination, no Huawei domain-set) is 'ledger'; without the ledger
+        the same difference has no known cause, listed first. Each interface in its own zone: nothing shared."""
+        m = self.read(self.SMALL)
+        ifmap = {k: dict(v, zone=k) for k, v in batch.ifmap_for(m, "huawei", {}).items()}
+        r = migrate.run(m, "huawei", ifmap, {})
+        q = migrate.equivalence(m, "huawei", r["files"], ifmap, 2000, ledger=r["ledger"])
+        d = [x for x in q["differences"] if x["before"]["rule"] == "plc-updates"]
+        self.assertTrue(d)
+        self.assertEqual(d[0]["cause"]["kind"], "ledger")
+        self.assertTrue(d[0]["cause"]["text"].startswith("plc-updates: disabled: "), d[0]["cause"]["text"])
+        kinds = [x["cause"]["kind"] for x in q["differences"]]
+        self.assertEqual(kinds, sorted(kinds, key=migrate.CAUSE_ORDER.get))                 # unexplained first
+        q = migrate.equivalence(m, "huawei", r["files"], ifmap, 2000)
+        n = q["causes"]
+        self.assertEqual(n, {"": len(q["differences"]), "shared": 0, "ledger": 0})
+        self.assertEqual(q["differences"][0]["cause"], {"kind": "", "text": "No known cause: check this rule by hand."})
+        self.assertEqual(report.cause_text(q), f": {n['']} unexplained, {n['shared']} shared zone, 0 in the ledger")
+        html = report.sections({"kind": "post", "equivalence": q})
+        self.assertIn(f"differences: {n['']} unexplained", html)
+        self.assertIn("<th>Cause</th>", html)
+        self.assertNotIn("Not simulated", html)                                   # was 'Not simulated: NAT is not simulated'
+
+    def test_fortigate_vlan_names_fit(self):
+        """Huawei VLANs to FortiGate: the suggested port is the source name cut to FortiOS's 15 characters, so the VLANs,
+        zones trust/dmz and their rules are written (they were all refused: 'longer than 15 characters')."""
+        m = self.read(self.HW)
+        ifmap = batch.ifmap_for(m, "fortigate", {})
+        self.assertEqual((ifmap["GigabitEthernet1/0/1.10"]["port"], ifmap["GigabitEthernet1/0/1.20"]["port"]),
+                         ("GigabitEthe1.10", "GigabitEthe1.20"))
+        r = migrate.run(m, "fortigate", ifmap, {})
+        led = {(x["kind"], x["name"]): x["status"] for x in r["ledger"]}
+        self.assertNotEqual(led[("interface", "GigabitEthernet1/0/1.10")], "manual")
+        self.assertNotIn(led[("rule", "2")], ("manual", "disabled"))                            # LAN_Out is written
+        q = migrate.equivalence(m, "fortigate", r["files"], ifmap, 2000, ledger=r["ledger"])
+        self.assertFalse([x for x in q["differences"] if x["before"]["rule"] in ("LAN_Out", "Allow_Web")])
+        self.assertEqual(migrate.vlan_port({"name": "VL10-DATA"}, "x1", "fortigate", set()), "VL10-DATA")   # name kept
+        self.assertEqual(migrate.vlan_port({"name": "VL10-DATA", "vlan": 10}, "x1", "paloalto", set()), "x1.10")
 
 
 if __name__ == "__main__":

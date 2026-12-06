@@ -651,6 +651,97 @@ class SweepFindings(unittest.TestCase):
         self.assertTrue(pub(m))                                           # PAN-OS: no rule reaches the forward: said
 
 
+class EquivalenceFixes(unittest.TestCase):
+    """Equivalence sweep 2026-12-06: Huawei matches after the nat server, so the output must never pass what the source
+    denied without an Error mark (fixtures from the sweep lines)."""
+    def run_(self, mod, rel, ifmap=None, edit=None):
+        import simulate
+        with open(os.path.join(HERE, "fixtures", rel), "rb") as fh:
+            data = fh.read()
+        m = mod.read(data if mod.__name__ == "sophos" else data.decode("utf-8", "replace"), rel)
+        if edit:
+            edit(m)
+        ifmap = ifmap or ports_for(m)
+        out = H.write(m, {"ifmap": ifmap})
+        back = H.read(combined(out))
+        d = simulate.equivalence(m, back, 2000, ifmap)["differences"]
+        self.assertFalse([x for x in d if x["after"]["action"] == "accept" and x["before"]["action"] != "accept"], rel)
+        return combined(out), {r["name"]: r for r in out["ledger"] if r["kind"] == "rule"}, back
+
+    def block(self, s, name):
+        return s[s.index(f" rule name {name}\n"):].split(" quit", 1)[0]
+
+    def test_vip_rule_written_disabled(self):
+        import fortigate_ir
+        s, led, _ = self.run_(fortigate_ir, "fortigate/fgt74-vigil-demo.conf")
+        self.assertIn("# Error: Rule 1 (web-servers-https) written DISABLED: destination web-vip (a NAT global address) is "
+                      "written as the inside address 10.20.30.10", s)
+        self.assertIn("  disable", self.block(s, "web-servers-https_id1"))
+        for k in ("1", "2", "4", "5"):                   # the reason survives the profile / zone rows
+            self.assertEqual(led[k]["status"], "disabled")
+            self.assertIn("sent straight to", led[k]["reason"])
+        for rel, k in (("fortigate/fgt72-small.conf", "7"), ("fortigate/extra/lab-enterprise-hq-full.conf", "3")):
+            self.assertIn("sent straight to", self.run_(fortigate_ir, rel)[1][k]["reason"])
+        m = model.empty("asa")                           # ASA ACLs match the real address too: exact, stays on
+        m["interfaces"] = [model.iface("outside", ip="203.0.113.2/24"), model.iface("dmz", ip="10.0.0.1/24")]
+        m["addresses"] = [model.addr("pub", "host", "203.0.113.9"), model.addr("srv", "host", "10.0.0.9")]
+        m["nat"] = [model.nat("fwd", "dnat", in_if="outside", orig_dst="pub", trans_dst="srv")]
+        m["rules"] = [model.rule(1, name="in", src_if=["outside"], dst_if=["dmz"], dst=["pub"], action="accept")]
+        out = H.write(m, {"ifmap": {"outside": {"port": "GigabitEthernet1/0/0"}, "dmz": {"port": "GigabitEthernet1/0/1"}}})
+        self.assertNotIn("  disable", self.block(combined(out), "in_id1"))
+        self.assertEqual({r["name"]: r["status"] for r in out["ledger"] if r["kind"] == "rule"}["1"], "changed")
+
+    def test_public_port_source_keeps_the_global_address(self):
+        import sonicwall
+        s, led, _ = self.run_(sonicwall, "sonicwall/ark-synthetic-sonicos7-decoded.txt")
+        b = self.block(s, "Web_in_id1")                  # 80/443 never passed the 8080 forward there: exact as written
+        self.assertIn("destination-address address-set Web_Server_Public", b)
+        self.assertNotIn("  disable", b)
+
+        def fwd(m):                                      # a rule naming the public port 8080 does take the forward
+            m["services"].append(model.svc("alt8080", "tcp", [[8080, 8080]]))
+            next(r for r in m["rules"] if r["id"] == "1")["services"] = ["alt8080"]
+        s, led, _ = self.run_(sonicwall, "sonicwall/ark-synthetic-sonicos7-decoded.txt", edit=fwd)
+        self.assertIn("destination-address address-set Web_Server_Private", self.block(s, "Web_in_id1"))
+        self.assertEqual(led["1"]["status"], "disabled")
+
+    def test_ipsec_tunnel_side_cut_to_remote_networks(self):
+        import fortigate_ir
+        rel = "fortigate/extra/lab-waf-ipsec-hq.conf"
+        s, led, _ = self.run_(fortigate_ir, rel)
+        self.assertIn("source-address address-set n_10.2.0.0_24", self.block(s, "vpn_Site1-to-Site2_remote__id13"))
+        self.assertIn("destination-address address-set n_10.2.0.0_24", self.block(s, "vpn_Site1-to-Site2_local_0_id12"))
+        self.assertIn("IPsec tunnel Site1-to-Site2 arrives in zone", led["13"]["reason"])
+        for k, v in (("src_if", ["Site1-to-Site2", "port1"]), ("src", ["VIP-DVWA"])):   # mixed side / outside the remote
+            def edit(m, k=k, v=v):
+                next(r for r in m["rules"] if r["id"] == "13")[k] = v
+            s, led, _ = self.run_(fortigate_ir, rel, edit=edit)
+            self.assertIn("  disable", self.block(s, "vpn_Site1-to-Site2_remote__id13"))
+            self.assertEqual(led["13"]["status"], "disabled")
+
+    def test_rule_on_inside_address_only_is_disabled(self):
+        import sophos
+        s, led, _ = self.run_(sophos, "sophos/sfos-synthetic-full.xml")
+        self.assertIn("  disable", self.block(s, "WAN_to_web_id2"))
+        self.assertIn("covers the inside address 172.16.10.10 of nat server", led["2"]["reason"])
+        import fortigate_ir                              # a subnet holding the server: stays on, with an Error mark
+        with open(os.path.join(HERE, "fixtures", "fortigate", "extra", "fwf60d-old-full.conf"), encoding="utf-8") as fh:
+            m = fortigate_ir.read(fh.read(), "fwf60d")
+        out = H.write(m, {"ifmap": ports_for(m)})
+        row = next(r for r in out["ledger"] if r["kind"] == "rule" and r["name"] == "70")
+        self.assertEqual(row["status"], "partial")
+        self.assertNotIn("err", row)
+        self.assertIn("# Error: Rule 70: it covers the inside address 10.120.1.10", combined(out))
+        self.assertNotIn("  disable", self.block(combined(out), "rule_id70"))
+
+    def test_all_port_global_named_in_a_rule_never_matches(self):
+        import paloalto
+        s, led, back = self.run_(paloalto, "paloalto/extra/batfish-security-rules-original-flow.txt")
+        r = next(x for x in back["rules"] if x["name"] == "PERMIT_DST_1_id1")
+        self.assertTrue(r["enabled"])                    # 3.3.3.3 is always translated first: the output is exact
+        self.assertEqual(r["dst"], ["h_2.2.2.2"])        # DST_ADDR_2 (3.3.3.3) left out, its forwarded 2.2.2.2 added
+
+
 class IPv6AndRouting(unittest.TestCase):
     """IPv6, BGP and OSPF (docs/features-api.md, last section); fixture usg6000e-synthetic-ipv6-routing.cfg."""
     F = os.path.join(FIX, "usg6000e-synthetic-ipv6-routing.cfg")
@@ -804,6 +895,37 @@ class IPv6AndRouting(unittest.TestCase):
                 with self.subTest(f=os.path.basename(f)):
                     m = mod.read(data, f)
                     EndToEnd.check(self, m, ports_for(m), f)
+
+
+class CrossModule(unittest.TestCase):
+    """2026-12-06 cross-module fixes: rule family and negated policy NAT."""
+    def base(self):
+        m = model.empty("fortigate", hostname="fgt")
+        m["interfaces"] = [model.iface("wan1", ip="203.0.113.2/24"), model.iface("lan", ip="10.0.0.1/24")]
+        m["addresses"] = [model.addr("vpn", "subnet", "10.8.0.0/16")]
+        return m, {"wan1": {"port": "GigabitEthernet1/0/0"}, "lan": {"port": "GigabitEthernet1/0/1"}}
+
+    def test_ipv4_only_rule_any_is_ipv4_any(self):
+        # a FortiGate policy on 'all' matches IPv4 only; a Huawei rule without addresses matches IPv6 too
+        m, ifmap = self.base()
+        m["rules"] = [model.rule(1, src_if=["lan"], dst_if=["wan1"], action="accept", family=4),
+                      model.rule(2, src_if=["lan"], dst_if=["wan1"], action="accept")]
+        s = combined(H.write(m, {"ifmap": ifmap}))
+        self.assertIn(" address 0 0.0.0.0 mask 0\n", s)
+        back = {r["id"]: r for r in H.read(s.encode())["rules"]}
+        A = {a["name"]: a for a in H.read(s.encode())["addresses"]}
+        r1 = next(r for r in back.values() if r["src"] != [model.ANY])
+        self.assertEqual((A[r1["src"][0]]["type"], A[r1["src"][0]]["value"]), ("subnet", "0.0.0.0/0"))   # not any
+        self.assertEqual(sum(1 for r in back.values() if r["src"] == r["dst"] == [model.ANY] and r["enabled"]), 1)
+
+    def test_negated_destination_policy_nat_left_out(self):
+        m, ifmap = self.base()
+        m["rules"] = [model.rule(1, src_if=["lan"], dst_if=["wan1"], dst=["vpn"], dst_negate=True, action="accept",
+                                 nat=True)]
+        out = H.write(m, {"ifmap": ifmap})
+        s = combined(out)
+        self.assertNotIn("source-nat easy-ip", s)               # it would NAT exactly the excluded VPN traffic
+        self.assertTrue(any("negates its destination" in n["msg"] for n in out["notes"]))
 
 
 if __name__ == "__main__":

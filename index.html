@@ -1562,6 +1562,7 @@ function capLine() {   // support panel: one line once the limits are loaded
 }
 
 /* ---------- Review > Equivalence: sampled flows through the source rules and through Ark's output read back ---------- */
+const CAUSE = {"": ["bad", "unexplained"], shared: ["warn", "shared zone"], ledger: ["n", "in the ledger"]};   // migrate.causes kinds, in list order
 function eqTab() {
   const run = cross() ? S.mig : S.res;
   if (S.eqFor !== run) { S.eqFor = run; S.eq = null; }
@@ -1569,14 +1570,15 @@ function eqTab() {
   if (!S.eq) return `<div class="empty">Checking sampled flows...</div>`;
   if (S.eq.error) return `<div class="help bad row">${esc(S.eq.error)}<span class="sp"></span><button class="sm" onclick="S.eq=null;render()">Try again</button></div>`;
   const q = S.eq, d = q.differences, act = a => `<span class="tag ${a === "accept" ? "ok" : "bad"}">${esc(a)}</span>`;
-  return `<div class="row small" style="margin:0 0 6px"><span class="tag n">${q.checked} flows checked</span><span class="tag ${d.length ? "bad" : "ok"}">${d.length} differences</span>
+  return `<div class="row small" style="margin:0 0 6px"><span class="tag n">${q.checked} flows checked</span><span class="tag ${d.length ? "bad" : "ok"}">${d.length} differences</span>${d.length && q.causes ? Object.keys(CAUSE).map(k => `<span class="tag ${q.causes[k] ? CAUSE[k][0] : "n"}">${q.causes[k] || 0} ${CAUSE[k][1]}</span>`).join("") : ""}
      <span class="mute">${esc(q.label)} &middot; before: source rules &middot; after: the output read back by the ${esc(VL[q.target] || "")} reader</span><span class="sp"></span><button class="sm" onclick="S.eq=null;render()">Run again</button></div>`
     + table("eq", [{k: "flow", l: "Flow", cls: "mono", f: x => `${esc(x.flow.src)} &rarr; ${esc(x.flow.dst)} <span class="mute">${esc(x.flow.proto)}${x.flow.port != null && x.flow.port !== "" ? "/" + esc(x.flow.port) : ""}</span>`, sort: x => x.flow.src},
         {k: "ifs", l: "From → to", cls: "mono small", f: x => esc((x.flow.src_if || "any") + " → " + (x.flow.dst_if || "any")), sort: x => x.flow.src_if || ""},
         {k: "before", l: "Before", f: x => (x.before.id ? ruleLink(x.before.id, x.before.rule) : esc(x.before.rule)) + " " + act(x.before.action), sort: x => x.before.rule},
-        {k: "after", l: "After", f: x => `<span class="mono">${esc(x.after.rule)}</span> ` + act(x.after.action), sort: x => x.after.rule}],
+        {k: "after", l: "After", f: x => `<span class="mono">${esc(x.after.rule)}</span> ` + act(x.after.action), sort: x => x.after.rule},
+        {k: "cause", l: "Cause", cls: "small", f: x => { const c = x.cause || {kind: ""}, t = CAUSE[c.kind] || CAUSE[""], s = c.kind ? c.text || "" : ""; return `<span title="${esc(c.text || "")}"><span class="tag ${t[0]}">${t[1]}</span> ${esc(s.slice(0, 100))}${s.length > 100 ? "&hellip;" : ""}</span>`; }, sort: x => Object.keys(CAUSE).indexOf((x.cause || {}).kind || "")}],
       d, {empty: "No differences in the sampled flows.", rule: x => x.before.id || null})
-    + (q.skipped && q.skipped.length ? `<div class="mute small" style="margin-top:6px">Not simulated: ${q.skipped.map(esc).join(" &middot; ")}</div>` : "");
+    + (q.skipped && q.skipped.length ? `<div class="mute small" style="margin-top:6px">Limits of this check: ${q.skipped.map(esc).join(" &middot; ")}</div>` : "");
 }
 async function runEq() {
   const run = S.eqFor;

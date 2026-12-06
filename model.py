@@ -46,6 +46,16 @@ address) or a pool address name; it covers only that rule's traffic. "snat"/"ide
 DNAT: a rule that allows DNAT'ed traffic names the PUBLIC (pre-NAT) address as dst, i.e. the Nat's orig_dst address
 (the FortiGate reader makes one address per VIP, same name, holding the external IP). Writers that match real addresses
 (ASA 8.3+) use trans_dst instead.
+Such a rule names the services the source device matches: the public (pre-NAT) port for SonicWall and Sophos sources,
+the server (post-NAT) port for FortiGate VIP policies, ASA 8.3+ and Huawei nat server (PAN-OS: unconfirmed); writers
+convert to their own convention using m["vendor"] (docs/research/sophos.md "Port forwards").
+Extra rule key "family": 4 | 6 (the device rule matches only that IP family, e.g. a FortiGate policy naming only IPv4
+addresses or 'all', a policy6 rule, an ASA ACE with any4/any6 or one-family literals; absent = both / as the addresses
+say).
+Extra keys: Iface "net6": connected IPv6 network whose address is not fixed (ASA EUI-64); routing view only, writers
+ignore it. Model "same_security": ["inter-interface", "intra-interface"] options the ASA source has (the device drops
+traffic routed back out its ingress interface unless "intra-interface" is listed, and traffic between equal security
+levels unless "inter-interface" is listed, before any ACL).
 Extra keys: Iface "alias"; Zone "intrazone": "allow" (member interfaces talk without a rule), "sdwan": True (zone made
 from SD-WAN members); Addr "pool": "overload"|"one-to-one"|... (the address is a source-NAT pool);
 Route "priority": int (FortiGate static-route priority: between routes of equal distance the lower one wins).

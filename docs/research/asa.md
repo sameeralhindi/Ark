@@ -74,6 +74,35 @@ router ospf 1
 - OSPF supports routed mode only, not transparent; OSPFv3 single context only [S9]. BGP in multi-context mode needs
   the process in the system context first [S8].
 
+## Equivalence round (2026-12-06): destination interfaces, hairpin, NAT
+Device facts used (ASA 8.3+, routed mode):
+- An ACL filters on the way in and cannot name the egress interface; hairpin traffic (in and out the same interface) is
+  dropped before any ACL unless `same-security-traffic permit intra-interface`, equal-level traffic unless
+  `... inter-interface` [S3: 08-cisco-asa-format.md s8, line 252]. The reader keeps the options in `m["same_security"]`
+  (simulate.py drops such flows on an ASA model unless listed) and, with intra-interface, fans a rule's 'any'
+  destination out to its own ingress interface too.
+- ACLs match the real (untranslated) address and port [S3 s9, line 259]: an ACE written for a port forward or static
+  NAT also admits traffic sent straight to the real address. A source rule that named only the public address
+  (FortiGate VIP, SonicWall/Sophos pre-NAT rules) is therefore wider on the ASA: the rule gets an `! Error:` mark and a
+  ledger `partial` row; no ACE can tell the two apart. FortiOS translates before the policy lookup (Fortinet KB
+  "VIP traffic not matching the firewall policy with an 'all' destination", [S11]); whether a VIP policy also matches a
+  packet sent straight to the mapped IP is not stated there, so the mark stays for FortiGate sources too.
+- An object NAT `nat (real,mapped) static ...` untranslates only on its mapped interface: an ACE for that server on any
+  other ingress interface could only pass direct traffic, so it is not written there.
+- A written port forward that no active source rule named by its public address, while an active ACE names its real
+  address from the NAT's mapped side: `! Error:` on the NAT plus a ledger `partial` row (the Sophos writer's
+  "no firewall rule allows the public address" check, seen from the ASA side).
+
+Writer rule (never open more than the source): a rule limited to destination interfaces is written with the destination
+networks the source routes there (static table; a WAN-like interface without a written default route = every network
+not routed to the other interfaces, exact when DHCP/PPPoE adds the default). BGP/OSPFv2 count by interface: learning
+only by the destination interfaces keeps the "everything else" form exact; learning elsewhere keeps the static
+networks, with the learned-more-specific caveat in the ledger reason. Routing Ark cannot place (not converted, policy
+routes, SD-WAN, dynamic neighbors) means no narrowing. An accept that still reaches other interfaces (FQDN, more than
+256 networks, unknown routing, a VIP whose server routes elsewhere) is written `inactive` with an Error and a
+`disabled` row: the source's implicit deny counts like a later deny. A deny keeps `partial` (it blocks more: safe).
+The reader's EUI-64 interface networks are kept as Iface `net6` (connected network, address unknown; routing view only).
+
 ## Open points
 - 4-byte AS numbers: the guide gives the range 1-4294967295 and asdot [S5]; no release note names the version that
   added them, so Ark writes them for any 9.x target.
@@ -98,6 +127,9 @@ router ospf 1
   https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/general/asa-920-general-config/route-ospf.html
 
 Fixture: `fixtures/asa/asa920-synthetic-ipv6-routing.cfg` (synthetic; fake keys that tests prove are never read).
+- [S11] Fortinet community KB, Troubleshooting Tip: VIP traffic not matching the firewall policy with an 'all'
+  destination ("the packet is translated to the VIP's mapped IP before the policy lookup occurs"):
+  https://community.fortinet.com/fortigate-3/troubleshooting-tip-vip-traffic-not-matching-the-firewall-policy-with-an-all-destination-140780
 - [S10] ASA command reference I-R, pa - pn commands (passive-interface entries: ipv6 router ospf 9.0(1), isis 9.6(1),
   router eigrp 7.2(1), router rip 7.2(1); none for router ospf):
   https://www.cisco.com/c/en/us/td/docs/security/asa/asa-cli-reference/I-R/asa-command-ref-I-R/pa-pn-commands.html

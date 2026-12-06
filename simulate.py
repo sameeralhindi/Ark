@@ -10,16 +10,23 @@ interfaces kept their names). Flows are written in source terms (source interfac
 mapped interfaces. Flows come from both rule bases: the first and last address of every address object (and the
 addresses just outside it, plus four interior ones: first+1, last-1 and the two middle addresses), each port range edge, every interface a rule names (zones expand to their members, "any"
 to every mapped interface). The source's routes then fix the interfaces as real traffic would use them: the
-destination interface by longest-prefix match over connected networks and static routes (for a DNAT/VIP address: the
-real server's), the source interface too when a specific (non-default) route covers the source address. IPv4 and IPv6 flows never mix families; FQDN/geo objects are matched by name only.
+destination interface by longest-prefix match over connected networks and static routes (for a DNAT/VIP address on its
+own protocol/ports: the real server's), the source interface too when a specific (non-default) route covers the source
+address. A destination with no route is not checked when the source cannot learn routes at run time (the device drops
+it before any rule); for 'any' a host of the sampled interface's connected network is used instead. Neither is traffic
+to the firewall's own interface addresses (unless port-forwarded): local-in / management access decides it, not the
+forwarding rules. IPv4 and IPv6 flows never mix families, and a rule with "family" 4/6 matches only that family; an FQDN/geo destination matches 'any', an object with the
+same name, or an IP range holding the internet stand-in (OUTSIDE), and leaves where that stand-in routes.
 Each side is evaluated first-match over enabled rules (negation honoured), no match = implicit deny. deny and reject
 count as the same verdict. A rule marked "guessed" (its destination interface was derived from routes, e.g. an ASA ACL)
-matches on any destination interface, as the device does. Not simulated: NAT, users, schedules, routing, intra-zone defaults, source ports (each
-noted in "skipped" when the rule base uses it).
+matches on any destination interface, as the device does, except back out of its own interface or to an equal security
+level when its reader left that interface out (no same-security-traffic); a model with "same_security" (ASA) drops
+those flows before any rule unless the option is listed. Not simulated: NAT, users, schedules, routing, intra-zone
+defaults, source ports (each noted in "skipped" when the rule base uses it).
 Speed: flows are bit positions in Python ints, so a rule matches all flows with a few ANDs (5000 flows x 2000 rules
 in well under the 10 s budget).
 """
-import bisect, ipaddress, random
+import bisect, ipaddress, random, re
 import model
 from model import ANY
 
@@ -195,11 +202,15 @@ def _egress(side):
                 return plen, hit[1]
         return None
 
+    own, ifip = set(), {}                                 # the firewall's own addresses; interface -> its address
     for i in side.m.get("interfaces") or []:
-        for k in ("ip", "ip6"):
+        for k in ("ip", "ip6", "net6"):                   # net6: a connected network whose address is not fixed (ASA EUI-64)
             try:
                 if "/" in str(i.get(k) or ""):
-                    add(ipaddress.ip_network(i[k], strict=False), -1, i["name"])
+                    a = ipaddress.ip_interface(i[k])
+                    add(a.network, -1, i["name"])
+                    own.add((a.version, int(a.ip)))
+                    ifip.setdefault(i["name"], str(a.ip))
             except ValueError:
                 pass
     for r in side.m.get("routes") or []:
@@ -223,19 +234,38 @@ def _egress(side):
     vips = []                                             # DNAT: the real server's route decides the egress
     for n in side.m.get("nat") or []:
         if n.get("kind") in ("dnat", "static") and n.get("enabled", True):
-            o, t = (side.span(x) if x in side.A else _span({"value": x}) for x in (n.get("orig_dst"), n.get("trans_dst")))
+            od = ifip.get(n.get("in_if"), "") if n.get("orig_dst") == "interface" else n.get("orig_dst")   # model.py
+            o, t = (side.span(x) if x in side.A else _span({"value": x}) for x in (od, n.get("trans_dst")))
             if o and t and o[0] in (4, 6) and t[0] in (4, 6):
-                vips.append((o, t))
+                vips.append((o, t, _nat_svc(n)))
     memo = {}
 
-    def egress(p):
+    def egress(p, sv=None):
+        """sv = the flow's (proto, port): a port forward translates only its own protocol and ports (FortiGate VIP
+        extport, Huawei nat server, SonicWall/Sophos NAT service); other traffic to the public address is not
+        translated and goes where the public address routes. False = a destination (sv given) that is the firewall
+        itself, not forwarded."""
         if p[0] not in (4, 6):
             return None
-        if p not in memo:
-            q = next(((t[0], min(t[1] + p[1] - o[1], t[2])) for o, t in vips if o[0] == p[0] and o[1] <= p[1] <= o[2]), p)
-            memo[p] = look(q[0], q[1])
-        return memo[p]
+        if (p, sv) not in memo:
+            q = next(((t[0], min(t[1] + p[1] - o[1], t[2])) for o, t, ns in vips if o[0] == p[0] and o[1] <= p[1] <= o[2]
+                      and (sv is None or ns is None or sv[0] in ns[0] and ns[1] <= sv[1] <= ns[2])), None)
+            memo[(p, sv)] = look(q[0], q[1]) if q else False if sv and p in own else look(p[0], p[1])
+        return memo[(p, sv)]
     return egress
+
+
+def _nat_svc(n):
+    """A DNAT's original service -> ({protocols}, lo, hi), or None = every protocol and port."""
+    p, port = str(n.get("proto") or "").lower(), str(n.get("orig_port") or "").strip()
+    if p in ("", "any", "ip") and not port:
+        return None
+    protos = {"tcp", "udp"} if p in ("tcp-udp", "tcp/udp", "", "any", "ip") else {p}
+    try:
+        lo, _, hi = port.replace(":", "-").partition("-")
+        return (protos, int(lo), int(hi or lo)) if port else (protos, -1, 1 << 17)
+    except ValueError:
+        return None
 
 
 def _flows(src, out, ifmap, samples):
@@ -245,6 +275,8 @@ def _flows(src, out, ifmap, samples):
         out_by.setdefault(i["name"], i["name"])
         if i.get("physical_port"):
             out_by.setdefault(i["physical_port"], i["name"])
+        if i.get("kind") == "vlan" and i.get("parent") and i.get("vlan") is not None:
+            out_by.setdefault(f"{i['parent']}.{i['vlan']}", i["name"])   # the map's "parent.vlan" port (migrate.py)
     otok = {}
 
     def mapped(n):                                       # source iface -> out tokens, None = not mapped
@@ -266,8 +298,9 @@ def _flows(src, out, ifmap, samples):
         otok[n] = t
         return t
 
-    names = [i["name"] for i in src.m.get("interfaces") or []]
-    every = [n for n in names if mapped(n) is not None] if names else [""]   # [""]: a fragment without interfaces
+    # a fragment without interfaces: its member-less zones stand for themselves (as src_ifs reads them); [""]: no zones
+    names = [i["name"] for i in src.m.get("interfaces") or []] or [z for z, mem in src.zones.items() if not mem]
+    every = [n for n in names if mapped(n) is not None] if names else [""]
     rev = {}
     for n in every:
         for t in mapped(n) or ():
@@ -300,6 +333,22 @@ def _flows(src, out, ifmap, samples):
             if S and SI and DI:
                 cands.append((S, D, P, SI, DI))
     eg = _egress(src)
+    notes = " ".join(str(x.get("msg") or "") for x in src.m.get("notes") or [])
+    learns = bool(re.search(r"Dynamic routing[^.;]*(not converted|is in use)|polic(y|y-based) routes|SD-WAN|dynamic neighbors|"
+                            r"use BGP/OSPF", notes, re.I) or src.m.get("bgp") or src.m.get("ospf")
+                  or any(i.get("mode") in ("dhcp", "pppoe") for i in src.m.get("interfaces") or [])    # = asa.py dyn
+                  or not src.m.get("interfaces"))        # a fragment without interfaces: its routing is not known
+    near = {}                                # (interface, family) -> a host of its connected network, not its own address
+    for i in src.m.get("interfaces") or []:
+        for k in ("ip", "ip6"):
+            try:
+                a = ipaddress.ip_interface(i[k]) if "/" in str(i.get(k) or "") else None
+            except ValueError:
+                a = None
+            h = a and int(a.network.network_address) + 1
+            h = h and h + (h == int(a.ip))
+            if h and h < int(a.network.broadcast_address):
+                near.setdefault((i["name"], a.version), (a.version, h))
     rng, flows, seen, dry = random.Random(1), [], set(), 0
     first = True
     while cands and len(flows) < samples and dry < 3:
@@ -314,7 +363,19 @@ def _flows(src, out, ifmap, samples):
             pp = P[_fam(s) or _fam(d)] or P[0]
             p = pp[0] if first else rng.choice(pp)
             si, di = (SI[0], DI[0]) if first else (rng.choice(SI), rng.choice(DI))
-            hop, back = eg(d), eg(s)
+            hop, back = eg(d if _fam(d) else OUTSIDE[_fam(s) == 6], p), eg(s)   # FQDN / geo: taken as an internet host
+            if hop is False:                             # local-in / management access decides it, not these rules
+                src.note("Flows to the firewall's own interface addresses (not port-forwarded) were not checked: "
+                         "traffic to the firewall itself is not decided by the forwarding rules.")
+                continue
+            if not hop and _fam(d) and not learns:       # the device drops it before any rule (route lookup first)...
+                d = near.get((di, _fam(d))) if d in OUTSIDE else None    # ...but 'any' also holds the networks behind di
+                hop = d and eg(d, p)
+                if not hop:
+                    src.note("Flows to destinations the source has no route for were not checked: the firewall drops "
+                             "them before any rule, and it cannot learn a route at run time (no DHCP/PPPoE or dynamic "
+                             "routing).")
+                    continue
             di = hop[1] if hop else di                   # real traffic leaves where the routes send it
             si = back[1] if back and back[0] else si     # and arrives where a specific route (not the default) points
             f = (si, di, s, d) + p
@@ -340,22 +401,38 @@ def _decide(side, flows, iftok):
     addr = [{}, {}]                                       # [src, dst]: family or symbolic key -> {value: mask}
     sym = [{}, {}]
     ports, tok = [{}, {}], {}
+    hair = same = six = 0                                 # flows back out their own interface / to an equal ASA level / IPv6
+    own = lambda name: next((t for t in sorted(iftok(name)) if t in side.ifs), None)
     for i, (si, di, s, d, proto, port) in enumerate(flows):
         bit = 1 << i
+        six |= bit if (_fam(s) or _fam(d)) == 6 else 0
         for k, p in ((0, s), (1, d)):
-            if p[0] in (4, 6):
-                addr[k].setdefault(p[0], {}).setdefault(p[1], 0)
-                addr[k][p[0]][p[1]] |= bit
-            else:
+            if p[0] not in (4, 6):
                 sym[k][p] = sym[k].get(p, 0) | bit
+                if k == 0:
+                    continue
+                p = OUTSIDE[_fam(s) == 6]                 # an FQDN / geo destination is also the internet stand-in
+            addr[k].setdefault(p[0], {}).setdefault(p[1], 0)
+            addr[k][p[0]][p[1]] |= bit
         ports[0].setdefault(proto, {}).setdefault(port, 0)
         ports[0][proto][port] |= bit
         for k, name in ((0, si), (1, di)):
             for t in iftok(name):
                 tok[(k, t)] = tok.get((k, t), 0) | bit
+        a, b = own(si), own(di)
+        if a and a == b:
+            hair |= bit
+        elif a and b and side.ifs[a].get("level") is not None and side.ifs[a]["level"] == side.ifs[b].get("level"):
+            same |= bit
     ax = [{f: _Axis(v) for f, v in addr[k].items()} for k in (0, 1)]
     px = {p: _Axis(v) for p, v in ports[0].items()}
     memo = [{}, {}, {}]
+    fwd = {}                    # model.py: a rule names a DNAT's public address; it stands for the translated traffic
+    for x in side.m.get("nat") or []:
+        if x.get("kind") in ("dnat", "static") and x.get("enabled", True) and x.get("orig_dst") in side.A:
+            ns = _nat_svc(x)
+            fwd[x["orig_dst"]] = fwd.get(x["orig_dst"], 0) | (ALL if ns is None else
+                                                               sum(px[q].query(ns[1], ns[2]) for q in ns[0] if q in px))
 
     def amask(k, name, stack=()):
         if name == ANY:
@@ -379,7 +456,7 @@ def _decide(side, flows, iftok):
                 r = sym[k].get(sp, 0)
             else:
                 a = ax[k].get(sp[0])
-                r = a.query(sp[1], sp[2]) if a else 0
+                r = (a.query(sp[1], sp[2]) if a else 0) & (fwd.get(name, ALL) if k else ALL)   # port forward: its ports only
         else:
             side.note(f"{side.tag}: unknown address {name}; it matches nothing.")
             r = 0
@@ -439,6 +516,9 @@ def _decide(side, flows, iftok):
         return r
 
     dec, rem = [None] * n, ALL
+    ss = side.m.get("same_security")                      # ASA: dropped whatever the ACL says unless the option is on
+    if ss is not None:
+        rem &= ~((0 if "intra-interface" in ss else hair) | (0 if "inter-interface" in ss else same))
     odd = 0
     for idx, r in enumerate(side.rules):
         if not rem:
@@ -447,7 +527,11 @@ def _decide(side, flows, iftok):
             continue
         if r.get("users") or (r.get("schedule") or "always").lower() not in ("always", ""):
             odd += 1
-        m = rem & ifmask(0, r["src_if"]) & (ALL if r.get("guessed") else ifmask(1, r["dst_if"]))
+        dm = ifmask(1, r["dst_if"])
+        # an ASA ACE matches any egress, except the ones its reader left out for same-security-traffic (asa.py keep)
+        m = rem & ifmask(0, r["src_if"]) & ((ALL ^ (hair | same)) | dm if r.get("guessed") else dm)
+        if m and r.get("family") in (4, 6):               # model.py: the device rule matches only that IP family
+            m &= six if r["family"] == 6 else ALL ^ six
         if m:
             sm = lmask(0, r["src"], amask)
             m &= (ALL ^ sm) if r.get("src_negate") else sm

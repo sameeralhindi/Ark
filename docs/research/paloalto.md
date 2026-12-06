@@ -50,7 +50,20 @@ All three formats are turned into one tree (`{token: subtree}`), so there is one
   is split into `<rule>` + `<rule>-app`.
 - App-ID `ping` is ICMP echo request/reply (types 8/0), `icmp` the other ICMP types: ICMP with no type is written as
   both `[ ping icmp ]`, echo as `ping` (LIVEcommunity threads "About APP-ID icmp and ping", "App ICMP vs. Ping";
-  Applipedia itself not checked).
+  Applipedia itself not checked). `ipv6-icmp` is all of ICMPv6, `icmp` all of ICMP: the docs page "ICMP" says rules
+  for ICMP / ICMPv6 "select the icmp or ipv6-icmp application", and "Control Specific ICMP or ICMPv6 Types and Codes"
+  says one type/code needs a custom application (Configuration: category networking, subcategory ip-protocol, technology network-protocol; Advanced:
+  ICMP Type or ICMPv6 Type, Type 0-255, optional Code; its example `ping6` = ICMPv6 type 128).
+- So only an untyped ICMP / ICMPv6 service is exact by App-ID: `ping` for type 8 also passes type 0 (and the reverse),
+  `icmp` for one type passes every non-echo type, `ipv6-icmp` for type 128 passes ND, unreachable and the rest. The
+  writer flags such a service (ledger "matches more ICMP types/codes") and, in an allow rule, writes the App-ID half
+  disabled (whole rule when it has no ports; `<rule>-app` of a split) with the reason; a deny rule stays on and is
+  marked partial ("denies more"). A group whose untyped member already covers the wider App-ID stays exact. Custom
+  applications are not written: the CLI leaves (`set application X default ident-by-icmp-type type N code C`, per
+  pan-os-python `ApplicationObject`) and how App-ID ranks a signature-less custom app against `ping` were not
+  confirmed, and the reader / equivalence check do not resolve custom App-IDs.
+- Not confirmed: whether built-in `ping` also matches ICMPv6 echo (128/129). `simulate.APPS` assumes it; the docs'
+  `ping6` custom-application example suggests it does not.
 - URL `category`, `source-hip` / `destination-hip` (`hip-profiles` before 10.0), `rule-type intrazone|interzone` and the
   predefined `panw-*-list` EDLs are match criteria only PAN-OS has. Reader: rule keys `panos_match` + `disabled_why`
   (other vendors write the rule disabled, never wider); PAN-OS to PAN-OS writes them back and keeps the rule on.
@@ -127,4 +140,5 @@ Sources (this round):
 - IKE crypto profiles (group15/16/21: 10.2.0+, IKEv2 only): https://docs.paloaltonetworks.com/network-security/ipsec-vpn/administration/set-up-site-to-site-vpn/define-cryptographic-profiles/define-ike-crypto-profiles
 - Intrazone rules have no destination zone: https://docs.paloaltonetworks.com/pan-os/10-1/pan-os-admin/policy/security-policy/components-of-a-security-policy-rule
 - App-ID ping vs icmp (community): https://live.paloaltonetworks.com/t5/general-topics/about-app-id-icmp-and-ping/td-p/34207 , https://live.paloaltonetworks.com/t5/general-topics/app-icmp-vs-ping/td-p/42191
+- ICMP rules select icmp / ipv6-icmp: https://docs.paloaltonetworks.com/ngfw/networking/session-settings-and-timeouts/icmp ; one ICMP(v6) type needs a custom application: https://docs.paloaltonetworks.com/ngfw/networking/session-settings-and-timeouts/control-specific-icmp-or-icmpv6-types-and-codes
 - Interface `mtu` leaves: https://github.com/PaloAltoNetworks/pan-os-python/blob/develop/panos/network.py

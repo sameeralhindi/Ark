@@ -449,3 +449,25 @@ UI (index.html): header "Project" menu (Save project... with an optional passwor
 - Accepted exception: `/api/session` / `/api/convert` `result.cli` (FortiGate to FortiGate) is the paste-ready CLI and keeps
   the backup's ENC values and certificate keys, as the file B download does; it only goes to the local page. Reports,
   ledger, report.json, the zip and project files hold none.
+
+#### Equivalence causes and FortiGate VLAN names (2026-12-06) - additions only
+- `migrate.equivalence(..., ledger=None)`: with `ledger` (`run()["ledger"]`) each difference gets `"cause": {"kind", "text"}`
+  (`migrate.causes`) and the result `"causes": {"": n, "shared": n, "ledger": n}`; differences are sorted unexplained first.
+  The source rule behind an output rule is found by the writer's ledger `target` (also `target_N` / `target-x` splits),
+  then the output rule's comment (`... rule <id> line N`, ASA `<name>_#<id>`), then the same name.
+  - `"shared"`: the flow's source or destination interface is not one that rule names, but the map sends it to the same
+    target zone (zone targets: Sophos, PAN-OS, Huawei, SonicWall) or port as one it names. Text: "A and B share zone Z on
+    the target: rule R, written for B, now also matches A. Give them separate zones in the map ...".
+  - `"ledger"`: the rule that decided before, or the rule behind the output rule that decided after, has a ledger row with
+    status disabled / partial / manual / unsupported / skipped. Text "<rule>: <status>: <reason>". A before rule that is
+    not active on the target (any of those but partial) wins over a shared zone; a `partial` row never explains a flow the
+    output accepts and the source denied.
+  - `""`: "No known cause: check this rule by hand."
+- `/api/equivalence` and `batch` pass the run's ledger. Post report: heading "(n flows checked, m differences: a
+  unexplained, b shared zone, c in the ledger)", a Cause column, and "Limits of this check" (was "Not simulated").
+  `report.cause_text(q)`. summary.csv `differences`: "n of m sampled flows: a unexplained, b shared zone, c in the ledger"
+  (no suffix when there are none).
+- UI Review > Equivalence: count chips (unexplained / shared zone / in the ledger) and a Cause column.
+- `migrate.vlan_port(iface, parent_port, tgt, taken)`: the suggested port of a source VLAN (`default_ifmap`, `batch.ifmap_for`).
+  FortiGate target: the source name through `names.fit("fortigate", "interface", ...)` (15 characters; a FortiGate name
+  stays as it is; Huawei `GigabitEthernet1/0/1.10` -> `GigabitEthe1.10`); other targets `<parent port>.<vlan id>`.

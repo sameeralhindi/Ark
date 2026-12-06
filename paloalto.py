@@ -248,8 +248,10 @@ def _span(v):
 
 def _classify(v):
     """model.classify that also takes IPv6 literals: '2001:db8::1' host, '2001:db8::/64' subnet, 'a-b' range (::/0 stays
-    a subnet: 'any' would take in IPv4 too)."""
+    a subnet: 'any' would take in IPv4 too; 0.0.0.0/0 likewise stays an IPv4 subnet)."""
     v = str(v).strip()
+    if v == "0.0.0.0/0":
+        return "subnet", v
     if model.family(v) != 6:
         return model.classify(v)
     s = _span(v)
@@ -1481,14 +1483,16 @@ class _Writer:
             else:
                 svcs = list(dict.fromkeys(n for q in parts if q for n in q["svc"]))
                 apps = list(dict.fromkeys(n for q in parts if q for n in q["apps"]))
+                exact = {n for q in parts if q for n in q["apps"] if n not in q.get("wide", ())}
+                wide = [n for n in apps if n not in exact]
                 if svcs:
                     n = self.fit("svc_group", x, "s", lk)
                     self.sec["svc_group"].append(([f"set service-group {_q(n)} members {_lst(svcs)}"], lk))
-                    r = {"svc": [n], "apps": apps}
+                    r = {"svc": [n], "apps": apps, "wide": wide}
                     self.add(lk, "changed" if apps else "converted", f"its ICMP/IP-protocol members are matched by "
                              f"application ({', '.join(apps)}) on the rules that use it" if apps else "", target=n)
                 elif apps:
-                    r = {"svc": [], "apps": apps}
+                    r = {"svc": [], "apps": apps, "wide": wide}
                     self.add(lk, "changed", f"written as application(s) {', '.join(apps)} on the rules that use it (PAN-OS "
                              "matches ICMP and IP protocols by App-ID)", target=", ".join(apps))
                 if drop:
@@ -1525,11 +1529,12 @@ class _Writer:
                 r = {"svc": [n], "apps": []}
         elif p in ("icmp", "icmp6") or p == "ip" and s.get("ipproto") in IP_APPS:
             t = s.get("icmp_type")
-            # App-ID: 'ping' is echo request/reply, 'icmp' the other ICMP types, so all of ICMP needs both
+            # App-ID: 'ping' is echo request AND reply, 'icmp' the other ICMP types, 'ipv6-icmp' all of ICMPv6, so only an
+            # untyped service is exact; one type needs a custom application by ICMP type (not written: wide)
             apps = ["ipv6-icmp"] if p == "icmp6" else [IP_APPS[s["ipproto"]]] if p == "ip" else ["ping"] if t in (0, 8) \
                 else ["ping", "icmp"] if t is None else ["icmp"]
-            r = {"svc": [], "apps": apps}
-            wider = p == "icmp" and (t not in (None, 8) or s.get("icmp_code") is not None)
+            wider = p != "ip" and (t is not None or s.get("icmp_code") is not None)
+            r = {"svc": [], "apps": apps, "wide": apps if wider else []}
             self.add(lk, "changed", f"PAN-OS matches it by application {', '.join(apps)} (no service object)" +
                      ("; that matches more ICMP types/codes" if wider else ""), target=", ".join(apps))
         if r is None and p != "group":
@@ -1595,7 +1600,7 @@ class _Writer:
             if pub:
                 dst += pub
                 chg.append(f"NAT public addresses {', '.join(pub)} added as destinations (PAN-OS rules match the pre-NAT address)")
-        svc, apps, m3 = [], [], []
+        svc, apps, exact, m3 = [], [], set(), []
         for x in r["services"] or [ANY]:
             q = self.sref(x)
             if q is None:
@@ -1603,8 +1608,16 @@ class _Writer:
                 continue
             svc += q["svc"]
             apps += q["apps"]
+            exact |= {a for a in q["apps"] if a not in q.get("wide", ())}
         svc = ["any"] if "any" in svc else list(dict.fromkeys(svc))
         apps = [] if svc == ["any"] else list(dict.fromkeys(apps))
+        wide = [a for a in apps if a not in exact]      # App-IDs that match more ICMP than any of the rule's services
+        wd = f"application {', '.join(wide)} matches more ICMP types/codes than its services (exact: a custom " \
+             "application by ICMP type)" if wide else ""
+        if wd and r["action"] != "accept":
+            part.append(wd + ", so it denies more")
+        elif wd and not svc:
+            off.append(wd)
         bad = [x for x in r["src"] + r["dst"] + r["services"] if x in self.tainted]
         if bad:
             off.append("groups written without some members: " + ", ".join(dict.fromkeys(bad)))
@@ -1619,6 +1632,9 @@ class _Writer:
         for key, val in (("src_negate", src), ("dst_negate", dst)):
             if r.get(key) and val == ["any"]:
                 off.append("a negated any matches nothing")
+        one = {4: "0.0.0.0/0", 6: "::/0"}.get(r.get("family"))
+        if one:                                          # the source rule matches one IP family; PAN-OS 'any' is both
+            src, dst = ([one] if v == ["any"] else v for v in (src, dst))
         if r.get("schedule") and str(r["schedule"]).lower() not in ("always", "none", ""):
             off.append(f"schedule {r['schedule']} not recreated")
         if r.get("users") and self.vendor != "paloalto":
@@ -1644,7 +1660,7 @@ class _Writer:
         if dw:
             off.insert(0, dw)
         on = src_on and not off
-        nm = self.rule_name(r, lk)
+        nm, dis = self.rule_name(r, lk), None
         if r.get("applications"):                        # PAN-OS source: App-ID as it was
             body = [(nm, r["applications"], ["application-default"] if r.get("app_default") else svc)]
             if self.vendor == "paloalto":
@@ -1653,6 +1669,9 @@ class _Writer:
             an = self.fit("rule", f"{nm[:58]}-app", "rule", pre=r"[.]")
             body = [(nm, ["any"], svc), (an, apps, ["any"])]
             chg.append(f"split in two: ICMP/IP-protocol services written as application(s) {', '.join(apps)} in rule {an}")
+            if wd and r["action"] == "accept":           # narrower, never wider: only the App-ID half goes off
+                dis = an
+                part.append(f"rule {an} written disabled: {wd}")
         elif apps:
             body = [(nm, apps, ["any"])]
             chg.append(f"services written as application(s) {', '.join(apps)}")
@@ -1670,13 +1689,13 @@ class _Writer:
             lines += [f"{b} negate-destination yes"] if r.get("dst_negate") else []
             lines += [f"{b} {k} {_lst(pm[k])}" for k in ("category", "source-hip", "destination-hip") if pm.get(k)]
             lines += [f"{b} rule-type {pm['rule-type']}"] if pm.get("rule-type") else []
-            lines += [f"{b} log-end {'yes' if r['log'] else 'no'}"] + ([] if on else [f"{b} disabled yes"])
-            lines.append(f"{b} description {_q(self.desc(r, off, src_on))}")
+            lines += [f"{b} log-end {'yes' if r['log'] else 'no'}"] + ([] if on and n != dis else [f"{b} disabled yes"])
+            lines.append(f"{b} description {_q(self.desc(r, off + [wd] * (n == dis), src_on))}")
         self.done[str(r["id"])] = {"name": nm, "on": on, "zs": zs, "src": src, "dst": dst, "svc": svc}
         if off and src_on:
             self.say("error" if lose else "warn", "rule", f"{tag} written DISABLED: " + "; ".join(off) + "." + lose)
         if part:
-            self.say("info", "rule", f"{tag}: " + "; ".join(part) + ".")
+            self.say("warn" if dis else "info", "rule", f"{tag}: " + "; ".join(part) + ".")
         st = "disabled" if off or not src_on else "partial" if part else "changed" if chg else "converted"
         reason = "disabled in the source" if not src_on else "; ".join(off + part + chg)
         self.add(lk, st, reason, ("Fix it, then enable it." if off else "Check it on the target.") if off or part else "",

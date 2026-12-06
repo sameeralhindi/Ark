@@ -305,6 +305,10 @@ class TestWrite(unittest.TestCase):
         self.assertIn("# Error: rule 3:", txt)
         self.assertEqual(rows[("rule", "4")]["status"], "disabled")
         self.assertIn("negated source", rows[("rule", "4")]["reason"])
+        # the disabled copy never names net1 itself: enabled as is, that would pass exactly the excluded source
+        r4 = re.findall(r"^access-rule ipv4 from LAN to WAN .*", txt, re.M)[-1]
+        self.assertIn("source address any", r4)
+        self.assertIn("written as any", rows[("rule", "4")]["reason"])
 
     def test_nat_forms_and_policy_nat(self):
         m = base()
@@ -724,7 +728,9 @@ class TestIPv6AndDynamicRouting(unittest.TestCase):
                       "gateway host 2001:db8:10::fe distance value 5", txt)
         self.assertIn('service-object Ping6 icmpv6 echo-request', txt)
         self.assertIn('address-group ipv6 "All Web_v6"\n    address-object ipv6 "v6 Web"', txt)      # split per family
-        self.assertRegex(txt, r"access-rule ipv6 from WAN to DMZ .* destination address group \"All Web_v6\"")
+        # 'web both' is an access-rule ipv4: it matches IPv4 only, so its mixed group gets no IPv6 rule (model "family")
+        self.assertRegex(txt, r"access-rule ipv4 from WAN to DMZ .* destination address group \"All Web\"")
+        self.assertNotRegex(txt, r"access-rule ipv6 from WAN to DMZ .* destination address group \"All Web_v6\"")
         self.assertIn("routing\n    mode advanced\n    bgp\n        configure terminal\n        router bgp 65010\n", txt)
         self.assertIn("         address-family ipv6 unicast\n          neighbor 2001:db8:ffff::1 activate\n"
                       "          network 2001:db8:10::/48\n         exit-address-family\n", txt)
@@ -751,7 +757,8 @@ class TestIPv6AndDynamicRouting(unittest.TestCase):
         self.assertEqual(key(back["routes"]), key(m["routes"]))
         fam = lambda mm: sorted(model.family(a) for a in mm["addresses"] if not a["name"].startswith(("::", "2001:db8:99", "10.")))
         self.assertEqual(fam(back), [4, 6, 6])                                     # Corp LAN and v6 Pool are unused: skipped
-        self.assertEqual(sum(1 for r in back["rules"]), 5)                           # 'web both' became an IPv4 and an IPv6 rule
+        self.assertEqual(sum(1 for r in back["rules"]), 4)                           # 'web both' is IPv4 only (access-rule ipv4)
+        self.assertEqual([r.get("family") for r in back["rules"]], [r.get("family") for r in m["rules"]])
 
     def test_writer_edges(self):
         m = base()

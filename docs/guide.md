@@ -68,6 +68,8 @@ Export unlocks when every action-required item is marked **fixed** or **accepted
 
 `# Error:` / `# Warning:` marks sit next to the lines they concern in the combined review file (PAN-OS: only in that file). Rows are also in ledger.csv, not-converted.csv and report.json.
 
+**Equivalence tab.** Each difference has a cause, and the chips count them. **Unexplained** rows come first: nothing in the ledger explains them, so check those rules by hand. **Shared zone**: the map puts two source interfaces into one target zone or port, so a rule written for one now also matches the other; give them separate zones in the map. **In the ledger**: the rule is already a ledger row (disabled, partial, manual, unsupported, skipped), so the difference is expected until you fix that row. A partial row never explains traffic the output allows and the source denied.
+
 ## 6. Sanitize
 
 Makes a copy of any config Ark reads safe to share: removes passwords, keys, certificates and serials; scrambles IP addresses with a prefix-preserving keyed mapping (same subnet stays same subnet; private stays private; masks, 0.0.0.0, loopback, multicast left alone); replaces names, comments and e-mail addresses. The key is random per run, so nothing can be mapped back. The sanitized file still converts the same way. Works for all six vendors; a SonicWall `.exp` is decoded, cleaned and re-encoded. Check the result by eye before sending.
