@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, support
 
 APP = "Ark"
-VERSION = "2026.12.06.01"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.06.02"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
