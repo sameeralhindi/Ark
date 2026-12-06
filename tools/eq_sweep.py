@@ -1,5 +1,6 @@
 """Equivalence sweep: every public fixture (each FortiGate VDOM) x every target, batch's default map.
-Usage: python tools/eq_sweep.py [--one] [targets...]   --one: one zone per source interface (nothing collapsed by the map).
+Usage: python tools/eq_sweep.py [--one] [--f=<path part>] [targets...]
+  --one: one zone per source interface (nothing collapsed by the map); --f: only fixtures whose path contains it.
 Prints rows with differences, grouped by (before rule -> after rule) so a widening shows once."""
 import sys, os, re, glob, collections
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -9,7 +10,8 @@ import migrate, batch
 ONE = "--one" in sys.argv
 only = [a for a in sys.argv[1:] if not a.startswith("--")]
 files = [f for f in glob.glob(os.path.join(ROOT, "fixtures", "**", "*"), recursive=True)
-         if os.path.isfile(f) and not f.lower().endswith(".md")]
+         if os.path.isfile(f) and not f.lower().endswith(".md")
+         and all(a[4:].lower() in f.lower() for a in sys.argv[1:] if a.startswith("--f="))]
 tot = collections.Counter()
 for f in sorted(files):
     data = open(f, "rb").read()

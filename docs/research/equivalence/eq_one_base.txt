@@ -1,0 +1,82 @@
+  36 fixtures\asa\asa920-synthetic-ipv6-routing.cfg -> fortigate: 36x OUTSIDE_IN-2/accept => (implicit deny)/deny
+  42 fixtures\asa\asa920-synthetic-ipv6-routing.cfg -> sophos: 42x OUTSIDE_IN-2/accept => (implicit deny)/deny
+  34 fixtures\asa\asa920-synthetic-ipv6-routing.cfg -> paloalto: 34x OUTSIDE_IN-2/accept => (implicit deny)/deny
+  34 fixtures\asa\asa920-synthetic-ipv6-routing.cfg -> huawei: 34x OUTSIDE_IN-2/accept => (implicit deny)/deny
+  41 fixtures\asa\asa920-synthetic-ipv6-routing.cfg -> sonicwall: 41x OUTSIDE_IN-2/accept => (implicit deny)/deny
+ 111 fixtures\asa\asa95-stig-fw.cfg -> fortigate: 104x ACL_OUTSIDE_IN-1/accept => (implicit deny)/deny; 6x ACL_OUTSIDE_IN-2/accept => (implicit deny)/deny; 1x ACL_OUTSIDE_IN-3/accept => (implicit deny)/deny
+ 138 fixtures\asa\asa95-stig-fw.cfg -> sophos: 131x ACL_OUTSIDE_IN-1/accept => (implicit deny)/deny; 6x ACL_OUTSIDE_IN-2/accept => (implicit deny)/deny; 1x ACL_OUTSIDE_IN-3/accept => (implicit deny)/deny
+ 146 fixtures\asa\asa95-stig-fw.cfg -> paloalto: 139x ACL_OUTSIDE_IN-1/accept => (implicit deny)/deny; 6x ACL_OUTSIDE_IN-2/accept => (implicit deny)/deny; 1x ACL_OUTSIDE_IN-3/accept => (implicit deny)/deny
+ 131 fixtures\asa\asa95-stig-fw.cfg -> huawei: 124x ACL_OUTSIDE_IN-1/accept => (implicit deny)/deny; 6x ACL_OUTSIDE_IN-2/accept => (implicit deny)/deny; 1x ACL_OUTSIDE_IN-3/accept => (implicit deny)/deny
+ 140 fixtures\asa\asa95-stig-fw.cfg -> sonicwall: 133x ACL_OUTSIDE_IN-1/accept => (implicit deny)/deny; 6x ACL_OUTSIDE_IN-2/accept => (implicit deny)/deny; 1x ACL_OUTSIDE_IN-3/accept => (implicit deny)/deny
+   4 fixtures\asa\asa98-dc-synthetic.cfg -> sophos: 4x OUTSIDE_IN-4/accept => OUTSIDE_IN-9_OUTSIDE_IN:9/deny
+   4 fixtures\asa\asa98-dc-synthetic.cfg -> paloalto: 4x OUTSIDE_IN-4/accept => OUTSIDE_IN-9_OUTSIDE_IN_9/deny
+   4 fixtures\asa\asa98-dc-synthetic.cfg -> huawei: 4x OUTSIDE_IN-4/accept => OUTSIDE_IN-9_idOUTSIDE_IN_9/deny
+   4 fixtures\asa\asa98-dc-synthetic.cfg -> sonicwall: 4x OUTSIDE_IN-4/accept => OUTSIDE_IN-9_idOUTSIDE_IN:9/deny
+  45 fixtures\fortigate\extra\bf-firewall_vi_policy.conf -> asa: 18x (implicit deny)/deny => inside_access_in-4/accept; 15x (implicit deny)/deny => inside2_access_in-2/accept; 12x (implicit deny)/deny => inside3_access_in-2/accept
+  18 fixtures\fortigate\extra\bf-policy.conf -> asa: 18x #2/accept => (implicit deny)/deny
+  31 fixtures\fortigate\extra\fwf60d-old-full.conf -> asa: 13x (implicit deny)/deny => inside4_access_in-4/accept; 12x (implicit deny)/deny => inside2_access_in-2/accept; 2x (implicit deny)/deny => dmz_access_in-2/accept
+ 265 fixtures\fortigate\extra\lab-enterprise-hq-full.conf -> asa: 153x (implicit deny)/deny => inside4_access_in-4/accept; 68x (implicit deny)/deny => inside3_access_in-4/accept; 30x InterVLAN-All/accept => (implicit deny)/deny
+   6 fixtures\fortigate\extra\lab-enterprise-hq-full.conf -> paloalto: 6x (implicit deny)/deny => HQ-Users-to-Internet_2-app/accept
+   4 fixtures\fortigate\extra\lab-enterprise-hq-full.conf -> huawei: 4x (implicit deny)/deny => WAN-to-HQ-Web-Server_id3/accept
+1533 fixtures\fortigate\extra\lab-htl-fav1.conf -> asa: 154x (implicit deny)/deny => inside3_access_in-5/accept; 146x (implicit deny)/deny => inside7_access_in-5/accept; 145x (implicit deny)/deny => inside9_access_in-5/accept
+   1 fixtures\fortigate\extra\lab-htl-fav1.conf -> paloalto: 1x (implicit deny)/deny => Wireguard_VPN_to_Windows_Clients_101-app/accept
+ 419 fixtures\fortigate\extra\lab-htl-fav1.conf -> huawei: 419x non-VPN-PAT-to-Outside/accept => (implicit deny)/deny
+ 471 fixtures\fortigate\extra\lab-htl-fav1.conf -> sonicwall: 471x non-VPN-PAT-to-Outside/accept => (implicit deny)/deny
+  12 fixtures\fortigate\extra\lab-waf-ipsec-hq.conf -> asa: 2x Allow-WAF-to-Backend/accept => (implicit deny)/deny; 2x WAF-to-Internet/accept => (implicit deny)/deny; 2x Allow-WAN-to-FortiWeb-VIP/accept => (implicit deny)/deny
+  36 fixtures\fortigate\extra\lab-waf-ipsec-hq.conf -> huawei: 31x (implicit deny)/deny => vpn_Site1-to-Site2_remote__id13/accept; 3x (implicit deny)/deny => Allow-WAN-to-FortiWeb-VIP_id1/accept; 2x (implicit deny)/deny => Allow-WAN-to-FortiWeb-MGMT_id4/accept
+  56 fixtures\fortigate\fgt-batfish-firewall-policy.conf -> asa: 56x #2/accept => (implicit deny)/deny
+  31 fixtures\fortigate\fgt-batfish-firewall-policy.conf -> sonicwall: 31x longest allowed firewall policy nam/deny => rule_id2_2/accept
+  52 fixtures\fortigate\fgt72-small.conf -> fortigate: 32x eng-to-plc/accept => (implicit deny)/deny; 12x eng-ping/accept => (implicit deny)/deny; 6x plc-updates/accept => (implicit deny)/deny
+   1 fixtures\fortigate\fgt72-small.conf -> sophos: 1x business-hours/accept => no-action-set_9/deny
+  63 fixtures\fortigate\fgt72-small.conf -> asa: 32x no-action-set/deny => inside2_access_in-16/accept; 23x (implicit deny)/deny => inside2_access_in-16/accept; 6x (implicit deny)/deny => inside3_access_in-2/accept
+   9 fixtures\fortigate\fgt72-small.conf -> paloalto: 8x no-action-set/deny => eng-ping_2/accept; 1x business-hours/accept => no-action-set_9/deny
+   8 fixtures\fortigate\fgt72-small.conf -> huawei: 6x plc-updates/accept => (implicit deny)/deny; 1x (implicit deny)/deny => vip-in_id7/accept; 1x business-hours/accept => no-action-set_id9/deny
+   1 fixtures\fortigate\fgt72-small.conf -> sonicwall: 1x business-hours/accept => no-action-set_id9/deny
+   8 fixtures\fortigate\fgt74-vigil-demo.conf -> sophos: 8x mail-clients-imaps/accept => (implicit deny)/deny
+  17 fixtures\fortigate\fgt74-vigil-demo.conf -> asa: 10x mail-clients-imaps/accept => (implicit deny)/deny; 2x (implicit deny)/deny => outside_access_in-14/accept; 2x (implicit deny)/deny => outside_access_in-5/accept
+  15 fixtures\fortigate\fgt74-vigil-demo.conf -> huawei: 10x mail-clients-imaps/accept => (implicit deny)/deny; 2x (implicit deny)/deny => web-servers-https_id1/accept; 2x (implicit deny)/deny => partner-sftp_id4/accept
+   8 fixtures\fortigate\fgt74-vigil-demo.conf -> sonicwall: 8x mail-clients-imaps/accept => (implicit deny)/deny
+   5 fixtures\huawei\extra\ensp-fw-ethtrunk-natpool.cfg -> asa: 3x untrust-dmz/accept => (implicit deny)/deny; 2x dmz-trust_web/accept => (implicit deny)/deny
+   2 fixtures\huawei\extra\hwcloud-v5-ipsec-policy-ikev2.cfg -> asa: 2x Policy-Internet/accept => (implicit deny)/deny
+   2 fixtures\huawei\usg6000e-synthetic-ipv6-routing.cfg -> asa: 2x Bgp_Local/accept => (implicit deny)/deny
+   3 fixtures\huawei\usg6000v-natserver-lab-flat.cfg -> asa: 2x Internet/accept => (implicit deny)/deny; 1x Ftp/accept => (implicit deny)/deny
+  14 fixtures\huawei\usg6000v1-zones-policy-lab.cfg -> asa: 14x (implicit deny)/deny => inside_access_in-2/accept
+  56 fixtures\huawei\usg6650-synthetic-full.cfg -> fortigate: 37x LAN_Out/accept => Deny_All_id9/deny; 17x Allow_Web/accept => Deny_All_id9/deny; 2x Exclude_Test/accept => Deny_All_id9/deny
+  47 fixtures\huawei\usg6650-synthetic-full.cfg -> asa: 42x LAN_Out/accept => inside3_access_in-19/deny; 5x Exclude_Test/accept => inside3_access_in-19/deny
+   8 fixtures\huawei\usg6650-synthetic-full.cfg -> huawei: 8x Exclude_Test/accept => Deny_All_id9/deny
+  18 fixtures\huawei\usg6650-synthetic-full.cfg -> sonicwall: 17x Allow_Web/accept => (implicit deny)/deny; 1x Exclude_Test/accept => (implicit deny)/deny
+  15 fixtures\paloalto\extra\batfish-application-override-shadowing.txt -> asa: 15x PERMIT_SSH/accept => (implicit deny)/deny
+   4 fixtures\paloalto\extra\batfish-nat-service.txt -> asa: 4x PERMIT_ALL/accept => (implicit deny)/deny
+   8 fixtures\paloalto\extra\batfish-security-rules-original-flow.txt -> fortigate: 8x DENY_ALL/deny => PERMIT_DST_1_id1/accept
+  11 fixtures\paloalto\extra\batfish-security-rules-original-flow.txt -> asa: 5x PERMIT_DST_1/accept => (implicit deny)/deny; 3x PERMIT_DST_1/accept => inside_access_in-5/deny; 3x PERMIT_DST_1/accept => inside3_access_in-5/deny
+   5 fixtures\paloalto\extra\batfish-security-rules-original-flow.txt -> huawei: 5x DENY_ALL/deny => PERMIT_DST_1_id1/accept
+   7 fixtures\paloalto\extra\batfish-source-nat-high-availability.txt -> asa: 7x PERMIT_ALL/accept => (implicit deny)/deny
+   3 fixtures\paloalto\panos-appgw-vmseries-sample.xml -> asa: 3x allow_http/accept => (implicit deny)/deny
+  57 fixtures\paloalto\panos-batfish-destination-nat-brace.txt -> fortigate: 57x PERMIT_ALL/accept => (implicit deny)/deny
+   7 fixtures\paloalto\panos-batfish-destination-nat-brace.txt -> asa: 7x PERMIT_ALL/accept => (implicit deny)/deny
+  22 fixtures\paloalto\panos-batfish-rulebase-set.txt -> asa: 22x RULE2/accept => (implicit deny)/deny
+  39 fixtures\paloalto\panos-batfish-rulebase-set.txt -> huawei: 39x RULE2/accept => 3rd_RULE_id4/deny
+  42 fixtures\paloalto\panos-batfish-rulebase-set.txt -> sonicwall: 8x RULE2/accept => 3rd_RULE_id4_6/deny; 8x RULE2/accept => 3rd_RULE_id4_5/deny; 7x RULE2/accept => 3rd_RULE_id4_3/deny
+   1 fixtures\sonicwall\ark-synthetic-sonicos7-decoded.txt -> sophos: 1x (implicit deny)/deny => Web in_1_fwd/accept
+  85 fixtures\sonicwall\ark-synthetic-sonicos7-decoded.txt -> asa: 71x Servers to printer/accept => (implicit deny)/deny; 12x LAN to Internet/accept => (implicit deny)/deny; 1x (implicit deny)/deny => outside_access_in-2/accept
+   2 fixtures\sonicwall\ark-synthetic-sonicos7-decoded.txt -> huawei: 2x (implicit deny)/deny => Web_in_id1/accept
+   1 fixtures\sonicwall\ark-synthetic-sonicos7-ipv6-routing.txt -> asa: 1x (implicit deny)/deny => outside_access_in-4/accept
+   1 fixtures\sonicwall\ark-synthetic-sonicos7.exp -> sophos: 1x (implicit deny)/deny => Web in_1_fwd/accept
+  85 fixtures\sonicwall\ark-synthetic-sonicos7.exp -> asa: 71x Servers to printer/accept => (implicit deny)/deny; 12x LAN to Internet/accept => (implicit deny)/deny; 1x (implicit deny)/deny => outside_access_in-2/accept
+   2 fixtures\sonicwall\ark-synthetic-sonicos7.exp -> huawei: 2x (implicit deny)/deny => Web_in_id1/accept
+   1 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> fortigate: 1x OfficePolicy/accept => (implicit deny)/deny
+   1 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> sophos: 1x OfficePolicy/accept => (implicit deny)/deny
+   3 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> asa: 2x (implicit deny)/deny => outside_access_in-2/accept; 1x OfficePolicy/accept => (implicit deny)/deny
+   1 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> paloalto: 1x OfficePolicy/accept => (implicit deny)/deny
+   1 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> huawei: 1x OfficePolicy/accept => (implicit deny)/deny
+   1 fixtures\sonicwall\sonicos7-cli-doc-examples.txt -> sonicwall: 1x OfficePolicy/accept => (implicit deny)/deny
+   2 fixtures\sophos\extra\sfoslint-example.xml -> sonicwall: 2x Regola senza zona/accept => (implicit deny)/deny
+   5 fixtures\sophos\sample3-dnat-user-rule.xml -> sonicwall: 5x VPN_users_to_LAN/accept => (implicit deny)/deny
+ 135 fixtures\sophos\sfos-ipv6-synthetic.xml -> asa: 135x (implicit deny)/deny => inside_access_in-6/accept
+   7 fixtures\sophos\sfos-ipv6-synthetic.xml -> paloalto: 7x (implicit deny)/deny => LAN6_to_web_2-app/accept
+  20 fixtures\sophos\sfos-ipv6-synthetic.xml -> huawei: 20x LAN6_to_web/accept => (implicit deny)/deny
+   2 fixtures\sophos\sfos-sfoslint-rules.xml -> sonicwall: 2x Regola senza zona/accept => (implicit deny)/deny
+   2 fixtures\sophos\sfos-synthetic-full.xml -> fortigate: 2x (implicit deny)/deny => WAN to web_id2/accept
+   3 fixtures\sophos\sfos-synthetic-full.xml -> asa: 3x (implicit deny)/deny => outside_access_in-2/accept
+   2 fixtures\sophos\sfos-synthetic-full.xml -> huawei: 2x (implicit deny)/deny => WAN_to_web_id2/accept
+{'runs': 448, 'bad': 81}
