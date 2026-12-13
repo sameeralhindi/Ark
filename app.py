@@ -7,7 +7,7 @@ import base64, copy, csv, io, json, os, re, secrets, sys, threading, zipfile
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, snippet, support
+import analyze, batch, cliadd, convert, errors, limits, names, project, report, sanitize, migrate, model, snippet, support
 
 APP = "Ark"
 VERSION = "2026.12.06.02"     # bump on every release (date + number); a newer exe replaces an older running copy
@@ -661,6 +661,11 @@ def edit_src(path, body):
                 spans = snippet.find(text, kind, vendor, str(n), hint)
                 if spans:
                     break
+        if not spans and hint != "mr":                   # a bulk-renamed name is not in the file: look up what it was
+            for n in names:
+                o = orig_name(n)
+                if o is not None and (spans := snippet.find(text, kind, vendor, o, hint)):
+                    break
         derived = False
         terms = body.get("terms")
         if not spans and isinstance(terms, list) and all(isinstance(t, str) for t in terms):
@@ -694,10 +699,11 @@ def edit_src(path, body):
             raise ValueError("Nothing to add.")
         if migrate.module("fortigate").vdoms(raw):
             raise ValueError("Adding to a multi-VDOM backup is not supported: paste it into the VDOM on the box.")
-        new = text.rstrip("\n") + "\n" + add + "\n"
+        new = cliadd.merge(text, add)               # an existing object / group is merged, never defined twice
     edits, nm, keep = STATE.get("src_edits", 0), STATE["src_name"], dict(STATE)
     try:
         out = load_src(snippet.to_raw(new, kind, raw), nm)
+        keep_session(keep, out)
     except Exception as e:                      # broken CLI: the whole session back as it was (run, merges, hits) and say why
         STATE.clear()
         STATE.update(keep)
@@ -706,6 +712,37 @@ def edit_src(path, body):
     if path == "/api/source/admin-pw":
         out["removed"] = n
     return out
+
+
+def orig_name(n):
+    """A name after the bulk renames -> the name it has in the file (None when it was not renamed)."""
+    if n in (None, ""):
+        return None
+    o = str(n)
+    for h in reversed(STATE["merge_hist"]):
+        if h.get("renamed"):
+            o = next((k for k, v in h["renamed"]["map"].items() if v == o), o)
+    return o if o != str(n) else None
+
+
+def keep_session(keep, out):
+    """After an edit re-read the file (load_src): the chosen VDOM, merges / bulk renames and pasted hit counts back,
+    and the page told (renames_done, last_op, merged, hits) like session_payload."""
+    vd = keep.get("src_vdom") or ""
+    if vd and STATE["src_vendor"] == "fortigate" and vd in migrate.module("fortigate").vdoms(STATE["src_raw"]):
+        STATE.update(src_vdom=vd, src_model=None)
+        out.update(scopes())
+    ops = [op(h) for h in keep.get("merge_hist") or []]
+    if ops and not (STATE["src"] is not None and STATE["tgt"] is not None):    # FGT -> FGT engine copies the file as it is
+        STATE["merge_hist"] = replay(source_model(), ops)
+    STATE.update(hits=keep.get("hits") or {}, hit_aces=keep.get("hit_aces") or {})
+    if STATE["hits"]:
+        apply_hits(source_model())
+    if STATE["merge_hist"]:
+        out["merged"] = analyze.merged(STATE["merge_hist"])
+    if STATE["src_model"] is not None:
+        out["hits"] = {str(r["id"]): r["hits"] for r in STATE["src_model"]["rules"] if r.get("hits") is not None}
+    out["renames_done"], out["last_op"] = renames_done(STATE["merge_hist"]), last_op(STATE["merge_hist"])
 
 
 def reset():
@@ -805,7 +842,7 @@ def project_state(ui):
     return {"ark": PROJECT_V, "app": VERSION,
             "src": {"name": STATE["src_name"], "raw": STATE["src_raw"], "vdom": STATE["src_vdom"], "read_opts": m.get("read_opts")},
             "tgt": {"name": STATE["tgt_name"], "vendor": STATE["tgt_vendor"], "raw": STATE["tgt_raw"]},
-            "ops": [op(h) for h in STATE["merge_hist"]],
+            "ops": [op(h) for h in STATE["merge_hist"]], "edits": STATE.get("src_edits", 0),
             "hits": {str(r["id"]): r["hits"] for r in m["rules"] if r.get("hits") is not None},
             "tgt_model_name": STATE["tgt_model_name"], "ui": clean_ui(ui)}
 
@@ -861,6 +898,8 @@ def _restore(st, src, tgt, raw, vendor):
         r["hits"] = hits.get(str(r["id"]))
     STATE["hits"] = {hit_key(vendor, r): r["hits"] for r in m["rules"] if r["hits"] is not None}
     STATE["tgt_model_name"] = str(st.get("tgt_model_name") or "")[:60]
+    e = st.get("edits")
+    STATE["src_edits"] = e if isinstance(e, int) and e > 0 else 0
     return clean_ui(st.get("ui"))
 
 

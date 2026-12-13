@@ -47,10 +47,21 @@ def _zip_member(z):
     return names[0]
 
 
+_BRK = re.compile(r"[\\\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
+
 def _exp_line(p):
-    """One .exp pair as a text line; a value holding a line break (%0D%0A) stays encoded, so it stays one line."""
+    """One .exp pair as a text line; a value holding a line break (%0D%0A) shows it as \\r \\n (a backslash doubled),
+    so it stays one line and to_raw can put the break back."""
     v = urllib.parse.unquote(p)
-    return p if len(v.splitlines()) > 1 or v.splitlines(keepends=True) != v.splitlines() else v
+    if len(v.splitlines()) > 1 or v.splitlines(keepends=True) != v.splitlines():
+        k, _, v = v.partition("=")
+        v = k + "=" + _BRK.sub(lambda m: {"\\": "\\\\", "\r": "\\r", "\n": "\\n"}.get(m.group(), f"\\u{ord(m.group()):04x}"), v)
+    return v
+
+
+def _exp_unesc(v):
+    return re.sub(r"\\(\\|r|n|u[0-9a-fA-F]{4})", lambda m: {"\\": "\\", "r": "\r", "n": "\n"}.get(m.group(1)) or chr(int(m.group(1)[1:], 16)), v)
 
 
 def _exp_b64(raw):
@@ -79,29 +90,36 @@ def as_text(raw):
     return _decode(raw), "plain"
 
 
+_CAP = 200 * 2 ** 20          # all members of a .tar / .zip together, uncompressed
+
+
 def to_raw(text, kind, orig):
     """Edited text back into the upload's own container."""
     if kind == "plain":
         return text.encode(_enc(orig))
     if kind == "exp":
         s0 = _exp_b64(orig) or ""
-        back = {}
+        back, esc = {}, set()
         for p in s0.split("&"):
-            back.setdefault(_exp_line(p), p)            # an unchanged line goes back as its original pair, byte for byte
+            ln = _exp_line(p)
+            back.setdefault(ln, p)                       # an unchanged line goes back as its original pair, byte for byte
+            if ln != urllib.parse.unquote(p):
+                esc.add(ln.split("=", 1)[0])             # keys shown with \\r \\n escapes
         pairs = []
         for ln in text.splitlines():
             if ln in back and ln:
                 pairs.append(back[ln])
             elif "=" in ln:
-                # shortcut: a changed line is quoted whole, so an edited value that was kept encoded gets encoded twice
                 k, v = ln.split("=", 1)
-                pairs.append(f"{k}={urllib.parse.quote(v, safe='')}")
+                pairs.append(f"{k}={urllib.parse.quote(_exp_unesc(v) if k in esc else v, safe='')}")
         s = "&".join(pairs) + ("&" if s0.endswith("&") or not s0 else "")
         return orig if s == s0 else base64.b64encode(s.encode("utf-8"))
-    out = io.BytesIO()
+    out, cap = io.BytesIO(), _CAP                        # every member is read back in: refuse a bomb before reading
     if kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(orig)) as src, tarfile.open(fileobj=out, mode="w") as dst:
             mem = _tar_member(src)
+            if sum(m.size for m in src.getmembers() if m.isfile()) > cap:
+                raise ValueError("That .tar holds over 200 MB: it can't be rewritten here.")
             for m in src.getmembers():
                 data = src.extractfile(m).read() if m.isfile() else None
                 if m is mem:
@@ -111,6 +129,8 @@ def to_raw(text, kind, orig):
     else:
         with zipfile.ZipFile(io.BytesIO(orig)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
             n = _zip_member(src)
+            if any(i.file_size >= 64 * 2 ** 20 for i in src.infolist()) or sum(i.file_size for i in src.infolist()) > cap:
+                raise ValueError("That .zip holds a file over 64 MB or over 200 MB in all: it can't be rewritten here.")
             for i in src.infolist():
                 d = src.read(i.filename)
                 dst.writestr(i, text.encode(_enc(d)) if i.filename == n else d)
@@ -149,10 +169,10 @@ def fgt_blocks(text):
         elif s.startswith("edit "):
             sec = next((x[1] for x in reversed(stack) if x[0] == "c"), "")
             vd = next((x[1] for x in stack if x[0] == "e" and x[3] == "vdom"), "")    # inside which VDOM
-            stack.append(("e", _unq(s[5:]), pos, sec, vd))
+            stack.append(("e", _unq(s[5:]), pos, sec, vd, stack[0] == ("c", "global")))   # or under config global
         elif s == "next" and stack and stack[-1][0] == "e":
-            _, n, st, sec, vd = stack.pop()
-            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln), "vdom": vd})
+            _, n, st, sec, vd, gl = stack.pop()
+            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln), "vdom": vd, "global": gl})
     return out
 
 
@@ -165,8 +185,9 @@ def _fgt(text, name, hint):
     if hint == "ips":                                   # a tunnel shows its phase 2 selectors too
         p1 = re.compile(r'^\s*set phase1name "?' + re.escape(name) + r'"?\s*$', re.M)
         hit += [b for b in blocks if b["section"] == "vpn ipsec phase2-interface" and b not in hit and p1.search(text, b["start"], b["end"])]
-    # the same name in two VDOMs is two places: the section says which, so a save never merges them
-    return [(b["start"], b["end"], b["section"] + (f" (VDOM {b['vdom']})" if b["vdom"] else "")) for b in hit]
+    # the same name in two VDOMs is two places: the section says which (VDOM X / global), so a save never merges them
+    return [(b["start"], b["end"], b["section"] + (f" (VDOM {b['vdom']})" if b["vdom"] else " (global)" if b["global"] else ""))
+            for b in hit]
 
 
 def _indent(ln):
@@ -250,19 +271,20 @@ def _xml(text, name):
 _NAMEKEY = re.compile(r"([A-Za-z]\w*?)(?:Id|Name|_name)_(\d+)=(.*)$")     # addrObjId_N, policyName_N, iface_name_N ...
 
 
-def _exp(text, name):
+def _exp(text, name, hint=""):
     """SonicWall .exp: every key_N=... line of the object whose name key (..Id_N / ..Name_N / iface_name_N, never a type
-    or flag field) holds the name. Family = the name key's prefix (addrObj, addrObjV6, svcObj ...), the longest that fits."""
+    or flag field) holds the name. Family = the name key's prefix (addrObj, addrObjV6, svcObj ...), the longest that fits;
+    a V6 key (policyActionV6_N) is never in a v4 family. Rules (hint mr) match policy name keys only, other rows never."""
     lines, offs = _lines(text)
     keys = [re.match(r"([A-Za-z]\w*?)_(\d+)=", x) for x in lines]
     named = [_NAMEKEY.match(x.rstrip("\r\n")) for x in lines]
     fams = {m.group(1) for m in named if m}
 
     def fam(k):
-        return max((f for f in fams if k.startswith(f)), key=len, default=None)
+        return max((f for f in fams if k.startswith(f) and ("V6" in k) == ("V6" in f)), key=len, default=None)
 
     for m in named:
-        if m and urllib.parse.unquote(m.group(3)) == name:
+        if m and (hint == "mr") == m.group(1).startswith("policy") and urllib.parse.unquote(m.group(3)) == name:
             f, n = m.group(1), m.group(2)
             return [(o, o + len(x), "") for x, o, k in zip(lines, offs, keys) if k and k.group(2) == n and fam(k.group(1)) == f]
     return []
@@ -323,7 +345,13 @@ def _is_rule(text, s, e, vendor):
         return text.rfind("<rules>", 0, s) > text.rfind("</rules>", 0, s)     # PAN-OS XML: an entry inside <rules>
     if vendor == "huawei":
         return head.startswith("rule name ")
-    return " rules " in head.split("\n", 1)[0]                              # PAN-OS set: ... rulebase security rules NAME
+    first = head.split("\n", 1)[0]
+    if first.rstrip().endswith("{"):                    # PAN-OS brace: a block right inside a `rules {` block
+        ls = text.rfind("\n", 0, s) + 1
+        ind = _indent(text[ls:e])
+        up = next((ln for ln in reversed(text[:ls].splitlines()) if ln.strip() and _indent(ln) < ind), "")
+        return up.strip() == "rules {"
+    return " rules " in first                                               # PAN-OS set: ... rulebase security rules NAME
 
 
 def find(text, kind, vendor, name, hint=""):
@@ -333,7 +361,7 @@ def find(text, kind, vendor, name, hint=""):
     if not name:
         return []
     if kind == "exp" or vendor == "sonicwall" and re.match(r"\s*[A-Za-z_]\w*=", text):    # .exp, or its decoded pairs
-        spans = _exp(text, name)
+        spans = _exp(text, name, hint)
     elif vendor == "fortigate":
         spans = _fgt(text, name, hint)
     elif text.lstrip("﻿ \r\n").startswith("<"):
@@ -371,8 +399,8 @@ def _split_edits(new):
 
 def apply(text, spans, old, new):
     """Edited text in place of the spans. old must still match. Text is never moved between places: with several spans,
-    FortiGate puts each edit block back in its own place (same block count); line vendors put line k back at span k when
-    every span is one line (same line count), else refuse. Empty text deletes every span."""
+    FortiGate puts each edit block back in its own place (same block count); line vendors give each span back as many
+    lines as it had (same total line count), else refuse. Empty text deletes every span."""
     if "".join(text[s:e] for s, e, *_ in spans) != old:
         raise ValueError("The file changed since this item was opened. Open it again.")
     if new == old:
@@ -387,12 +415,15 @@ def apply(text, spans, old, new):
             raise ValueError(f"These lines come from {len(spans)} places in the file ({', '.join(sorted(secs))}): keep "
                              f"{len(spans)} edit blocks, or open the items one by one.")
     elif len(spans) > 1 and new:
-        if any(len(text[s:e].splitlines()) != 1 for s, e, *_ in spans):
-            raise ValueError(f"These lines are in {len(spans)} places in the file: edit them one at a time.")
-        parts = new.splitlines(keepends=True)
-        if len(parts) != len(spans):
-            raise ValueError(f"These lines are in {len(spans)} places in the file: keep {len(spans)} lines (each goes back "
-                             f"to its own place), or edit them one at a time.")
+        cnt = [len(text[s:e].splitlines()) for s, e, *_ in spans]
+        lines = new.splitlines(keepends=True)
+        if len(lines) != sum(cnt):
+            raise ValueError(f"These lines are in {len(spans)} places ({' + '.join(map(str, cnt))} lines): keep "
+                             f"{sum(cnt)} lines, or edit the file on the box.")
+        parts, k = [], 0
+        for c in cnt:                                    # each place gets back as many lines as it had
+            parts.append("".join(lines[k:k + c]))
+            k += c
     out, last = [], 0
     for k, (s, e, *_) in enumerate(spans):
         out += [text[last:s], parts[k]]

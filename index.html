@@ -1889,14 +1889,14 @@ async function openCli(tid, r) {
     : {hint: tid, name: String(name), alt: r.port || "", terms: cliTerms(tid, r)};
   try { CLI = {j: await api("/api/snippet", body), title: String(tid === "mr" && r.name ? r.name : name), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
 }
-const vsec = s => { const m = /^(.*) \(VDOM (.+)\)$/.exec(s || ""); return m ? [m[1], m[2]] : [s || "", ""]; };   // "firewall address (VDOM X)" -> [section, vdom]
-function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end (and config vdom / edit X), ready to paste on a box
+const vsec = s => { const m = /^(.*) \((?:VDOM (.+)|(global))\)$/.exec(s || ""); return m ? [m[1], m[2] || "", !!m[3]] : [s || "", "", false]; };   // "firewall address (VDOM X)" -> [section, vdom, false]; "system interface (global)" -> [section, "", true]
+function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end (and config vdom / edit X, or config global), ready to paste on a box
   if (j.vendor !== "fortigate") return j.text;
   let p = 0, out = "", cv = null, cs = "";
   const endSec = () => { if (cs) out += "end\n"; cs = ""; };
   for (const [s, e, sec] of j.spans) {
-    const t = j.text.slice(p, p += e - s), [sc, vd] = vsec(sec);
-    if (vd !== cv) { endSec(); if (cv) out += "end\n"; if (vd) out += `config vdom\nedit ${vd}\n`; cv = vd; }
+    const t = j.text.slice(p, p += e - s), [sc, vd, g] = vsec(sec), cx = g ? "global" : vd && "vdom " + vd;
+    if (cx !== cv) { endSec(); if (cv) out += "end\n"; if (cx) out += g ? "config global\n" : `config vdom\nedit ${vd}\n`; cv = cx; }
     if (sc !== cs) { endSec(); if (sc) out += `config ${sc}\n`; cs = sc; }
     out += t;
   }
@@ -1906,7 +1906,7 @@ function cliPaste(j) {           // FortiGate: the edit blocks inside their conf
 function cliDlg() {
   const {j, title, edit} = CLI, d = $("#dlg"), none = !j.text, n = (j.text.match(/\n/g) || []).length;
   d.classList.add("wide"); d.onclose = () => d.classList.remove("wide");
-  d.innerHTML = `<div class="row"><h3 style="margin:0">${esc(title)}</h3>${j.section ? `<span class="tag n mono">config ${esc(vsec(j.section)[0])}</span>${vsec(j.section)[1] ? `<span class="tag n mono">VDOM ${esc(vsec(j.section)[1])}</span>` : ""}` : ""}
+  d.innerHTML = `<div class="row"><h3 style="margin:0">${esc(title)}</h3>${j.section ? `<span class="tag n mono">config ${esc(vsec(j.section)[0])}</span>${vsec(j.section)[1] ? `<span class="tag n mono">VDOM ${esc(vsec(j.section)[1])}</span>` : vsec(j.section)[2] ? `<span class="tag n mono">global</span>` : ""}` : ""}
     ${j.derived ? `<span class="tag warn" title="Not defined in the file: Ark made this object from the values on these lines">lines it came from</span>` : ""}<span class="sp"></span>
     <span class="mute small">${esc(VL[j.vendor] || j.vendor)} &middot; ${n} lines${j.kind === "exp" ? " &middot; .exp decoded" : j.kind !== "plain" ? " &middot; inside the ." + esc(j.kind) : ""}</span></div>
    ${none ? `<div class="empty" style="margin-top:10px">Not in the file: a built-in object of ${esc(VL[j.vendor] || "the firewall")}, or one Ark split or made while reading.</div>`
@@ -1930,6 +1930,7 @@ function srcApply(j) {           // the old file read again (after an edit in Ar
   if (j.summary) { S.sum = j.summary; S.msum = null; S.host = j.summary.hostname; } else { S.msum = j.msummary; S.sum = null; S.host = j.msummary.hostname || ""; }
   if (j.ports) setPorts(j.ports);
   S.res = null; S.mig = null; S.minfo = null; S.routes = null; resetRun(false);
+  S.hits = j.hits || {}; S.mergeHist = j.merged || []; S.renames = j.renames_done || []; S.lastOp = j.last_op || "";   // kept over the re-read
 }
 function stripAdminPw() {
   ask(`<h3 style="margin-top:0">Remove admin passwords?</h3><p>Every <span class="mono">set password ENC ...</span> under <span class="mono">config system admin</span> is removed from the loaded file.

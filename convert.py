@@ -828,14 +828,16 @@ def _renamed(out, tgt_ver, rep):
                     rep.change(path, "options", " ".join(v), "quarantine enable")
                 swap(b, path, "options", "av-scan",
                      lambda v: ["block" if "scan" in v else "monitor" if "avmonitor" in v else "disable"])
-    zones = []                                                  # 'set sdwan enable' meant every SD-WAN member
+    vzones = {}                                                 # 'set sdwan enable' meant every SD-WAN member of its own VDOM
     for t in out.tables("system sdwan") + out.tables("system virtual-wan-link"):
+        zones = vzones.setdefault(t.parent, [])                 # parent: the VDOM edit, or the root on single-VDOM
         for m in (t.block("members").edits() if t.block("members") else []):
             if m.get1("zone", "virtual-wan-link") not in zones:
                 zones.append(m.get1("zone", "virtual-wan-link"))
     for tbl in ("router static", "router static6"):
         for e in out.entries(tbl):
             if e.get1("sdwan") == "enable" and gone(tbl, "sdwan") and schema_valid(tbl, "sdwan-zone", tv) is not False:
+                zones = vzones.get(e.parent.parent, [])
                 if not zones:
                     _detach(e)
                     rep.add("warn", "Routing", f"{tbl} {e.name} used SD-WAN, but the old box has no SD-WAN members; route left out.",

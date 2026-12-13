@@ -284,9 +284,10 @@ class ReviewFixes(unittest.TestCase):
         t2 = "object network W\n host 1.1.1.1\nobject network X\n host 2.2.2.2\n"
         x = t2.index("object network X")
         sp2 = [(0, x, ""), (x, len(t2), "")]     # as two places (not merged here)
-        with self.assertRaises(ValueError) as cm:               # multi-line blocks in two places: one at a time
-            snippet.apply(t2, sp2, t2, t2.replace("1.1.1.1", "3.3.3.3"))
-        self.assertIn("one at a time", str(cm.exception))
+        self.assertEqual(snippet.apply(t2, sp2, t2, t2.replace("1.1.1.1", "3.3.3.3")), t2.replace("1.1.1.1", "3.3.3.3"))
+        with self.assertRaises(ValueError) as cm:               # line count changed: refused, naming the counts
+            snippet.apply(t2, sp2, t2, t2 + " description d\n")
+        self.assertIn("2 places (2 + 2 lines): keep 4 lines", str(cm.exception))
 
     def test_asa_interface_by_port(self):                       # 2
         load(fx("asa", "asa922-lab-main.cfg"))
@@ -351,7 +352,7 @@ class ReviewFixes(unittest.TestCase):
         import base64
         raw = base64.b64encode(b"addrObjId_1=WEB&addrObjComment_1=a%0D%0Ab&addrObjIp1_1=10.0.0.1&addrObjId_2=DB&")
         text, kind = snippet.as_text(raw)
-        self.assertIn("addrObjComment_1=a%0D%0Ab\n", text)
+        self.assertIn("addrObjComment_1=a\\r\\nb\n", text)
         self.assertEqual(len(text.splitlines()), 4)
         self.assertEqual(snippet.to_raw(text, kind, raw), raw)
         new = base64.b64decode(snippet.to_raw(text.replace("10.0.0.1", "10.0.0.9"), kind, raw))
@@ -384,6 +385,189 @@ class RuleNotObject(unittest.TestCase):
         pan = "set address WEB ip-netmask 10.0.0.1/32\nset rulebase security rules WEB action allow\n"
         sp = snippet.find(pan, "plain", "paloalto", "WEB", "mr")
         self.assertEqual([pan[a:b] for a, b, _ in sp], ["set rulebase security rules WEB action allow\n"])
+
+
+def cli_paste(j):
+    """index.html's cliPaste (with vsec) run in node on a /api/snippet reply."""
+    import json, shutil, subprocess
+    if not shutil.which("node"):
+        raise unittest.SkipTest("node not installed")
+    with open(os.path.join(HERE, "index.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    js = re.search(r"^const vsec = .*$", page, re.M).group() + "\n" + re.search(r"^function cliPaste\(j\) \{.*?^\}$", page, re.M | re.S).group()
+    js += f"\nprocess.stdout.write(cliPaste({json.dumps(j)}));"
+    return subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout
+
+
+class SecondReview(unittest.TestCase):
+    def test_multi_place_multi_line_items_save(self):           # 1
+        load(fx("asa", "asa98-dc-synthetic.cfg"))
+        j = app.edit_src("/api/snippet", {"hint": "ma", "name": "WEB-REAL"})
+        self.assertEqual(len(j["spans"]), 2)
+        app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"].replace("10.60.0.10", "10.60.0.11")})
+        t = snippet.as_text(app.STATE["src_raw"])[0]
+        self.assertIn("object network WEB-REAL\n host 10.60.0.11\n", t)
+        self.assertIn("object network WEB-REAL\n nat (dmz,outside) static 203.0.113.10\n", t)
+        j = app.edit_src("/api/snippet", {"hint": "ma", "name": "WEB-REAL"})
+        with self.assertRaises(ValueError) as cm:
+            app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"] + " description x\n"})
+        self.assertIn("(2 + 2 lines): keep 4 lines", str(cm.exception))
+        data = fx("sonicwall", "ark-synthetic-sonicos7.exp")
+        load(data, "a.exp")
+        j = app.edit_src("/api/snippet", {"hint": "mi", "name": "X0"})
+        self.assertGreater(len(j["spans"]), 1)
+        app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
+        self.assertEqual(app.STATE["src_raw"], data)
+
+    def test_every_multi_place_item_saves(self):                # 1, over every fixture row
+        for f in fixture_files():
+            with open(f, "rb") as fh:
+                data = fh.read()
+            out = load(data, os.path.basename(f))
+            for body in rows(out, 10 ** 6):
+                load(data, os.path.basename(f))
+                j = app.edit_src("/api/snippet", body)
+                if len(j["spans"]) < 2:
+                    continue
+                with self.subTest(file=os.path.basename(f), row=body["name"]):
+                    app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
+                    if j["vendor"] in ("fortigate", "asa", "paloalto") or j["kind"] == "exp":
+                        self.assertEqual(app.STATE["src_raw"], data)
+                    j = app.edit_src("/api/snippet", body)
+                    ln = j["text"].splitlines(keepends=True)
+                    k = next(i for i, x in enumerate(ln) if x.strip() and x.strip() not in ("next", "end", "}") and not x.strip().startswith("edit "))
+                    ln[k] = ln[k].rstrip("\r\n") + (" " if j["kind"] != "exp" else "9") + "\n"     # one line changed
+                    app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": "".join(ln)})
+
+    def test_exp_v6_rule_and_name_kinds(self):                  # 2
+        t, k = snippet.as_text(fx("sonicwall", "ark-synthetic-sonicos7.exp"))
+        sp = snippet.find(t, k, "sonicwall", "LAN to Internet", "mr")
+        got = "".join(t[s:e] for s, e, _ in sp)
+        self.assertIn("policyName_0=LAN to Internet\n", got)
+        self.assertNotIn("V6_", got)
+        x = "addrObjId_1=WEB\naddrObjIp1_1=10.0.0.1\npolicyName_0=WEB\npolicyAction_0=2\npolicyActionV6_0=1\n"
+        self.assertEqual("".join(x[s:e] for s, e, _ in snippet.find(x, "plain", "sonicwall", "WEB", "mr")), "policyName_0=WEB\npolicyAction_0=2\n")
+        self.assertEqual("".join(x[s:e] for s, e, _ in snippet.find(x, "plain", "sonicwall", "WEB", "ma")), "addrObjId_1=WEB\naddrObjIp1_1=10.0.0.1\n")
+
+    def test_exp_line_break_edit_round_trip(self):              # 3
+        import base64
+        raw = base64.b64encode(b"loginBanner_0=Authorised%0D%0Ause only!&addrObjId_1=A%5CB&x_1=1&")
+        text, kind = snippet.as_text(raw)
+        self.assertIn("loginBanner_0=Authorised\\r\\nuse only!\n", text)
+        self.assertEqual(snippet.to_raw(text, kind, raw), raw)
+        new = base64.b64decode(snippet.to_raw(text.replace("use only", "staff only").replace("x_1=1", "x_1=2"), kind, raw))
+        self.assertEqual(new, b"loginBanner_0=Authorised%0D%0Astaff%20only%21&addrObjId_1=A%5CB&x_1=2&")
+        new = base64.b64decode(snippet.to_raw(text.replace("Authorised", "Auth\\\\x"), kind, raw))
+        self.assertIn(b"loginBanner_0=Auth%5Cx%0D%0Ause", new)
+
+    def test_container_size_caps(self):                         # 4
+        import io, tarfile, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("a.cfg", b"sysname A\n")
+            z.writestr("pad.bin", b"\0" * (65 * 2 ** 20))
+        with self.assertRaises(ValueError):
+            snippet.to_raw("sysname B\n", "zip", buf.getvalue())
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for n, d in (("Entities.xml", b"<a/>"), ("pad", b"\0" * 4096)):
+                ti = tarfile.TarInfo(n); ti.size = len(d); t.addfile(ti, io.BytesIO(d))
+        self.assertTrue(snippet.to_raw("<b/>", "tar", buf.getvalue()))
+        cap, snippet._CAP = snippet._CAP, 4000                 # the total cap, checked from the headers before reading
+        try:
+            with self.assertRaises(ValueError):
+                snippet.to_raw("<b/>", "tar", buf.getvalue())
+        finally:
+            snippet._CAP = cap
+
+    def test_panos_brace_rule(self):                            # 5
+        t = fx("paloalto", "panos-batfish-destination-nat-brace.txt").decode()
+        sp = snippet.find(t, "plain", "paloalto", "PERMIT_ALL", "mr")
+        self.assertEqual(len(sp), 1)
+        self.assertTrue(t[sp[0][0]:sp[0][1]].lstrip().startswith("PERMIT_ALL {"))
+        b = "address {\n  PERMIT_ALL {\n    ip-netmask 1.1.1.1;\n  }\n}\n"
+        self.assertEqual(snippet.find(b, "plain", "paloalto", "PERMIT_ALL", "mr"), [])
+
+    def test_multi_vdom_global_items(self):                     # 6
+        t = fx("fortigate", "fgt72-hq-vdom.conf").decode()
+        g = next(b for b in snippet.fgt_blocks(t) if b["global"] and b["section"] == "system interface")
+        load(fx("fortigate", "fgt72-hq-vdom.conf"))
+        j = app.edit_src("/api/snippet", {"hint": "if", "name": g["name"]})
+        self.assertEqual(j["section"], "system interface (global)")
+        out = cli_paste(j)
+        self.assertTrue(out.startswith("config global\nconfig system interface\n"), out[:80])
+        self.assertTrue(out.endswith("next\nend\nend\n"))
+        app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"].replace("next", "    set description \"x\"\n    next", 1)})
+        v = next(b for b in snippet.fgt_blocks(t) if b["vdom"] and b["section"] == "firewall address")
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": v["name"]})
+        self.assertTrue(cli_paste(j).startswith(f"config vdom\nedit {v['vdom']}\nconfig firewall address\n"))
+        load(fx("fortigate", "fgt72-small.conf"))
+        j = app.edit_src("/api/snippet", {"hint": "if", "name": app.STATE and next(b["name"] for b in snippet.fgt_blocks(fx("fortigate", "fgt72-small.conf").decode()) if b["section"] == "system interface")})
+        self.assertEqual(j["section"], "system interface")
+        self.assertTrue(cli_paste(j).startswith("config system interface\n"))
+
+class AppendMerge(unittest.TestCase):
+    """/api/source/append merges into the file (cliadd): no object twice; saves keep merges, renames, hits, VDOM, edits."""
+    GRP = 'config firewall addrgrp\n    edit "partners"\n        append member "partner-2" "office-lan"\n    next\nend\n' \
+          'config firewall address\n    edit "zz-new"\n        set subnet 9.9.9.9 255.255.255.255\n    next\nend'
+
+    def test_existing_group_merged(self):
+        load(fx("fortigate", "fgt74-vigil-demo.conf"))
+        out = app.edit_src("/api/source/append", {"text": self.GRP})
+        g = [x for x in out["summary"]["addrgrps"] if x["name"] == "partners"]
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0]["members"], ["partner-1", "partner-2", "office-lan"])
+        m = [x for x in app.source_model()["addr_groups"] if x["name"] == "partners"]
+        self.assertEqual([x["members"] for x in m], [["partner-1", "partner-2", "office-lan"]])
+        text = app.STATE["src"].text
+        a = text.index("config firewall address\n")
+        self.assertLess(a, text.index('edit "zz-new"'))
+        self.assertLess(text.index('edit "zz-new"'), text.index("\nend", a))
+        self.assertEqual(text.count("config firewall address\n"), 1)
+        self.assertEqual(len(app.edit_src("/api/snippet", {"hint": "ag", "name": "partners"})["spans"]), 1)
+
+    def test_crlf_kept(self):
+        load(fx("fortigate", "fgt74-vigil-demo.conf").replace(b"\n", b"\r\n"))
+        app.edit_src("/api/source/append", {"text": self.GRP})
+        raw = app.STATE["src_raw"]
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+        self.assertIn(b'set member "partner-1" "partner-2" "office-lan"\r\n', raw)
+
+    def test_set_unset_and_nested(self):
+        import cliadd
+        t = 'config firewall policy\n    edit 1\n        set name "a"\n        set comments "c"\n        config x\n            edit 1\n            next\n        end\n    next\nend\n'
+        r = cliadd.merge(t, 'config firewall policy\nedit 1\nset name "b"\nunset comments\nconfig x\nedit 2\nnext\nend\nnext\nend\nconfig system dns\nset primary 1.1.1.1\nend')
+        self.assertEqual(r, 'config firewall policy\n    edit 1\n        set name "b"\n        config x\n            edit 2\n            next\n        end\n'
+                            '    next\nend\nconfig system dns\n    set primary 1.1.1.1\nend\n')
+
+    def test_save_keeps_session(self):
+        load(fx("fortigate", "fgt74-vigil-demo.conf"))
+        m, hist = app.source_model(), app.STATE["merge_hist"]
+        req = {"kind": "addr_group", "mode": "prefix", "a": "G_", "b": "", "vendor": None}
+        app.names.bulk_rename(m, history=hist, **req)
+        hist[-1]["req"] = req
+        app.STATE["hits"] = {"1": 7}
+        app.apply_hits(m)
+        out = app.edit_src("/api/source/append", {"text": self.GRP})
+        self.assertEqual(out["renames_done"][0]["map"]["partners"], "G_partners")
+        self.assertEqual(out["last_op"], "rename")
+        self.assertEqual(out["hits"], {"1": 7})
+        self.assertIn("G_partners", [g["name"] for g in app.source_model()["addr_groups"]])
+        j = app.edit_src("/api/snippet", {"hint": "ag", "name": "G_partners"})     # the renamed row still finds its lines
+        self.assertIn('edit "partners"', j["text"])
+        st = app.project_state({})
+        self.assertEqual(st["edits"], 1)
+        app._restore(st, st["src"], st["tgt"], st["src"]["raw"], "fortigate")
+        self.assertEqual(app.session_payload()["edits"], 1)
+
+    def test_save_keeps_vdom(self):
+        load(fx("fortigate", "fgt72-hq-vdom.conf"))
+        vd = app.migrate.module("fortigate").vdoms(app.STATE["src_raw"])[-1]
+        app.STATE.update(src_vdom=vd, src_model=None)
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": app.source_model()["addresses"][0]["name"]})
+        out = app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
+        self.assertEqual((app.STATE["src_vdom"], out["vdom"]), (vd, vd))
+
 
 if __name__ == "__main__":
     unittest.main()

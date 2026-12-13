@@ -765,6 +765,65 @@ end
         self.assertEqual((v4, v6), ([], []))
         self.assertTrue(any("no SD-WAN members" in i["msg"] for i in r["issues"]))
 
+    def test_sdwan_route_zones_from_own_vdom(self):
+        # SD-WAN zone ISP lives in VDOM root only; VDOM B's 'set sdwan enable' route must be skipped, not get ISP
+        old = """#config-version=FG100E-6.4.7-FW-build1911-210824:opmode=0:vdom=1:user=admin
+config vdom
+edit root
+next
+edit B
+next
+end
+config global
+config system interface
+    edit "wan1"
+        set vdom "root"
+        set ip 192.0.2.2 255.255.255.0
+        set type physical
+    next
+    edit "dmz"
+        set vdom "B"
+        set ip 10.0.0.1 255.255.255.0
+        set type physical
+    next
+end
+end
+config vdom
+edit root
+config system sdwan
+    set status enable
+    config zone
+        edit "ISP"
+        next
+    end
+    config members
+        edit 1
+            set interface "wan1"
+            set zone "ISP"
+        next
+    end
+end
+config router static
+    edit 4
+        set sdwan enable
+    next
+end
+next
+edit B
+config router static
+    edit 5
+        set sdwan enable
+    next
+end
+next
+end
+"""
+        r = convert.convert(old, NEW, MAP, {"header": "target"})
+        c = convert.load(r["conf"])
+        routes = {e.name: e.get("sdwan-zone") for e in c.entries("router static")}
+        self.assertEqual(routes, {"4": ["ISP"]})
+        self.assertTrue(any("router static 5" in i["msg"] and "no SD-WAN members" in i["msg"] for i in r["issues"]))
+
     def test_av_quarantine_is_carried(self):
         old = OLD.replace("FG100E-7.0.12", "FG100E-6.4.7") + """config antivirus profile
     edit "a"
