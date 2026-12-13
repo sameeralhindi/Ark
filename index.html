@@ -84,7 +84,7 @@ table.t{border-collapse:collapse;width:100%;font-size:13px}
 #ctx{position:fixed;z-index:50;background:var(--pane);border:1px solid var(--line);border-radius:4px;box-shadow:0 8px 28px #0003;padding:4px;min-width:210px;display:none}
 #ctx button{display:flex;gap:8px;width:100%;border:0;background:none;text-align:left;padding:6px 10px;border-radius:3px;align-items:center}#ctx button:hover,#ctx button:focus-visible{background:var(--acc2)}
 #ctx hr{border:0;border-top:1px solid var(--line);margin:3px 0}
-dialog{background:var(--pane);color:var(--fg);border:1px solid var(--line);border-radius:4px;width:min(620px,94vw);padding:18px 20px;max-height:86vh}dialog::backdrop{background:#0009}
+dialog{background:var(--pane);color:var(--fg);border:1px solid var(--line);border-radius:4px;width:min(620px,94vw);padding:18px 20px;max-height:86vh}dialog::backdrop{background:#0009}dialog.wide{width:min(1000px,96vw)}textarea.cli{width:100%;height:56vh;margin-top:10px;font:12.5px/1.45 Consolas,"Cascadia Mono",monospace;white-space:pre;resize:vertical;tab-size:4}textarea.cli.sm{height:170px;margin-top:6px}textarea.cli.ed{outline:2px solid var(--acc)}.polgrid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-top:8px}@media(max-width:1200px){.polgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 dialog ul{padding-left:18px;margin:6px 0}dialog li{margin:3px 0}
 #toast{position:fixed;bottom:18px;right:18px;color:#fff;padding:9px 15px;border-radius:4px;display:none;z-index:60;max-width:460px;background:#1f2937}
 #busy{position:fixed;inset:0;background:#0004;display:none;place-items:center;z-index:55}#busy div{background:var(--pane);border:1px solid var(--line);padding:14px 20px;border-radius:4px}
@@ -181,6 +181,7 @@ details.card>summary{cursor:pointer}.opt label{display:flex;gap:6px;align-items:
  <nav class="steps" id="steps"></nav>
  <input class="hsearch" id="q" placeholder="Search this page  (Ctrl+F)" autocomplete="off">
  <button class="hbtn" title="Save or open a project (both files and every choice, encrypted for this Windows user)" onclick="projMenu(this)" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-file"/></svg><span class="small">Project</span></button>
+ <button class="hbtn" title="Address / service object generators and a policy builder (FortiGate CLI)" onclick="go('tools')" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-copy"/></svg><span class="small">Tools</span></button>
  <button class="hbtn" title="Make a safe copy of a config to share (removes passwords, keys, real IPs and names)" onclick="go('sanitize')" style="display:flex;gap:5px;align-items:center"><svg class="ic"><use href="#i-shield"/></svg><span class="small">Sanitize</span></button>
  <button class="hbtn" title="Guide: steps, export / load per vendor, limits, checklist (printable)" onclick="guide()"><svg class="ic"><use href="#i-help"/></svg></button>
  <button class="hbtn" id="theme" title="Switch light / dark"><svg class="ic"><use href="#i-moon"/></svg></button>
@@ -271,7 +272,7 @@ applyTheme(store("theme") || "light");
 const STEPS = [["home", "Files"], ["summary", "Summary"], ["map", "Map ports"], ["review", "Review"], ["export", "Export"]];
 const GS = {home: 3, summary: 2, map: 2, review: 5, export: 4};   // guide.html section (id="sN") per step
 function canGo(v) {
-  if (v === "home" || v === "sanitize" || v === "compare" || v === "batch") return true;
+  if (v === "home" || v === "sanitize" || v === "compare" || v === "batch" || v === "tools") return true;
   if (v === "summary") return !!(S.sum || S.msum);
   if (v === "map") return !!((S.sum || S.msum) && S.tgtVendor && S.tgt);
   return cross() ? !!S.mig : !!S.res;
@@ -300,7 +301,7 @@ function render() {
   const key = VIEW + "/" + TAB + "/" + RTAB, tw = () => document.querySelectorAll("#view .twrap");
   const keep = key === RKEY ? [...tw()].map(e => e.scrollTop) : [];   // same screen re-drawn: keep each table's scroll
   RKEY = key;
-  const f = {home, summary, map: mapView, review, export: exportView, sanitize: sanitizeView, compare: compareView, batch: batchView}[VIEW] || home;
+  const f = {home, summary, map: mapView, review, export: exportView, sanitize: sanitizeView, compare: compareView, batch: batchView, tools: toolsView}[VIEW] || home;
   $("#view").innerHTML = f(); after();
   keep.forEach((t, i) => { const e = tw()[i]; if (e) e.scrollTop = t; });
 }
@@ -409,7 +410,7 @@ async function loadFile(f, kind) {
   try {
     const j = await api("/api/" + kind, await f.arrayBuffer(), true, f.name);
     if (kind === "source") {
-      S.srcVendor = j.vendor; S.hits = {}; S.scope = {vdoms: j.vdoms, vdom: j.vdom, contexts: j.contexts};
+      S.srcVendor = j.vendor; S.hits = {}; S.scope = {vdoms: j.vdoms, vdom: j.vdom, contexts: j.contexts}; S.edits = 0;
       if (j.summary) { S.sum = j.summary; S.msum = null; S.host = j.summary.hostname; }
       else { S.msum = j.msummary; S.sum = null; S.host = j.msummary.hostname || ""; }
     } else { S.tgtVendor = j.vendor; S.tgt = j.target; S.tmodel = null; }
@@ -438,7 +439,7 @@ function table(id, cols, rows, opt) {
   const st = SORT[id] || {};
   let data = rows.slice();
   if (st.k) { const c = cols.find(c => c.k === st.k); const val = r => c && c.sort ? c.sort(r) : r[st.k]; data.sort((a, b) => { const x = val(a), y = val(b); const r = typeof x === "number" && typeof y === "number" ? x - y : natkey(Array.isArray(x) ? x.join(" ") : x ?? "").localeCompare(natkey(Array.isArray(y) ? y.join(" ") : y ?? "")); return st.d ? -r : r; }); }
-  LAST = {id, cols, rows: data, opt};
+  LAST = {id, cols, rows: data, opt}; TBL[id] = data;
   if (!rows.length) return `<div class="empty">${esc(opt.empty || "Nothing here in this backup.")}</div>`;
   return `<div class="twrap"><table class="t" data-tid="${id}"><thead><tr>${cols.map(c => `<th data-k="${c.k}" title="Sort">${esc(c.l)}${st.k === c.k ? `<span class="ar">${st.d ? "&#9660;" : "&#9650;"}</span>` : ""}</th>`).join("")}</tr></thead>
   <tbody>${data.map((r, i) => `<tr data-i="${i}"${opt.rule && opt.rule(r) != null && opt.rule(r) !== "" ? ` data-rule="${esc(opt.rule(r))}"` : ""} class="${opt.off && opt.off(r) ? "off" : ""}">${cols.map(c => `<td class="${c.cls || ""}">${c.f ? c.f(r) : esc(r[c.k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
@@ -471,7 +472,7 @@ function summary() {
   if (!S.sum && S.msum) return msummaryView();
   const s = S.sum;
   return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(s.hostname || s.model)}</h1><span class="tag n">${esc(s.model)}</span><span class="tag n num">FortiOS ${esc(s.version)}</span>${S.mergeHist.length ? `<span class="tag warn" title="This summary shows the file as loaded. Merges apply to the conversion; merged objects are greyed.">before merges (${S.mergeHist.length})</span>` : ""}<span class="sp"></span>
-   <button class="sm noprint" onclick="download('summary.xlsx')">${ic("dl")} Excel</button><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
+   ${srcBar()}<button class="sm noprint" onclick="download('summary.xlsx')">${ic("dl")} Excel</button><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
   <div class="tabs noprint">${TABS.map(([k, l]) => `<button class="${TAB === k ? "on" : ""}" onclick="go('summary','${k}')">${l}${k !== "overview" && tabCount(k) != null ? `<em>${tabCount(k)}</em>` : ""}</button>`).join("")}</div>
   ${({overview: sOverview, interfaces: sIfaces, routing: sRouting, policies: sPolicies, vpn: sVpn, addresses: sAddr, services: sSvc, nat: sNat, profiles: sProf, users: sUsers, duplicates: dupView}[TAB] || sOverview)()}`;
 }
@@ -1047,7 +1048,7 @@ function msummaryView() {
     duplicates: dupView,
     notes: () => notesList(m.notes),
   };
-  return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(m.hostname || m.model || VL[m.vendor])}</h1><span class="tag n">${esc(VL[m.vendor])}</span>${m.version ? `<span class="tag n num">${esc(m.version)}</span>` : ""}<span class="sp"></span><button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
+  return `<div class="row" style="margin-bottom:8px"><h1 style="margin:0">${esc(m.hostname || m.model || VL[m.vendor])}</h1><span class="tag n">${esc(VL[m.vendor])}</span>${m.version ? `<span class="tag n num">${esc(m.version)}</span>` : ""}<span class="sp"></span>${srcBar()}<button class="sm noprint" onclick="print()">${ic("print")} Print</button></div>
   <div class="tabs noprint">${MTABS.map(([k, l]) => `<button class="${TAB === k ? "on" : ""}" onclick="go('summary','${k}')">${l}${cnt[k] != null ? `<em>${cnt[k]}</em>` : ""}</button>`).join("")}</div>${views[TAB]()}`;
 }
 let NLEVEL = "all";
@@ -1867,6 +1868,191 @@ document.addEventListener("contextmenu", e => {
   e.preventDefault(); menu(e.clientX, e.clientY, items);
 });
 
+/* ---------- the loaded file's own lines per item: double-click a Summary row (show, copy, edit, save) ---------- */
+const TBL = {};                                          // table id -> rows as drawn (sorted), for the double-click
+const CLI_ID = new Set(["pol", "rt", "dh", "pr", "lip", "shp", "mr"]);   // rows found by id, not name
+function cliTerms(tid, r) {      // an object with no lines of its own (ASA inline host / port): the lines it came from
+  if (tid === "ma") return [String(r.value || "").split("/")[0].split("-")[0]];
+  if (tid === "ms") { const d = (r.dst || [[null]])[0] || [null]; return [r.proto && r.proto !== "ip" ? r.proto : "", d[0] != null ? String(d[0]) : r.icmp_type != null ? String(r.icmp_type) : String(r.ipproto ?? "")].filter(Boolean); }
+  return [];
+}
+document.addEventListener("dblclick", e => {
+  const tr = e.target.closest("#view table.t tbody tr");
+  if (!tr || VIEW !== "summary" || e.target.closest("a,button,input,select")) return;
+  const tid = tr.closest("table").dataset.tid, r = (TBL[tid] || [])[+tr.dataset.i];
+  if (r) { getSelection().removeAllRanges(); openCli(tid, r); }
+});
+let CLI = null;
+async function openCli(tid, r) {
+  const name = CLI_ID.has(tid) && r.id != null && r.id !== "" ? r.id : (r.name ?? r.id ?? "");
+  const body = {hint: tid, name: String(name), alt: r.port || "", terms: cliTerms(tid, r)};
+  if (tid === "mr" && Number.isInteger(r.line)) body.line = r.line;
+  try { CLI = {j: await api("/api/snippet", body), title: String(name), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
+}
+function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end, ready to paste on a box
+  if (j.vendor !== "fortigate") return j.text;
+  let p = 0, out = "", cur = null;
+  for (const [s, e, sec] of j.spans) { const t = j.text.slice(p, p += e - s); if (sec !== cur) { out += (cur ? "end\n" : "") + `config ${sec}\n`; cur = sec; } out += t; }
+  return out + (cur ? "end\n" : "");
+}
+function cliDlg() {
+  const {j, title, edit} = CLI, d = $("#dlg"), none = !j.text, n = (j.text.match(/\n/g) || []).length;
+  d.classList.add("wide"); d.onclose = () => d.classList.remove("wide");
+  d.innerHTML = `<div class="row"><h3 style="margin:0">${esc(title)}</h3>${j.section ? `<span class="tag n mono">config ${esc(j.section)}</span>` : ""}
+    ${j.derived ? `<span class="tag warn" title="Not defined in the file: Ark made this object from the values on these lines">lines it came from</span>` : ""}<span class="sp"></span>
+    <span class="mute small">${esc(VL[j.vendor] || j.vendor)} &middot; ${n} lines${j.kind === "exp" ? " &middot; .exp decoded" : j.kind !== "plain" ? " &middot; inside the ." + esc(j.kind) : ""}</span></div>
+   ${none ? `<div class="empty" style="margin-top:10px">Not in the file: a built-in object of ${esc(VL[j.vendor] || "the firewall")}, or one Ark split or made while reading.</div>`
+     : `<textarea id="clitx" class="mono cli${edit ? " ed" : ""}" spellcheck="false" aria-label="CLI" ${edit ? "" : "readonly"}>${esc(edit ? j.text : cliPaste(j))}</textarea>
+   ${edit ? `<p class="mute small" style="margin:4px 0 0">Saving changes the loaded file: the summary and the migration use it, Download edited file gets it. The original on disk is not touched.</p>` : ""}`}
+   <div class="row" style="margin-top:10px">${none ? "" : edit ? `<button class="pri" onclick="cliSave()">Save to the file</button><button onclick="CLI.edit=false;cliDlg()">Cancel</button>`
+     : `<button onclick="copy($('#clitx').value,'CLI')">${ic("copy")} Copy</button><button onclick="CLI.edit=true;cliDlg();$('#clitx').focus()">Edit</button>`}
+    <span class="sp"></span><button onclick="this.closest('dialog').close()">Close</button></div>`;
+  if (!d.open) d.showModal();
+}
+async function cliSave() {
+  busy(true, "Saving...");
+  try {
+    const j = await api("/api/snippet/save", {spans: CLI.j.spans, old: CLI.j.text, text: $("#clitx").value});
+    $("#dlg").close(); srcApply(j); render(); toast("Saved: summary and migration now use the edited file");
+  } catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function srcApply(j) {           // the old file read again (after an edit in Ark)
+  S.srcVendor = j.vendor; S.hits = {}; S.scope = {vdoms: j.vdoms, vdom: j.vdom, contexts: j.contexts}; S.edits = j.edits || 0;
+  if (j.summary) { S.sum = j.summary; S.msum = null; S.host = j.summary.hostname; } else { S.msum = j.msummary; S.sum = null; S.host = j.msummary.hostname || ""; }
+  if (j.ports) setPorts(j.ports);
+  S.res = null; S.mig = null; S.minfo = null; S.routes = null; resetRun(false);
+}
+function stripAdminPw() {
+  ask(`<h3 style="margin-top:0">Remove admin passwords?</h3><p>Every <span class="mono">set password ENC ...</span> under <span class="mono">config system admin</span> is removed from the loaded file.
+    Restored on a box, those admins log in with an <b>empty password</b>: set new ones right away.</p><p class="mute small">The file on disk is not touched; Download edited file gets the result.</p>`, "Remove", () => {
+    (async () => { busy(true, "Removing..."); try { const j = await api("/api/source/admin-pw", {}); srcApply(j); render(); toast(`Password removed from ${j.removed} admin${j.removed === 1 ? "" : "s"}`); } catch (e) { toast(e.message, true); } busy(false); })();
+  });
+}
+const srcBar = () => `<span class="mute small noprint" title="Double-click any row to see, copy or edit its lines in the file">Double-click a row for its CLI</span>
+  ${S.edits ? `<span class="tag warn" title="Edited in Ark: the summary and the migration use the edited file">edited (${S.edits})</span><button class="sm noprint" onclick="download('source')">${ic("dl")} Download edited file</button>` : ""}
+  ${S.srcVendor === "fortigate" && S.sum ? `<button class="sm noprint" title="Remove the admin passwords from the loaded file" onclick="stripAdminPw()">Remove admin passwords</button>` : ""}`;
+
+/* ---------- tools: address / service object generators, policy builder (FortiGate CLI) ---------- */
+const TL = {addr: "", aprefix: "", agroup: "", svc: "", sgroup: "", pol: {name: "", srcintf: [], dstintf: [], srcaddr: [], dstaddr: [], service: [], action: "accept", nat: false, log: true, comments: ""}};
+const fq = s => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+const IP4 = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}";
+function genAddr(input, prefix, group) {   // one per line: IP, CIDR, range, FQDN or Name,Value
+  const cli = ["config firewall address"], names = [], bad = [];
+  for (const line of input.split("\n")) {
+    let raw = line.trim(); if (!raw) continue;
+    let name = "", v = raw;
+    if (raw.includes(",")) { const i = raw.indexOf(","); name = raw.slice(0, i).trim(); v = raw.slice(i + 1).trim(); }
+    v = v.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+    const rng = v.match(new RegExp(`^(${IP4})\\s*-\\s*(${IP4})$`)), net = v.match(new RegExp(`^(${IP4})(?:/(\\d{1,2}))?$`));
+    if (net && net[2] && +net[2] > 32) { bad.push(raw); continue; }
+    if (!rng && !net && !/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(v)) { bad.push(raw); continue; }
+    name = (name || prefix + v.replace(/\//g, "_").replace(/\s+/g, "")).slice(0, 79);
+    names.push(name); cli.push(`    edit ${fq(name)}`);
+    if (rng) cli.push("        set type iprange", `        set start-ip ${rng[1]}`, `        set end-ip ${rng[2]}`);
+    else if (net) cli.push(`        set subnet ${net[1]}/${net[2] || 32}`);
+    else cli.push("        set type fqdn", `        set fqdn ${fq(v)}`);
+    cli.push("    next");
+  }
+  cli.push("end");
+  if (group && names.length) cli.push("config firewall addrgrp", `    edit ${fq(group)}`, `        set member ${names.map(fq).join(" ")}`, "    next", "end");
+  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad};
+}
+function genSvc(input, group) {            // one per line: tcp/443, udp/53, tcpudp/53, tcp/8000-8100, tcp/80;443, icmp, Name,tcp/443
+  const cli = ["config firewall service custom"], names = [], bad = [];
+  for (const line of input.split("\n")) {
+    let raw = line.trim(); if (!raw) continue;
+    let name = "", v = raw;
+    if (raw.includes(",")) { const i = raw.indexOf(","); name = raw.slice(0, i).trim(); v = raw.slice(i + 1).trim(); }
+    const m = v.toLowerCase().match(/^(tcp|udp|sctp|tcpudp|tcp\/udp|icmp|icmp6)(?:[\/ :]([\d;\s-]+))?$/);
+    const ports = m && m[2] ? m[2].split(/[;\s]+/).filter(Boolean) : [];
+    if (!m || (m[1].startsWith("icmp") ? ports.length : !ports.length) || ports.some(p => !/^\d{1,5}(-\d{1,5})?$/.test(p) || p.split("-").some(x => +x < 1 || +x > 65535))) { bad.push(raw); continue; }
+    const pr = m[1] === "tcp/udp" ? "tcpudp" : m[1];
+    name = (name || (pr === "tcpudp" ? "TCPUDP" : pr.toUpperCase()) + (ports.length ? "_" + ports.join("_") : "")).slice(0, 79);
+    names.push(name); cli.push(`    edit ${fq(name)}`);
+    if (pr.startsWith("icmp")) cli.push(`        set protocol ${pr === "icmp" ? "ICMP" : "ICMP6"}`);
+    else for (const p of pr === "tcpudp" ? ["tcp", "udp"] : [pr]) cli.push(`        set ${p}-portrange ${ports.join(" ")}`);
+    cli.push("    next");
+  }
+  cli.push("end");
+  if (group && names.length) cli.push("config firewall service group", `    edit ${fq(group)}`, `        set member ${names.map(fq).join(" ")}`, "    next", "end");
+  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad};
+}
+function polOpts() {             // what the loaded FortiGate has, for the policy pickers
+  const s = S.sum;
+  if (!s) return null;
+  const nm = a => (a || []).map(x => x.name);
+  return {intf: [...nm(s.interfaces), ...nm(s.zones), ...(s.sdwan && s.sdwan.zones ? s.sdwan.zones : []), "any"],
+    addr: ["all", ...nm(s.addresses), ...nm(s.addrgrps), ...nm(s.vips)], svc: ["ALL", ...nm(s.services), ...nm(s.svcgrps)],
+    next: Math.max(0, ...s.policies.map(p => +p.id || 0)) + 1};
+}
+function genPol(p, o) {
+  const miss = ["srcintf", "dstintf", "srcaddr", "dstaddr", "service"].filter(k => !p[k].length);
+  if (miss.length) return {cli: "", miss};
+  const l = ["config firewall policy", `    edit ${o ? o.next : 0}`];
+  if (p.name) l.push(`        set name ${fq(p.name.slice(0, 35))}`);
+  for (const k of ["srcintf", "dstintf"]) l.push(`        set ${k} ${p[k].map(fq).join(" ")}`);
+  l.push(`        set action ${p.action}`);
+  for (const k of ["srcaddr", "dstaddr"]) l.push(`        set ${k} ${p[k].map(fq).join(" ")}`);
+  l.push(`        set schedule "always"`, `        set service ${p.service.map(fq).join(" ")}`);
+  if (p.log) l.push(`        set logtraffic all`);
+  if (p.nat && p.action === "accept") l.push(`        set nat enable`);
+  if (p.comments) l.push(`        set comments ${fq(p.comments.slice(0, 1023))}`);
+  l.push("    next", "end");
+  return {cli: l.join("\n") + "\n", miss};
+}
+async function addToSrc(text) {
+  busy(true, "Adding...");
+  try { const j = await api("/api/source/append", {text}); srcApply(j); render(); toast("Added to the loaded file: it is in the summary and the migration"); }
+  catch (e) { toast(e.message, true); }
+  busy(false);
+}
+function toolOut(id, r, label) {
+  const can = S.srcVendor === "fortigate" && S.sum && !(S.scope && S.scope.vdoms && S.scope.vdoms.length);
+  return `${r.bad && r.bad.length ? `<div class="help warn">Not understood (${r.bad.length}): <span class="mono">${esc(r.bad.slice(0, 6).join(", "))}</span></div>` : ""}
+   ${r.miss && r.miss.length ? `<div class="help">Pick: ${r.miss.join(", ")}</div>` : ""}
+   <textarea class="mono cli sm" readonly aria-label="${esc(label)} CLI">${esc(r.cli)}</textarea>
+   <div class="row" style="margin-top:6px"><button ${r.cli ? "" : "disabled"} onclick="copy(TOOLCLI.${id},'CLI')">${ic("copy")} Copy</button>
+    <button ${r.cli && can ? "" : "disabled"} title="${can ? "Append to the loaded FortiGate backup (summary and migration use it)" : "Load a single-VDOM FortiGate backup as the old firewall to add to it"}" onclick="addToSrc(TOOLCLI.${id})">Add to the loaded file</button>
+    <span class="sp"></span><span class="mute small">${r.names ? r.names.length + " objects" : ""}</span></div>`;
+}
+const TOOLCLI = {};
+function msel(k, opts) {
+  const p = TL.pol, cur = p[k];
+  if (!opts) return `<input value="${esc(cur.join(" "))}" placeholder="names, space separated" oninput="TL.pol.${k}=this.value.split(/\\s+/).filter(Boolean);toolsLive()" style="width:100%">`;
+  return `<select multiple size="6" aria-label="${k}" style="width:100%" onchange="TL.pol.${k}=[...this.selectedOptions].map(o=>o.value);toolsLive()">${[...new Set(opts)].map(x => `<option ${cur.includes(x) ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>`;
+}
+function toolsView() {
+  const o = polOpts(), p = TL.pol, a = genAddr(TL.addr, TL.aprefix, TL.agroup), sv = genSvc(TL.svc, TL.sgroup), po = genPol(p, o);
+  Object.assign(TOOLCLI, {a: a.cli, s: sv.cli, p: po.cli});
+  const inp = (k, ph) => `<input value="${esc(TL[k])}" placeholder="${ph}" oninput="TL.${k}=this.value;toolsLive()" style="width:100%">`;
+  return `<div class="row" style="margin-bottom:6px"><h1 style="margin:0">Tools</h1><span class="tag n">FortiGate CLI</span><span class="sp"></span>
+    <span class="mute small">${S.sum ? `Lists from ${esc(S.sum.hostname || S.sum.model)}` : "Load a FortiGate backup to pick from its objects and add to it"}</span></div>
+  <div class="grid2"><div class="card" id="t-a"><h3>Address objects</h3>
+    <div class="grid2" style="gap:6px">${inp("aprefix", "Name prefix (optional)")}${inp("agroup", "Address group (optional)")}</div>
+    <textarea rows="6" class="mono" style="width:100%;margin-top:6px" placeholder="192.168.1.10&#10;10.10.20.0/24&#10;172.16.1.1-172.16.1.50&#10;example.com&#10;Web_Server,10.0.5.12/32" oninput="TL.addr=this.value;toolsLive()">${esc(TL.addr)}</textarea>
+    <div id="o-a">${toolOut("a", a, "Address")}</div></div>
+   <div class="card" id="t-s"><h3>Service objects</h3>
+    ${inp("sgroup", "Service group (optional)")}
+    <textarea rows="6" class="mono" style="width:100%;margin-top:6px" placeholder="tcp/443&#10;udp/53&#10;tcpudp/5060&#10;tcp/8000-8100&#10;tcp/80;443&#10;icmp&#10;Web_Alt,tcp/8080" oninput="TL.svc=this.value;toolsLive()">${esc(TL.svc)}</textarea>
+    <div id="o-s">${toolOut("s", sv, "Service")}</div></div></div>
+  <div class="card"><h3>Firewall policy${o ? ` <span class="tag n num">ID ${o.next}</span>` : ""}</h3>
+   <div class="row" style="gap:8px;flex-wrap:wrap"><input value="${esc(p.name)}" placeholder="Policy name" oninput="TL.pol.name=this.value;toolsLive()" style="flex:1;min-width:180px">
+    <select aria-label="Action" onchange="TL.pol.action=this.value;toolsLive()">${["accept", "deny"].map(x => `<option ${p.action === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+    <label class="small"><input type="checkbox" ${p.nat ? "checked" : ""} onchange="TL.pol.nat=this.checked;toolsLive()"> NAT</label>
+    <label class="small"><input type="checkbox" ${p.log ? "checked" : ""} onchange="TL.pol.log=this.checked;toolsLive()"> Log all</label>
+    <input value="${esc(p.comments)}" placeholder="Comment" oninput="TL.pol.comments=this.value;toolsLive()" style="flex:1;min-width:180px"></div>
+   <div class="polgrid">${[["srcintf", "From (interfaces / zones)", o && o.intf], ["dstintf", "To (interfaces / zones)", o && o.intf], ["srcaddr", "Source (addresses / groups)", o && o.addr],
+     ["dstaddr", "Destination (addresses / groups)", o && o.addr], ["service", "Service", o && o.svc]].map(([k, l, op]) => `<div><div class="mute small">${l}</div>${msel(k, op)}</div>`).join("")}</div>
+   <p class="mute small" style="margin:2px 0 6px">Ctrl+click to pick several &middot; groups made above appear here once added to the file</p>
+   <div id="o-p">${toolOut("p", po, "Policy")}</div></div>`;
+}
+function toolsLive() {           // redraw only the outputs, so typing keeps focus
+  const o = polOpts(), a = genAddr(TL.addr, TL.aprefix, TL.agroup), sv = genSvc(TL.svc, TL.sgroup), po = genPol(TL.pol, o);
+  Object.assign(TOOLCLI, {a: a.cli, s: sv.cli, p: po.cli});
+  $("#o-a").innerHTML = toolOut("a", a, "Address"); $("#o-s").innerHTML = toolOut("s", sv, "Service"); $("#o-p").innerHTML = toolOut("p", po, "Policy");
+}
+
 /* ---------- dialogs ---------- */
 function dialog(html) { const d = $("#dlg"); d.innerHTML = html + `<div class="row" style="margin-top:14px"><span class="sp"></span><button class="pri" onclick="this.closest('dialog').close()">Close</button></div>`; d.showModal(); }
 function about() {
@@ -1884,7 +2070,7 @@ function guide(sec) { window.open("/guide" + (sec ? "#s" + sec : ""), "_blank");
   route();
 })();
 function applySession(j) {   // what the server holds (page refresh, opened project)
-    S.srcVendor = j.src_vendor || (j.summary ? "fortigate" : ""); S.tgtVendor = j.tgt_vendor || "";
+    S.srcVendor = j.src_vendor || (j.summary ? "fortigate" : ""); S.tgtVendor = j.tgt_vendor || ""; S.edits = j.edits || 0;
     if (j.summary) { S.sum = j.summary; S.host = j.summary.hostname; }
     if (j.msummary) { S.msum = j.msummary; S.host = j.msummary.hostname || ""; }
     if (j.target) S.tgt = j.target;

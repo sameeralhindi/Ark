@@ -7,7 +7,7 @@ import base64, copy, csv, io, json, os, re, secrets, sys, threading, zipfile
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, quote, unquote
-import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, support
+import analyze, batch, convert, errors, limits, names, project, report, sanitize, migrate, model, snippet, support
 
 APP = "Ark"
 VERSION = "2026.12.06.02"     # bump on every release (date + number); a newer exe replaces an older running copy
@@ -160,6 +160,12 @@ class H(BaseHTTPRequestHandler):
         if src is not None:
             g = src.table("system global")
             host = (g.get1("hostname") if g else "") or src.head.get("model", "fortigate")
+        if what == "source":                                   # the old firewall's file, with the edits made in Ark
+            if not STATE["src_raw"]:
+                return self.send({"error": "Load the old firewall's file first."}, 400)
+            base, dot, ext = STATE["src_name"].rpartition(".")
+            nm = f"{base} (edited).{ext}" if dot else f"{STATE['src_name'] or 'config'} (edited).conf"
+            return self.file(STATE["src_raw"], nm, "application/octet-stream")
         if what == "batch.zip":
             if not STATE["batch"]:
                 return self.send({"error": "Run a batch first."}, 400)
@@ -233,21 +239,10 @@ class H(BaseHTTPRequestHandler):
     def post(self, u, data):
         name = unquote(self.headers.get("X-Name", ""))[:200]
         if u.path == "/api/source":
-            vendor = migrate.detect(data)
-            if not vendor:
-                raise ValueError(NOT_RECOGNISED)
-            STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
-                         merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", equiv=None)
-            if vendor == "fortigate" and decode(data).lstrip("﻿").startswith("#config-version="):
-                c = convert.load(decode(data), name)
-                STATE.update(src=c)
-                out = {"vendor": vendor, "summary": fgt_summary(c), **scopes()}
-                if STATE["tgt"] is not None:
-                    out["ports"] = ports_payload()
-                return self.send(out)
-            m = migrate.read(vendor, raw_in(vendor, data), name)
-            STATE.update(src=None, src_model=m)
-            return self.send({"vendor": vendor, "msummary": msummary(m), **scopes()})
+            STATE["src_edits"] = 0
+            return self.send(load_src(data, name))
+        if u.path in ("/api/snippet", "/api/snippet/save", "/api/source/admin-pw", "/api/source/append"):
+            return self.send(edit_src(u.path, json.loads(data or b"{}")))
         if u.path == "/api/vdom":                     # FortiGate multi-VDOM: the model path reads this VDOM (FGT -> FGT engine: all)
             body = json.loads(data or b"{}")
             v = str(body.get("vdom") or "") if isinstance(body, dict) else ""
@@ -592,7 +587,7 @@ class H(BaseHTTPRequestHandler):
 
 def session_payload():
     """What is loaded, for a refreshed page (GET /api/session) and an opened project."""
-    out = {}
+    out = {"edits": STATE.get("src_edits", 0)}
     if STATE["src"] is not None:
         out["summary"] = fgt_summary(STATE["src"])
     if STATE["tgt"] is not None:
@@ -621,12 +616,85 @@ def session_payload():
     return out
 
 
+def load_src(data, name):
+    """Read an old-firewall upload into STATE -> what the page needs (also after an edit in Ark)."""
+    vendor = migrate.detect(data)
+    if not vendor:
+        raise ValueError(NOT_RECOGNISED)
+    STATE.update(src_name=name, result=None, mig=None, mig_req=None, src_vendor=vendor, src_raw=data, src_model=None,
+                 merge_hist=[], delta=None, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", equiv=None)
+    if vendor == "fortigate" and decode(data).lstrip("\ufeff").startswith("#config-version="):
+        c = convert.load(decode(data), name)
+        STATE.update(src=c)
+        out = {"vendor": vendor, "summary": fgt_summary(c), **scopes()}
+        if STATE["tgt"] is not None:
+            out["ports"] = ports_payload()
+    else:
+        m = migrate.read(vendor, raw_in(vendor, data), name)
+        STATE.update(src=None, src_model=m)
+        out = {"vendor": vendor, "msummary": msummary(m), **scopes()}
+    return dict(out, edits=STATE.get("src_edits", 0))
+
+
+def edit_src(path, body):
+    """Summary item CLI: show it, save an edit, strip admin passwords, append new CLI. Edits re-read the file, so the
+    summary and the migration use the edited file; the download is the edited file."""
+    if not STATE["src_raw"]:
+        raise ValueError("Load the old firewall's file first.")
+    if not isinstance(body, dict):
+        raise ValueError("Bad request.")
+    vendor, raw = STATE["src_vendor"], STATE["src_raw"]
+    text, kind = snippet.as_text(raw)
+    if path == "/api/snippet":
+        spans = []
+        for n in (body.get("name"), body.get("alt")):
+            if n not in (None, ""):
+                spans = snippet.find(text, kind, vendor, str(n), str(body.get("hint") or ""))
+                if spans:
+                    break
+        if not spans and isinstance(body.get("line"), int) and body["line"] > 0:
+            spans = snippet.find(text, kind, vendor, "", "", body["line"])
+        derived = False
+        terms = body.get("terms")
+        if not spans and isinstance(terms, list) and all(isinstance(t, str) for t in terms):
+            spans, derived = snippet.uses(text, terms), True
+        sec = next((x[2] for x in spans if x[2]), "")
+        return {"spans": [[s, e, c] for s, e, c in spans], "text": "".join(text[s:e] for s, e, _ in spans), "section": sec,
+                "kind": kind, "vendor": vendor, "derived": derived and bool(spans)}
+    if vendor != "fortigate" and path != "/api/snippet/save":
+        raise ValueError("This works on a FortiGate backup.")
+    if path == "/api/snippet/save":
+        spans = body.get("spans")
+        if not isinstance(spans, list) or not spans or not all(isinstance(x, list) and len(x) == 3 and isinstance(x[0], int) and isinstance(x[1], int) for x in spans):
+            raise ValueError("spans must be a list of [start, end, section].")
+        spans = [(s, e, str(c)) for s, e, c in spans]
+        if any(not 0 <= s <= e <= len(text) for s, e, _ in spans) or any(spans[i][1] > spans[i + 1][0] for i in range(len(spans) - 1)):
+            raise ValueError("The file changed since this item was opened. Open it again.")
+        new = snippet.apply(text, spans, str(body.get("old") or ""), str(body.get("text") or "").replace("\r\n", "\n"))
+    elif path == "/api/source/admin-pw":
+        new, n = snippet.strip_admin_passwords(text)
+        if not n:
+            raise ValueError("No admin password in this file.")
+    else:
+        add = str(body.get("text") or "").replace("\r\n", "\n").strip("\n")
+        if not add:
+            raise ValueError("Nothing to add.")
+        if migrate.module("fortigate").vdoms(raw):
+            raise ValueError("Adding to a multi-VDOM backup is not supported: paste it into the VDOM on the box.")
+        new = text.rstrip("\n") + "\n" + add + "\n"
+    STATE["src_edits"] = STATE.get("src_edits", 0) + 1
+    out = load_src(snippet.to_raw(new, kind, raw), STATE["src_name"])
+    if path == "/api/source/admin-pw":
+        out["removed"] = n
+    return out
+
+
 def reset():
     """Forget everything loaded (/api/clear, and before a project is opened)."""
     STATE.update(src=None, src_name="", tgt=None, tgt_name="", result=None, src_vendor="", src_raw=b"", src_model=None,
                  tgt_vendor="", tgt_model=None, mig=None, mig_req=None, merge_hist=[], cmp={}, delta=None,
                  conv_opts={}, vpn_key_names={}, review=None, hits={}, hit_aces={}, src_vdom="", errors=None,
-                 batch=None, tgt_raw=b"", equiv=None, tgt_model_name="")
+                 batch=None, tgt_raw=b"", equiv=None, tgt_model_name="", src_edits=0)
 
 
 def fgt_summary(c):
