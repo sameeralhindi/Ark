@@ -31,7 +31,7 @@ def rows(out, n=2):
     tables, src = (sw.FGT_TABLES, out["summary"]) if "summary" in out else (sw.M_TABLES, out["msummary"])
     for tid, k in tables.items():
         for r in (src.get(k) or [])[:n]:
-            yield {"hint": tid, "name": sw.key(tid, r), "alt": r.get("port") or "", "terms": sw.terms(tid, r)}
+            yield sw.request(tid, r)
 
 
 def counts(out):
@@ -266,6 +266,124 @@ class Containers(unittest.TestCase):
         new = self._round(raw, "huawei", nm, line, line + " ")
         with zipfile.ZipFile(io.BytesIO(new)) as z:
             self.assertEqual(z.read("readme.txt"), b"keep me")
+
+
+class ReviewFixes(unittest.TestCase):
+    """Regressions for the reviewed findings (1-9)."""
+
+    def test_multi_span_lines_never_move(self):                 # 1
+        t = "set address WEB ip-netmask 10.0.0.1/32\nset address DB ip-netmask 10.0.0.2/32\nset address WEB description x\n"
+        sp = snippet.find(t, "plain", "paloalto", "WEB")
+        self.assertEqual(len(sp), 2)
+        old = "".join(t[s:e] for s, e, _ in sp)
+        out = snippet.apply(t, sp, old, old.replace("10.0.0.1", "10.0.0.9").replace(" x", " y"))
+        self.assertEqual(out, t.replace("10.0.0.1", "10.0.0.9").replace(" x", " y"))
+        with self.assertRaises(ValueError):                     # a line added: refused, never piled at the first place
+            snippet.apply(t, sp, old, old + "set address WEB tag z\n")
+        self.assertEqual(snippet.apply(t, sp, old, ""), "set address DB ip-netmask 10.0.0.2/32\n")
+        t2 = "object network W\n host 1.1.1.1\nobject network X\n host 2.2.2.2\n"
+        x = t2.index("object network X")
+        sp2 = [(0, x, ""), (x, len(t2), "")]     # as two places (not merged here)
+        with self.assertRaises(ValueError) as cm:               # multi-line blocks in two places: one at a time
+            snippet.apply(t2, sp2, t2, t2.replace("1.1.1.1", "3.3.3.3"))
+        self.assertIn("one at a time", str(cm.exception))
+
+    def test_asa_interface_by_port(self):                       # 2
+        load(fx("asa", "asa922-lab-main.cfg"))
+        j = app.edit_src("/api/snippet", {"hint": "mi", "name": "outside", "alt": "GigabitEthernet0/0"})
+        self.assertTrue(j["text"].startswith("interface GigabitEthernet0/0\n"))
+        self.assertIn(" nameif outside", j["text"])
+
+    def test_rule_rows_never_a_file_line(self):                 # 3
+        data = fx("asa", "asa922-lab-main.cfg")
+        out = load(data)
+        rules = {r["id"]: r for r in app.STATE["src_model"]["rules"]}
+        for r in out["msummary"]["rules"]:
+            j = app.edit_src("/api/snippet", sw.request("mr", r))
+            self.assertTrue(j["text"].startswith("access-list "), r["id"])
+            self.assertIn(rules[r["id"]]["ace"], j["text"])
+        self.assertEqual(app.edit_src("/api/snippet", {"hint": "mr", "name": "", "alt": "1", "line": 1})["text"], "")
+        load(fx("sonicwall", "pryorda-sample-export.exp"))
+        self.assertEqual(app.edit_src("/api/snippet", {"hint": "mr", "name": "", "alt": "0"})["text"], "")
+
+    def test_exp_matches_name_keys_only(self):                  # 4
+        t = "zoneObjId_1=LAN\nzoneObjZoneType_1=0\npolicySrcZone_0=LAN\naddrObjId_1=WEB\naddrObjV6Id_1=WEB6\naddro_atomToGrp_1=G\n"
+        self.assertEqual(snippet.find(t, "plain", "sonicwall", "0"), [])
+        self.assertEqual(["".join(t[s:e] for s, e, _ in snippet.find(t, "plain", "sonicwall", "LAN"))], ["zoneObjId_1=LAN\nzoneObjZoneType_1=0\n"])
+        self.assertEqual("".join(t[s:e] for s, e, _ in snippet.find(t, "plain", "sonicwall", "WEB")), "addrObjId_1=WEB\n")
+        load(fx("sonicwall", "pryorda-sample-export.exp"))
+        self.assertEqual(app.edit_src("/api/snippet", {"hint": "mz", "name": "LAN"})["text"], "")   # was the rule's policySrcZone_0
+
+    def test_invalid_xml_refused(self):                         # 5
+        for v, f in (("sophos", "sfos-synthetic-full.xml"), ("paloalto", "panos-synthetic-11.1.xml")):
+            data = fx(v, f)
+            out = load(data, f)
+            j = app.edit_src("/api/snippet", next(rows(out, 1)))
+            self.assertTrue(j["text"])
+            with self.assertRaises(ValueError) as cm:
+                app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"] + "<broken"})
+            self.assertIn("not valid XML", str(cm.exception))
+            self.assertEqual(app.STATE["src_raw"], data)
+            self.assertEqual(counts(app.load_src(app.STATE["src_raw"], f)), counts(out))
+
+    def test_latin1_bytes_kept(self):                           # 6
+        data = fx("fortigate", "fgt72-small.conf").replace(b"\nend\n", b"\nend\n#caf\xe9\n", 1)
+        out = load(data)
+        name = out["summary"]["addresses"][0]["name"]
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": name})
+        app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
+        self.assertEqual(app.STATE["src_raw"], data)
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": name})
+        app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"].replace("next", '    set comment "x"\n    next', 1)})
+        self.assertIn(b"#caf\xe9\n", app.STATE["src_raw"])
+
+    def test_failed_save_restores_whole_session(self):          # 7
+        data = fx("fortigate", "fgt72-small.conf")
+        out = load(data)
+        app.STATE.update(hits={"1": 5}, merge_hist=["m"], review={"r": 1}, equiv=("x", 1))
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": out["summary"]["addresses"][0]["name"]})
+        with self.assertRaises(ValueError):
+            app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": "\x00junk"})
+        self.assertEqual((app.STATE["hits"], app.STATE["merge_hist"], app.STATE["review"], app.STATE["equiv"]),
+                         ({"1": 5}, ["m"], {"r": 1}, ("x", 1)))
+
+    def test_exp_line_break_values(self):                       # 8
+        import base64
+        raw = base64.b64encode(b"addrObjId_1=WEB&addrObjComment_1=a%0D%0Ab&addrObjIp1_1=10.0.0.1&addrObjId_2=DB&")
+        text, kind = snippet.as_text(raw)
+        self.assertIn("addrObjComment_1=a%0D%0Ab\n", text)
+        self.assertEqual(len(text.splitlines()), 4)
+        self.assertEqual(snippet.to_raw(text, kind, raw), raw)
+        new = base64.b64decode(snippet.to_raw(text.replace("10.0.0.1", "10.0.0.9"), kind, raw))
+        self.assertEqual(new, b"addrObjId_1=WEB&addrObjComment_1=a%0D%0Ab&addrObjIp1_1=10.0.0.9&addrObjId_2=DB&")
+
+    def test_container_member_as_readers_pick(self):            # 9
+        import io, tarfile, zipfile, huawei
+        xml = fx("sophos", "sample1-objects-rules.xml")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            d = tarfile.TarInfo("x/Entities.xml"); d.type = tarfile.DIRTYPE; t.addfile(d)
+            ti = tarfile.TarInfo("x/ENTITIES.XML"); ti.size = len(xml); t.addfile(ti, io.BytesIO(xml))
+        self.assertEqual(snippet.as_text(buf.getvalue()), (xml.decode(), "tar"))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("notes.bin", b"x"); z.writestr("vrpcfg.txt", b"sysname A\n"); z.writestr("b.cfg", b"sysname B\n")
+        raw = buf.getvalue()
+        self.assertEqual(snippet.as_text(raw)[0], huawei._unzip(raw))
+        new = snippet.to_raw("sysname C\n", "zip", raw)
+        with zipfile.ZipFile(io.BytesIO(new)) as z:
+            self.assertEqual((z.read("vrpcfg.txt"), z.read("b.cfg")), (b"sysname C\n", b"sysname B\n"))
+
+
+
+class RuleNotObject(unittest.TestCase):
+    def test_rule_named_like_an_object_opens_the_rule(self):
+        hw = "ip address-set WEB type object\n address 0 10.0.0.1 mask 32\n#\nsecurity-policy\n rule name WEB\n  action permit\n#\n"
+        sp = snippet.find(hw, "plain", "huawei", "WEB", "mr")
+        self.assertEqual([hw[a:b] for a, b, _ in sp], [" rule name WEB\n  action permit\n"])
+        pan = "set address WEB ip-netmask 10.0.0.1/32\nset rulebase security rules WEB action allow\n"
+        sp = snippet.find(pan, "plain", "paloalto", "WEB", "mr")
+        self.assertEqual([pan[a:b] for a, b, _ in sp], ["set rulebase security rules WEB action allow\n"])
 
 if __name__ == "__main__":
     unittest.main()

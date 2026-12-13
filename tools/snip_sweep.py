@@ -25,6 +25,13 @@ def terms(tid, r):
     return []
 
 
+def request(tid, r):
+    """The /api/snippet body the page sends for a row (index.html: model rules by name with the id as alt, no line)."""
+    if tid == "mr":
+        return {"hint": "mr", "name": str(r.get("name") or ""), "alt": str(r.get("id") if r.get("id") is not None else "")}
+    return {"hint": tid, "name": key(tid, r), "alt": r.get("port") or "", "terms": terms(tid, r)}
+
+
 def sweep(path):
     data = open(path, "rb").read()
     app.reset()
@@ -37,14 +44,11 @@ def sweep(path):
     for tid, k in tables.items():
         for r in src.get(k) or []:
             tot += 1
-            body = {"hint": tid, "name": key(tid, r), "alt": r.get("port") or ""}
-            body["terms"] = terms(tid, r)
-            if tid == "mr" and isinstance(r.get("line"), int):
-                body["line"] = r["line"]
+            body = request(tid, r)
             j = app.edit_src("/api/snippet", body)
             if not j["text"].strip():
                 miss += 1
-                bad.setdefault(tid, []).append(str(body["name"]))
+                bad.setdefault(tid, []).append(str(body["name"] or body["alt"]))
     print(f"{os.path.basename(path)[:60]:60} {app.STATE['src_vendor']:9} rows {tot:5}  not found {miss}")
     for t, v in bad.items():
         print(f"    {t}: {len(v)}  e.g. {v[:6]}")

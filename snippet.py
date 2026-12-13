@@ -14,14 +14,43 @@ FGT_HINTS = {
     "ag": ("firewall addrgrp", "firewall addrgrp6"), "sv": ("firewall service custom",), "sg": ("firewall service group",),
     "vip": ("firewall vip", "firewall vip6", "firewall vipgrp"), "ipp": ("firewall ippool", "firewall ippool6"),
     "us": ("user local",), "ug": ("user group",), "adm": ("system admin",), "sslp": ("vpn ssl web portal",),
+    "mr": ("firewall policy", "firewall policy6"),       # model rule row: found by its policy id, in these sections only
 }
 
 
-def _decode(b):
+def _enc(b):
+    """The file's own encoding, so a save writes every byte it did not change back as it was."""
     try:
-        return b.decode("utf-8")
+        b.decode("utf-8")
+        return "utf-8"
     except UnicodeDecodeError:
-        return b.decode("latin-1")
+        return "latin-1"
+
+
+def _decode(b):
+    return b.decode(_enc(b))
+
+
+def _tar_member(t):
+    """The member sophos.py reads: a regular file named Entities.xml (any case), at most 512 MB."""
+    m = next((x for x in t.getmembers() if x.isfile() and x.name.replace("\\", "/").rsplit("/", 1)[-1].lower() == "entities.xml"), None)
+    if m is None or m.size > 512 * 1024 * 1024:
+        raise ValueError("No Entities.xml inside that .tar file.")
+    return m
+
+
+def _zip_member(z):
+    """The member huawei.py reads: the first .cfg or .txt (else the first member), under 64 MB."""
+    names = [n for n in z.namelist() if n.lower().endswith((".cfg", ".txt"))] or z.namelist()
+    if not names or z.getinfo(names[0]).file_size >= 64 * 2 ** 20:
+        raise ValueError("No .cfg file inside that .zip file.")
+    return names[0]
+
+
+def _exp_line(p):
+    """One .exp pair as a text line; a value holding a line break (%0D%0A) stays encoded, so it stays one line."""
+    v = urllib.parse.unquote(p)
+    return p if len(v.splitlines()) > 1 or v.splitlines(keepends=True) != v.splitlines() else v
 
 
 def _exp_b64(raw):
@@ -40,44 +69,51 @@ def as_text(raw):
     """(editable text, container kind): kind is plain, tar, zip or exp."""
     if raw[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(raw)) as t:
-            m = next((x for x in t.getmembers() if x.name.rsplit("/", 1)[-1] == "Entities.xml"), None)
-            if m is None:
-                raise ValueError("No Entities.xml inside that .tar file.")
-            return _decode(t.extractfile(m).read()), "tar"
+            return _decode(t.extractfile(_tar_member(t)).read()), "tar"
     if raw[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            n = next((x for x in z.namelist() if x.lower().endswith(".cfg")), None)
-            if n is None:
-                raise ValueError("No .cfg file inside that .zip file.")
-            return _decode(z.read(n)), "zip"
+            return _decode(z.read(_zip_member(z))), "zip"
     s = _exp_b64(raw)
     if s is not None:
-        return "\n".join(urllib.parse.unquote(p) for p in s.split("&") if p) + "\n", "exp"
+        return "\n".join(_exp_line(p) for p in s.split("&") if p) + "\n", "exp"
     return _decode(raw), "plain"
 
 
 def to_raw(text, kind, orig):
     """Edited text back into the upload's own container."""
     if kind == "plain":
-        return text.encode("utf-8")
+        return text.encode(_enc(orig))
     if kind == "exp":
-        pairs = [ln.split("=", 1) for ln in text.splitlines() if "=" in ln]
-        s = "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in pairs) + "&"
-        return base64.b64encode(s.encode("utf-8"))
+        s0 = _exp_b64(orig) or ""
+        back = {}
+        for p in s0.split("&"):
+            back.setdefault(_exp_line(p), p)            # an unchanged line goes back as its original pair, byte for byte
+        pairs = []
+        for ln in text.splitlines():
+            if ln in back and ln:
+                pairs.append(back[ln])
+            elif "=" in ln:
+                # shortcut: a changed line is quoted whole, so an edited value that was kept encoded gets encoded twice
+                k, v = ln.split("=", 1)
+                pairs.append(f"{k}={urllib.parse.quote(v, safe='')}")
+        s = "&".join(pairs) + ("&" if s0.endswith("&") or not s0 else "")
+        return orig if s == s0 else base64.b64encode(s.encode("utf-8"))
     out = io.BytesIO()
     if kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(orig)) as src, tarfile.open(fileobj=out, mode="w") as dst:
+            mem = _tar_member(src)
             for m in src.getmembers():
                 data = src.extractfile(m).read() if m.isfile() else None
-                if m.name.rsplit("/", 1)[-1] == "Entities.xml":
-                    data = text.encode("utf-8")
+                if m is mem:
+                    data = text.encode(_enc(data))
                     m.size = len(data)
                 dst.addfile(m, io.BytesIO(data) if data is not None else None)
     else:
         with zipfile.ZipFile(io.BytesIO(orig)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
-            n = next(x for x in src.namelist() if x.lower().endswith(".cfg"))
+            n = _zip_member(src)
             for i in src.infolist():
-                dst.writestr(i, text.encode("utf-8") if i.filename == n else src.read(i.filename))
+                d = src.read(i.filename)
+                dst.writestr(i, text.encode(_enc(d)) if i.filename == n else d)
     return out.getvalue()
 
 
@@ -146,12 +182,10 @@ def _block(lines, offs, i, total):
     return offs[i], offs[j] if j < len(lines) else total
 
 
-def _cli(text, name, line, pan_set, deep=4):
+def _cli(text, name, pan_set, deep=4, keep=None):
     """Line-oriented configs (ASA, Huawei, SonicWall CLI, PAN-OS set): the line that defines the item plus what is
     indented under it. A definition names the item early on its line; references sit deeper or later."""
     lines, offs = _lines(text)
-    if line and 0 < line <= len(lines):
-        return [_block(lines, offs, line - 1, len(text)) + ("",)]
     pat = re.compile(r'(?:^|\s)("?)' + re.escape(name) + r'\1(?=\s|$)')
     cands = []
     for i, ln in enumerate(lines):
@@ -164,7 +198,10 @@ def _cli(text, name, line, pan_set, deep=4):
                 continue
         elif len(before) > 3:
             continue
-        cands.append(i)
+        if keep is None or keep(ln):
+            cands.append(i)
+    if not cands and keep is not None:
+        return []
     if not cands:                                        # e.g. ASA "nameif outside": the block it sits in
         for i, ln in enumerate(lines):
             if pat.search(ln) and _indent(ln) and len(ln[:pat.search(ln).start()].split()) <= 1:
@@ -210,15 +247,49 @@ def _xml(text, name):
     return [(s, e, "") for d, s, e in sorted(hits, key=lambda h: h[1]) if d == low][:1 if low > 1 else None]
 
 
+_NAMEKEY = re.compile(r"([A-Za-z]\w*?)(?:Id|Name|_name)_(\d+)=(.*)$")     # addrObjId_N, policyName_N, iface_name_N ...
+
+
 def _exp(text, name):
-    """SonicWall .exp: every key_N=... line of the object whose value is the name (same key family, same N)."""
+    """SonicWall .exp: every key_N=... line of the object whose name key (..Id_N / ..Name_N / iface_name_N, never a type
+    or flag field) holds the name. Family = the name key's prefix (addrObj, addrObjV6, svcObj ...), the longest that fits."""
     lines, offs = _lines(text)
-    for ln in lines:
-        m = re.match(r"([a-z]+)\w*?_(\d+)=(.*)$", ln.rstrip("\n"))
+    keys = [re.match(r"([A-Za-z]\w*?)_(\d+)=", x) for x in lines]
+    named = [_NAMEKEY.match(x.rstrip("\r\n")) for x in lines]
+    fams = {m.group(1) for m in named if m}
+
+    def fam(k):
+        return max((f for f in fams if k.startswith(f)), key=len, default=None)
+
+    for m in named:
         if m and urllib.parse.unquote(m.group(3)) == name:
-            fam, n = m.group(1), m.group(2)
-            keep = re.compile(re.escape(fam) + r"\w*?_" + n + "=")
-            return [(o, o + len(x), "") for x, o in zip(lines, offs) if keep.match(x)]
+            f, n = m.group(1), m.group(2)
+            return [(o, o + len(x), "") for x, o, k in zip(lines, offs, keys) if k and k.group(2) == n and fam(k.group(1)) == f]
+    return []
+
+
+def asa_ace(text, rid):
+    """ASA rule id ACL:N (or ACL@iface:N) -> the access-list line asa.py numbered N: entries of that ACL counted in file
+    order, remarks included, an explicit 'line N' taken as is; a remark is never a rule."""
+    acl, _, n = str(rid).rpartition(":")
+    acl = acl.split("@")[0]
+    if not acl or not n.isdigit():
+        return []
+    lines, offs = _lines(text)
+    cnt = 0
+    for ln, o in zip(lines, offs):
+        t = ln.split()
+        if t[:2] == ["ipv6", "access-list"]:
+            t = t[1:]
+        if len(t) < 3 or t[0] != "access-list" or t[1] != acl or ln[:1].isspace():
+            continue
+        cnt += 1
+        rest = t[2:]
+        k = cnt
+        if rest[0] == "line" and len(rest) > 2 and rest[1].isdigit():
+            k, rest = int(rest[1]), rest[2:]
+        if k == int(n):
+            return [] if rest[0] == "remark" else [(o, o + len(ln), "")]
     return []
 
 
@@ -244,26 +315,42 @@ def _whole_lines(text, spans):
     return out
 
 
-def find(text, kind, vendor, name, hint="", line=None):
-    """[(start, end, section)] of the item in the editable text, file order, never overlapping."""
+def _is_rule(text, s, e, vendor):
+    head = text[s:e].lstrip()
+    if head.startswith("<"):
+        if vendor == "sophos":
+            return bool(re.match(r"<FirewallRule\b", head))
+        return text.rfind("<rules>", 0, s) > text.rfind("</rules>", 0, s)     # PAN-OS XML: an entry inside <rules>
+    if vendor == "huawei":
+        return head.startswith("rule name ")
+    return " rules " in head.split("\n", 1)[0]                              # PAN-OS set: ... rulebase security rules NAME
+
+
+def find(text, kind, vendor, name, hint=""):
+    """[(start, end, section)] of the item in the editable text, file order, never overlapping; spans of a line
+    vendor (section "") that touch are one span."""
     name = str(name or "")
-    if not name and not line:
+    if not name:
         return []
     if kind == "exp" or vendor == "sonicwall" and re.match(r"\s*[A-Za-z_]\w*=", text):    # .exp, or its decoded pairs
         spans = _exp(text, name)
     elif vendor == "fortigate":
         spans = _fgt(text, name, hint)
     elif text.lstrip("﻿ \r\n").startswith("<"):
-        spans = _xml(text, name) if not line else []
-        spans = spans or (_cli(text, name, line, False) if line else [])
+        spans = _xml(text, name)
     else:
-        spans = _cli(text, name, line, vendor == "paloalto")
-        if not spans and vendor == "paloalto" and not line:     # set network interface ethernet ethernet1/2 layer3 units ...
-            spans = _cli(text, name, None, True, 8)
+        keep = (lambda ln: ln.lstrip().startswith("rule name ")) if hint == "mr" and vendor == "huawei" else None
+        spans = _cli(text, name, vendor == "paloalto", keep=keep)
+        if not spans and vendor == "paloalto":     # set network interface ethernet ethernet1/2 layer3 units ...
+            spans = _cli(text, name, True, 8)
+    if hint == "mr" and vendor in ("huawei", "paloalto", "sophos"):    # a rule, never an object of the same name
+        spans = [x for x in spans if _is_rule(text, x[0], x[1], vendor)]
     spans = sorted(set(_whole_lines(text, spans)))
     out = []
     for s in spans:
-        if not out or s[0] >= out[-1][1]:
+        if out and s[0] == out[-1][1] and s[2] == out[-1][2] == "":
+            out[-1] = (out[-1][0], s[1], "")
+        elif not out or s[0] >= out[-1][1]:
             out.append(s)
     return out
 
@@ -283,28 +370,47 @@ def _split_edits(new):
 
 
 def apply(text, spans, old, new):
-    """Edited text in place of the spans. old must still match. Spans of one section: all removed, the new text where the
-    first one was. Spans of several sections (an address and an address6, a tunnel's phase 1 and phase 2): each edit block
-    goes back to its own place, so the block count must stay the same."""
+    """Edited text in place of the spans. old must still match. Text is never moved between places: with several spans,
+    FortiGate puts each edit block back in its own place (same block count); line vendors put line k back at span k when
+    every span is one line (same line count), else refuse. Empty text deletes every span."""
     if "".join(text[s:e] for s, e, *_ in spans) != old:
         raise ValueError("The file changed since this item was opened. Open it again.")
     if new == old:
         return text
     if new and not new.endswith("\n"):
         new += "\n"
-    secs = {x[2] for x in spans if len(x) > 2}
+    secs = {x[2] for x in spans if len(x) > 2 and x[2]}
     parts = [new] + [""] * (len(spans) - 1)
-    if len(secs) > 1:
+    if len(spans) > 1 and new and secs:
         parts = _split_edits(new)
         if len(parts) != len(spans):
             raise ValueError(f"These lines come from {len(spans)} places in the file ({', '.join(sorted(secs))}): keep "
                              f"{len(spans)} edit blocks, or open the items one by one.")
+    elif len(spans) > 1 and new:
+        if any(len(text[s:e].splitlines()) != 1 for s, e, *_ in spans):
+            raise ValueError(f"These lines are in {len(spans)} places in the file: edit them one at a time.")
+        parts = new.splitlines(keepends=True)
+        if len(parts) != len(spans):
+            raise ValueError(f"These lines are in {len(spans)} places in the file: keep {len(spans)} lines (each goes back "
+                             f"to its own place), or edit them one at a time.")
     out, last = [], 0
     for k, (s, e, *_) in enumerate(spans):
         out += [text[last:s], parts[k]]
         last = e
     out.append(text[last:])
     return "".join(out)
+
+
+def xml_error(text):
+    """Why edited Sophos / PAN-OS XML would not read ("" when fine): the readers do not raise, they read nothing."""
+    import xml.etree.ElementTree as ET
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.I):          # refused unparsed, as the readers do (XXE)
+        return "the XML has a DOCTYPE/ENTITY declaration"
+    try:
+        ET.fromstring(text.lstrip("\ufeff"))
+    except ET.ParseError as e:
+        return f"not valid XML ({e})"
+    return ""
 
 
 def strip_admin_passwords(text):
@@ -337,13 +443,13 @@ def _selftest():
     sp = find(asa, "plain", "asa", "WEB")
     assert len(sp) == 1 and asa[sp[0][0]:sp[0][1]] == "object network WEB\n host 10.0.0.1\n"
     pan = "set address WEB ip-netmask 10.0.0.1/32\nset address WEB description x\nset rulebase security rules R1 destination WEB\n"
-    assert [pan[s:e] for s, e, _ in find(pan, "plain", "paloalto", "WEB")] == ["set address WEB ip-netmask 10.0.0.1/32\n", "set address WEB description x\n"]
+    assert [pan[s:e] for s, e, _ in find(pan, "plain", "paloalto", "WEB")] == ["set address WEB ip-netmask 10.0.0.1/32\nset address WEB description x\n"]   # touching lines: one span
     sx = "<Configuration>\n<IPHost transactionid=\"\">\n  <Name>WEB</Name>\n  <IPAddress>10.0.0.1</IPAddress>\n</IPHost>\n<FirewallRule><Name>R</Name><Host>WEB</Host></FirewallRule>\n</Configuration>\n"
     sp = find(sx, "plain", "sophos", "WEB")
     assert len(sp) == 1 and sx[sp[0][0]:sp[0][1]].startswith("<IPHost") and "10.0.0.1" in sx[sp[0][0]:sp[0][1]]
     raw = base64.b64encode(b"addrObjId_1=WEB&addrObjIp1_1=10.0.0.1&addrObjId_2=DB&")
     t, k = as_text(raw)
-    assert k == "exp" and [t[s:e] for s, e, _ in find(t, k, "sonicwall", "WEB")] == ["addrObjId_1=WEB\n", "addrObjIp1_1=10.0.0.1\n"]
+    assert k == "exp" and [t[s:e] for s, e, _ in find(t, k, "sonicwall", "WEB")] == ["addrObjId_1=WEB\naddrObjIp1_1=10.0.0.1\n"]
     assert as_text(to_raw(t.replace("10.0.0.1", "10.0.0.9"), k, raw))[0] == t.replace("10.0.0.1", "10.0.0.9")
 
 

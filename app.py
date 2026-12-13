@@ -650,14 +650,17 @@ def edit_src(path, body):
     vendor, raw = STATE["src_vendor"], STATE["src_raw"]
     text, kind = snippet.as_text(raw)
     if path == "/api/snippet":
-        spans = []
-        for n in (body.get("name"), body.get("alt")):
+        spans, hint, alt = [], str(body.get("hint") or ""), body.get("alt")
+        names = [alt, body.get("name")]                  # alt first: an ASA interface's port, not its nameif
+        if hint == "mr":                                 # a rule: by its name; ASA / FortiGate by its id; never a file line
+            names = [] if vendor == "asa" else [alt] if vendor == "fortigate" else [body.get("name")]
+            if vendor == "asa" and alt not in (None, ""):
+                spans = snippet.asa_ace(text, str(alt))
+        for n in names:
             if n not in (None, ""):
-                spans = snippet.find(text, kind, vendor, str(n), str(body.get("hint") or ""))
+                spans = snippet.find(text, kind, vendor, str(n), hint)
                 if spans:
                     break
-        if not spans and isinstance(body.get("line"), int) and body["line"] > 0:
-            spans = snippet.find(text, kind, vendor, "", "", body["line"])
         derived = False
         terms = body.get("terms")
         if not spans and isinstance(terms, list) and all(isinstance(t, str) for t in terms):
@@ -678,6 +681,9 @@ def edit_src(path, body):
         if "\r\n" in "".join(text[s:e] for s, e, _ in spans if s <= e <= len(text)):    # a CRLF file stays CRLF
             old, ed = old.replace("\n", "\r\n"), ed.replace("\n", "\r\n")
         new = snippet.apply(text, spans, old, ed)
+        bad = snippet.xml_error(new) if vendor in ("sophos", "paloalto") and new.lstrip("\ufeff \r\n").startswith("<") else ""
+        if bad:
+            raise ValueError(f"Not saved: {bad}. Your file is unchanged.")
     elif path == "/api/source/admin-pw":
         new, n = snippet.strip_admin_passwords(text)
         if not n:
@@ -689,13 +695,12 @@ def edit_src(path, body):
         if migrate.module("fortigate").vdoms(raw):
             raise ValueError("Adding to a multi-VDOM backup is not supported: paste it into the VDOM on the box.")
         new = text.rstrip("\n") + "\n" + add + "\n"
-    edits, nm = STATE.get("src_edits", 0), STATE["src_name"]
+    edits, nm, keep = STATE.get("src_edits", 0), STATE["src_name"], dict(STATE)
     try:
         out = load_src(snippet.to_raw(new, kind, raw), nm)
-    except Exception as e:                      # broken CLI: put the file back as it was and say why
-        STATE["src_edits"] = edits
-        load_src(raw, nm)
-        STATE["src_edits"] = edits
+    except Exception as e:                      # broken CLI: the whole session back as it was (run, merges, hits) and say why
+        STATE.clear()
+        STATE.update(keep)
         raise ValueError(f"Not saved, the edited file can't be read: {str(e).rstrip('.')}. Your file is unchanged.") from None
     STATE["src_edits"] = out["edits"] = edits + 1
     if path == "/api/source/admin-pw":

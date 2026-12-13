@@ -636,6 +636,13 @@ config antivirus profile
         end
     next
 end
+config system virtual-wan-link
+    config members
+        edit 1
+            set interface "wan1"
+        next
+    end
+end
 config router static
     edit 90
         set distance 1
@@ -656,6 +663,119 @@ end
         self.assertEqual([e for e in c.entries("router static") if e.name == "90"][0].get1("sdwan-zone"), "virtual-wan-link")
         acts = c.entries("system automation-stitch")[0].block("actions")
         self.assertEqual([e.get1("action") for e in acts.edits()], ["x", "y"])
+
+    SUGGEST_TGT = """#config-version=FG121G-7.4.11-FW-build2878-251121:opmode=0:vdom=0:user=admin
+config system interface
+    edit "port1"
+        set type physical
+    next
+    edit "port2"
+        set type physical
+    next
+    edit "port3"
+        set type physical
+    next
+end
+config system virtual-switch
+    edit "lan"
+        config port
+            edit "port3"
+            next
+        end
+    next
+end
+"""
+
+    def suggest_src(self, extra=""):
+        return convert.load("""#config-version=FGT60E-7.0.5-FW-build0304-220823:opmode=0:vdom=0:user=admin
+config system interface
+    edit "wan1"
+        set ip 192.0.2.2 255.255.255.0
+        set type physical
+    next
+""" + extra + """end
+config firewall policy
+    edit 1
+        set srcintf "wan1"
+        set dstintf "npu0_vlink0"
+        set srcaddr "all"
+        set dstaddr "all"
+        set service "ALL"
+        set schedule "always"
+    next
+end
+""", "s")
+
+    def test_suggest_skips_switch_member_names(self):
+        # port1 is only a hardware-switch member on the old box (no interface entry): it keeps its name, so wan1 must not take it
+        src = self.suggest_src()
+        src = convert.load(src.text + 'config system virtual-switch\n    edit "internal"\n        config port\n'
+                           '            edit "port1"\n            next\n        end\n    next\nend\n', "s")
+        self.assertNotIn("port1", convert.suggest(src, convert.load(self.SUGGEST_TGT, "t")).values())
+
+    def test_suggest_never_maps_npu_vlink(self):
+        src = self.suggest_src('    edit "npu0_vlink0"\n        set type physical\n    next\n')
+        self.assertEqual(convert.suggest(src, convert.load(self.SUGGEST_TGT, "t"))["npu0_vlink0"], "")
+
+    def test_suggest_prefers_switch_capable_ports_for_switch_members(self):
+        # dmz sits in a hardware switch on the old box -> switch-capable port3; standalone wan1 -> port1
+        src = self.suggest_src('    edit "dmz"\n        set type physical\n    next\n')
+        src = convert.load(src.text + 'config system virtual-switch\n    edit "sw"\n        config port\n'
+                           '            edit "dmz"\n            next\n        end\n    next\nend\n', "s")
+        m = convert.suggest(src, convert.load(self.SUGGEST_TGT, "t"))
+        self.assertEqual((m["wan1"], m["dmz"]), ("port1", "port3"))
+
+    def sdwan_route(self, sdwan):
+        old = OLD.replace("FG100E-7.0.12", "FG100E-7.0.0").replace("config router static", sdwan + """config router static
+    edit 90
+        set sdwan enable
+    next
+end
+config router static6
+    edit 91
+        set sdwan enable
+    next
+end
+config router static""")
+        r = convert.convert(old, NEW, MAP, {"header": "target"})
+        c = convert.load(r["conf"])
+        pick = lambda t, n: [e for e in c.entries(t) if e.name == n]
+        return r, pick("router static", "90"), pick("router static6", "91")
+
+    def test_sdwan_route_uses_zones_with_members(self):
+        _, v4, v6 = self.sdwan_route("""config system sdwan
+    config zone
+        edit "empty"
+        next
+        edit "isp"
+        next
+    end
+    config members
+        edit 1
+            set interface "wan1"
+            set zone "isp"
+        next
+    end
+end
+""")
+        self.assertEqual((v4[0].get("sdwan-zone"), v6[0].get("sdwan-zone")), (["isp"], ["isp"]))
+
+    def test_sdwan_route_without_members_is_skipped(self):
+        r, v4, v6 = self.sdwan_route("")
+        self.assertEqual((v4, v6), ([], []))
+        self.assertTrue(any("no SD-WAN members" in i["msg"] for i in r["issues"]))
+
+    def test_av_quarantine_is_carried(self):
+        old = OLD.replace("FG100E-7.0.12", "FG100E-6.4.7") + """config antivirus profile
+    edit "a"
+        config http
+            set options scan quarantine
+        end
+    next
+end
+"""
+        http = convert.load(convert.convert(old, NEW, MAP, {"header": "target"})["conf"]).entries("antivirus profile")[0].block("http")
+        self.assertEqual((http.get1("av-scan"), http.get1("quarantine")), ("block", "enable"))
 
     def test_sdwan_member_dropped_cleans_rules(self):
         old = OLD.replace("config router static", """config system sdwan

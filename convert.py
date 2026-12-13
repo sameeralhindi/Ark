@@ -486,11 +486,15 @@ def suggest(src, tgt):
     if "ha" in tnames and "ha" not in out.values() and out.get("ha1") == "":
         out["ha1"] = "ha"                                  # two HA ports on the old model, one on the new
     used = {i["name"] for i in summary(src)["interfaces"] if i["type"] == "physical" and (i["refs"] or i["in"])}
-    free = [t for t in tnames if re.fullmatch(r"(port|x)\d+", t) and t not in out.values()]
+    taken = set(out.values()) | interface_names(src) | switch_ports(src)   # switch members with no interface entry keep their name
+    free = [t for t in tnames if re.fullmatch(r"(port|x)\d+", t) and t not in taken]
     free.sort(key=lambda t: (t[0] == "x", int(re.sub(r"\D", "", t))))
+    src_sw, tgt_sw = switch_ports(src), switch_ports(tgt)
     for k in out:
-        if not out[k] and k in used and k != "modem" and not k.startswith(("ha", "mgmt")) and free:
-            out[k] = free.pop(0)
+        if not out[k] and k in used and k != "modem" and not k.startswith(("ha", "mgmt")) and not re.match(r"npu\d+_vlink", k) and free:
+            t = next((t for t in free if (t in tgt_sw) == (k in src_sw)), free[0])   # switch members prefer switch-capable ports
+            free.remove(t)
+            out[k] = t
     return out
 
 
@@ -818,13 +822,29 @@ def _renamed(out, tgt_ver, rep):
     for e in out.entries("antivirus profile"):
         for b in e.children:
             if b.kind == "config":
-                swap(b, "antivirus profile " + b.name, "options", "av-scan",
+                path, v = "antivirus profile " + b.name, b.get("options") or []
+                if "quarantine" in v and gone(path, "options") and schema_valid(path, "quarantine", tv) is not False:
+                    b.set("quarantine", ["enable"], quote=False)
+                    rep.change(path, "options", " ".join(v), "quarantine enable")
+                swap(b, path, "options", "av-scan",
                      lambda v: ["block" if "scan" in v else "monitor" if "avmonitor" in v else "disable"])
-    for e in out.entries("router static"):
-        if e.get1("sdwan") == "enable" and gone("router static", "sdwan") and schema_valid("router static", "sdwan-zone", tv) is not False:
-            e.remove_line("sdwan")
-            e.set("sdwan-zone", ["virtual-wan-link"])
-            rep.change(f"router static {e.name}", "sdwan", "enable", "sdwan-zone virtual-wan-link")
+    zones = []                                                  # 'set sdwan enable' meant every SD-WAN member
+    for t in out.tables("system sdwan") + out.tables("system virtual-wan-link"):
+        for m in (t.block("members").edits() if t.block("members") else []):
+            if m.get1("zone", "virtual-wan-link") not in zones:
+                zones.append(m.get1("zone", "virtual-wan-link"))
+    for tbl in ("router static", "router static6"):
+        for e in out.entries(tbl):
+            if e.get1("sdwan") == "enable" and gone(tbl, "sdwan") and schema_valid(tbl, "sdwan-zone", tv) is not False:
+                if not zones:
+                    _detach(e)
+                    rep.add("warn", "Routing", f"{tbl} {e.name} used SD-WAN, but the old box has no SD-WAN members; route left out.",
+                            "Add it on the new box once SD-WAN is set up.")
+                    rep.row("route", e.name, "skipped", "SD-WAN route with no SD-WAN members", "Add it on the new box once SD-WAN is set up.")
+                    continue
+                e.remove_line("sdwan")
+                e.set("sdwan-zone", zones)
+                rep.change(f"{tbl} {e.name}", "sdwan", "enable", "sdwan-zone " + " ".join(zones))
     for e in out.entries("system automation-stitch"):          # 'set action a b' became 'config actions' (one edit per action)
         a = e.get("action")
         if a and gone("system automation-stitch", "action") and schema_valid("system automation-stitch actions", "action", tv) is not False:

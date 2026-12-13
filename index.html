@@ -1885,27 +1885,35 @@ document.addEventListener("dblclick", e => {
 let CLI = null;
 async function openCli(tid, r) {
   const name = CLI_ID.has(tid) && r.id != null && r.id !== "" ? r.id : (r.name ?? r.id ?? "");
-  const body = {hint: tid, name: String(name), alt: r.port || "", terms: cliTerms(tid, r)};
-  if (tid === "mr" && Number.isInteger(r.line)) body.line = r.line;
-  try { CLI = {j: await api("/api/snippet", body), title: String(name), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
+  const body = tid === "mr" ? {hint: "mr", name: String(r.name || ""), alt: String(r.id ?? "")}   // model rules: found by name, the id as a fallback
+    : {hint: tid, name: String(name), alt: r.port || "", terms: cliTerms(tid, r)};
+  try { CLI = {j: await api("/api/snippet", body), title: String(tid === "mr" && r.name ? r.name : name), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
 }
-function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end, ready to paste on a box
+const vsec = s => { const m = /^(.*) \(VDOM (.+)\)$/.exec(s || ""); return m ? [m[1], m[2]] : [s || "", ""]; };   // "firewall address (VDOM X)" -> [section, vdom]
+function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end (and config vdom / edit X), ready to paste on a box
   if (j.vendor !== "fortigate") return j.text;
-  let p = 0, out = "", cur = null;
-  for (const [s, e, sec] of j.spans) { const t = j.text.slice(p, p += e - s); if (sec !== cur) { out += (cur ? "end\n" : "") + `config ${sec}\n`; cur = sec; } out += t; }
-  return out + (cur ? "end\n" : "");
+  let p = 0, out = "", cv = null, cs = "";
+  const endSec = () => { if (cs) out += "end\n"; cs = ""; };
+  for (const [s, e, sec] of j.spans) {
+    const t = j.text.slice(p, p += e - s), [sc, vd] = vsec(sec);
+    if (vd !== cv) { endSec(); if (cv) out += "end\n"; if (vd) out += `config vdom\nedit ${vd}\n`; cv = vd; }
+    if (sc !== cs) { endSec(); if (sc) out += `config ${sc}\n`; cs = sc; }
+    out += t;
+  }
+  endSec(); if (cv) out += "end\n";
+  return out;
 }
 function cliDlg() {
   const {j, title, edit} = CLI, d = $("#dlg"), none = !j.text, n = (j.text.match(/\n/g) || []).length;
   d.classList.add("wide"); d.onclose = () => d.classList.remove("wide");
-  d.innerHTML = `<div class="row"><h3 style="margin:0">${esc(title)}</h3>${j.section ? `<span class="tag n mono">config ${esc(j.section)}</span>` : ""}
+  d.innerHTML = `<div class="row"><h3 style="margin:0">${esc(title)}</h3>${j.section ? `<span class="tag n mono">config ${esc(vsec(j.section)[0])}</span>${vsec(j.section)[1] ? `<span class="tag n mono">VDOM ${esc(vsec(j.section)[1])}</span>` : ""}` : ""}
     ${j.derived ? `<span class="tag warn" title="Not defined in the file: Ark made this object from the values on these lines">lines it came from</span>` : ""}<span class="sp"></span>
     <span class="mute small">${esc(VL[j.vendor] || j.vendor)} &middot; ${n} lines${j.kind === "exp" ? " &middot; .exp decoded" : j.kind !== "plain" ? " &middot; inside the ." + esc(j.kind) : ""}</span></div>
    ${none ? `<div class="empty" style="margin-top:10px">Not in the file: a built-in object of ${esc(VL[j.vendor] || "the firewall")}, or one Ark split or made while reading.</div>`
      : `<textarea id="clitx" class="mono cli${edit ? " ed" : ""}" spellcheck="false" aria-label="CLI" ${edit ? "" : "readonly"}>${esc(edit ? j.text : cliPaste(j))}</textarea>
    ${edit ? `<p class="mute small" style="margin:4px 0 0">Saving changes the loaded file: the summary and the migration use it, Download edited file gets it. The original on disk is not touched.</p>` : ""}`}
    <div class="row" style="margin-top:10px">${none ? "" : edit ? `<button class="pri" onclick="cliSave()">Save to the file</button><button onclick="CLI.edit=false;cliDlg()">Cancel</button>`
-     : `<button onclick="copy($('#clitx').value,'CLI')">${ic("copy")} Copy</button><button onclick="CLI.edit=true;cliDlg();$('#clitx').focus()">Edit</button>`}
+     : `<button onclick="copy($('#clitx').value,'CLI')">${ic("copy")} Copy</button>${j.derived ? "" : `<button onclick="CLI.edit=true;cliDlg();$('#clitx').focus()">Edit</button>`}`}
     <span class="sp"></span><button onclick="this.closest('dialog').close()">Close</button></div>`;
   if (!d.open) d.showModal();
 }
@@ -1939,8 +1947,12 @@ const nq = s => String(s).replace(/["\\]/g, "_");   // FortiOS names cannot hold
 const fq = s => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 const ip4n = s => s.split(".").reduce((a, x) => a * 256 + +x, 0);
 const IP4 = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}";
+const sumNames = k => new Set(((S.sum && S.sum[k]) || []).map(x => x.name));   // names already in the loaded FortiGate
+function grpCli(sec, group, names, have) {   // an existing group gets the new members added; `set member` would replace them
+  return [`config firewall ${sec}`, `    edit ${fq(nq(group))}`, `        ${have.has(nq(group)) ? "append" : "set"} member ${names.map(fq).join(" ")}`, "    next", "end"];
+}
 function genAddr(input, prefix, group) {   // one per line: IP, CIDR, range, FQDN or Name,Value
-  const cli = ["config firewall address"], names = [], bad = [];
+  const cli = ["config firewall address"], names = [], bad = [], seen = new Map(), have = sumNames("addresses"), grps = sumNames("addrgrps");
   for (const line of input.split("\n")) {
     let raw = line.trim(); if (!raw) continue;
     let name = "", v = raw;
@@ -1951,7 +1963,8 @@ function genAddr(input, prefix, group) {   // one per line: IP, CIDR, range, FQD
     if (!rng && !net && !/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/i.test(v)) { bad.push(raw); continue; }   // last label has a letter: 300.1.1.1 is not a name
     if (rng && (ip4n(rng[1]) > ip4n(rng[2]))) { bad.push(raw); continue; }
     name = nq(name || prefix + v.replace(/\//g, "_").replace(/\s+/g, "")).slice(0, 79);
-    if (names.includes(name)) continue;                        // same name twice: one object
+    if (seen.has(name)) { if (seen.get(name) !== v) bad.push(raw + " (name used above)"); continue; }   // same name and value twice: one object
+    seen.set(name, v);
     names.push(name); cli.push(`    edit ${fq(name)}`);
     if (rng) cli.push("        set type iprange", `        set start-ip ${rng[1]}`, `        set end-ip ${rng[2]}`);
     else if (net) cli.push(`        set subnet ${net[1]}/${net[2] || 32}`);
@@ -1959,11 +1972,11 @@ function genAddr(input, prefix, group) {   // one per line: IP, CIDR, range, FQD
     cli.push("    next");
   }
   cli.push("end");
-  if (group && names.length) cli.push("config firewall addrgrp", `    edit ${fq(nq(group))}`, `        set member ${names.map(fq).join(" ")}`, "    next", "end");
-  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad};
+  if (group && names.length) cli.push(...grpCli("addrgrp", group, names, grps));
+  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad, exist: names.filter(n => have.has(n)), append: group && names.length && grps.has(nq(group)) ? nq(group) : ""};
 }
 function genSvc(input, group) {            // one per line: tcp/443, udp/53, tcpudp/53, tcp/8000-8100, tcp/80;443, icmp, Name,tcp/443
-  const cli = ["config firewall service custom"], names = [], bad = [];
+  const cli = ["config firewall service custom"], names = [], bad = [], seen = new Map(), have = sumNames("services"), grps = sumNames("svcgrps");
   for (const line of input.split("\n")) {
     let raw = line.trim(); if (!raw) continue;
     let name = "", v = raw;
@@ -1973,27 +1986,31 @@ function genSvc(input, group) {            // one per line: tcp/443, udp/53, tcp
     if (!m || (m[1].startsWith("icmp") ? ports.length : !ports.length) || ports.some(p => !/^\d{1,5}(-\d{1,5})?$/.test(p) || p.split("-").some((x, i, a) => +x < 1 || +x > 65535 || +a[0] > +a[a.length - 1]))) { bad.push(raw); continue; }
     const pr = m[1] === "tcp/udp" ? "tcpudp" : m[1];
     name = nq(name || (pr === "tcpudp" ? "TCPUDP" : pr.toUpperCase()) + (ports.length ? "_" + ports.join("_") : "")).slice(0, 79);
-    if (names.includes(name)) continue;
+    const key = pr + " " + ports.join(" ");
+    if (seen.has(name)) { if (seen.get(name) !== key) bad.push(raw + " (name used above)"); continue; }
+    seen.set(name, key);
     names.push(name); cli.push(`    edit ${fq(name)}`);
     if (pr.startsWith("icmp")) cli.push(`        set protocol ${pr === "icmp" ? "ICMP" : "ICMP6"}`);
     else for (const p of pr === "tcpudp" ? ["tcp", "udp"] : [pr]) cli.push(`        set ${p}-portrange ${ports.join(" ")}`);
     cli.push("    next");
   }
   cli.push("end");
-  if (group && names.length) cli.push("config firewall service group", `    edit ${fq(nq(group))}`, `        set member ${names.map(fq).join(" ")}`, "    next", "end");
-  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad};
+  if (group && names.length) cli.push(...grpCli("service group", group, names, grps));
+  return {cli: names.length ? cli.join("\n") + "\n" : "", names, bad, exist: names.filter(n => have.has(n)), append: group && names.length && grps.has(nq(group)) ? nq(group) : ""};
 }
 function polOpts() {             // what the loaded FortiGate has, for the policy pickers
   const s = S.sum;
   if (!s) return null;
   const nm = a => (a || []).map(x => x.name);
-  return {intf: [...nm(s.interfaces), ...nm(s.zones), ...(s.sdwan && s.sdwan.zones ? s.sdwan.zones : []), "any"],
+  const sd = s.sdwan || {};   // members of a zone, SD-WAN, switch or aggregate cannot be named in a policy: their zone / parent is
+  return {intf: [...nm((s.interfaces || []).filter(i => !i.in)), ...nm(s.zones), ...(sd.zones || []), ...(sd.members || []).map(m => m.zone).filter(Boolean), "any"],
     addr: ["all", ...nm(s.addresses), ...nm(s.addrgrps), ...nm(s.vips)], svc: ["ALL", ...nm(s.services), ...nm(s.svcgrps)],
     next: Math.max(0, ...s.policies.map(p => +p.id || 0)) + 1};
 }
 function genPol(p, o) {
   const miss = ["srcintf", "dstintf", "srcaddr", "dstaddr", "service"].filter(k => !p[k].length);
-  if (miss.length) return {cli: "", miss};
+  const dup = !!(p.name && S.sum && (S.sum.policies || []).some(x => x.name === nq(p.name).slice(0, 35)));   // FortiOS 7.x: policy names are unique
+  if (miss.length) return {cli: "", miss, dup};
   const l = ["config firewall policy", `    edit ${o ? o.next : 0}`];
   if (p.name) l.push(`        set name ${fq(nq(p.name).slice(0, 35))}`);
   for (const k of ["srcintf", "dstintf"]) l.push(`        set ${k} ${p[k].map(fq).join(" ")}`);
@@ -2004,21 +2021,24 @@ function genPol(p, o) {
   if (p.nat && p.action === "accept") l.push(`        set nat enable`);
   if (p.comments) l.push(`        set comments ${fq(p.comments.slice(0, 1023))}`);
   l.push("    next", "end");
-  return {cli: l.join("\n") + "\n", miss};
+  return {cli: l.join("\n") + "\n", miss, dup};
 }
-async function addToSrc(text) {
+async function addToSrc(text, id) {
   busy(true, "Adding...");
-  try { const j = await api("/api/source/append", {text}); srcApply(j); render(); toast("Added to the loaded file: it is in the summary and the migration"); }
+  try { const j = await api("/api/source/append", {text}); srcApply(j); if (id === "p") TL.pol.name = ""; render(); toast("Added to the loaded file: it is in the summary and the migration"); }
   catch (e) { toast(e.message, true); }
   busy(false);
 }
 function toolOut(id, r, label) {
   const can = S.srcVendor === "fortigate" && S.sum && !(S.scope && S.scope.vdoms && S.scope.vdoms.length);
-  return `${r.bad && r.bad.length ? `<div class="help warn">Not understood (${r.bad.length}): <span class="mono">${esc(r.bad.slice(0, 6).join(", "))}</span></div>` : ""}
+  return `${r.bad && r.bad.length ? `<div class="help warn">Not understood or duplicate (${r.bad.length}): <span class="mono">${esc(r.bad.slice(0, 6).join(", "))}</span></div>` : ""}
+   ${r.append ? `<div class="help">Group <span class="mono">${esc(r.append)}</span> is already in the loaded file: <span class="mono">append member</span> adds to its members instead of replacing them.</div>` : ""}
+   ${r.exist && r.exist.length ? `<div class="help warn">Already in the loaded file, would be overwritten (${r.exist.length}): <span class="mono">${esc(r.exist.slice(0, 6).join(", "))}${r.exist.length > 6 ? ", ..." : ""}</span></div>` : ""}
+   ${r.dup ? `<div class="help warn">A policy with this name is already in the loaded file: FortiOS 7.x needs unique names.</div>` : ""}
    ${r.miss && r.miss.length ? `<div class="help">Pick: ${r.miss.map(k => ({srcintf: "From", dstintf: "To", srcaddr: "Source", dstaddr: "Destination", service: "Service"})[k] || k).join(", ")}</div>` : ""}
    <textarea class="mono cli sm" readonly aria-label="${esc(label)} CLI">${esc(r.cli)}</textarea>
    <div class="row" style="margin-top:6px"><button ${r.cli ? "" : "disabled"} onclick="copy(TOOLCLI.${id},'CLI')">${ic("copy")} Copy</button>
-    <button ${r.cli && can ? "" : "disabled"} title="${can ? "Append to the loaded FortiGate backup (summary and migration use it)" : "Load a single-VDOM FortiGate backup as the old firewall to add to it"}" onclick="addToSrc(TOOLCLI.${id})">Add to the loaded file</button>
+    <button ${r.cli && can ? "" : "disabled"} title="${can ? "Append to the loaded FortiGate backup (summary and migration use it)" : "Load a single-VDOM FortiGate backup as the old firewall to add to it"}" onclick="addToSrc(TOOLCLI.${id},'${id}')">Add to the loaded file</button>
     <span class="sp"></span><span class="mute small">${r.names ? r.names.length + " objects" : ""}</span></div>`;
 }
 const TOOLCLI = {};
