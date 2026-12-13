@@ -242,7 +242,11 @@ class H(BaseHTTPRequestHandler):
             STATE["src_edits"] = 0
             return self.send(load_src(data, name))
         if u.path in ("/api/snippet", "/api/snippet/save", "/api/source/admin-pw", "/api/source/append"):
-            return self.send(edit_src(u.path, json.loads(data or b"{}")))
+            try:
+                body = json.loads(data or b"{}")
+            except ValueError:
+                raise ValueError("Bad request.") from None
+            return self.send(edit_src(u.path, body))
         if u.path == "/api/vdom":                     # FortiGate multi-VDOM: the model path reads this VDOM (FGT -> FGT engine: all)
             body = json.loads(data or b"{}")
             v = str(body.get("vdom") or "") if isinstance(body, dict) else ""
@@ -670,20 +674,30 @@ def edit_src(path, body):
         spans = [(s, e, str(c)) for s, e, c in spans]
         if any(not 0 <= s <= e <= len(text) for s, e, _ in spans) or any(spans[i][1] > spans[i + 1][0] for i in range(len(spans) - 1)):
             raise ValueError("The file changed since this item was opened. Open it again.")
-        new = snippet.apply(text, spans, str(body.get("old") or ""), str(body.get("text") or "").replace("\r\n", "\n"))
+        old, ed = (str(body.get(k) or "").replace("\r\n", "\n") for k in ("old", "text"))
+        if "\r\n" in "".join(text[s:e] for s, e, _ in spans if s <= e <= len(text)):    # a CRLF file stays CRLF
+            old, ed = old.replace("\n", "\r\n"), ed.replace("\n", "\r\n")
+        new = snippet.apply(text, spans, old, ed)
     elif path == "/api/source/admin-pw":
         new, n = snippet.strip_admin_passwords(text)
         if not n:
             raise ValueError("No admin password in this file.")
     else:
         add = str(body.get("text") or "").replace("\r\n", "\n").strip("\n")
-        if not add:
+        if not add.strip():
             raise ValueError("Nothing to add.")
         if migrate.module("fortigate").vdoms(raw):
             raise ValueError("Adding to a multi-VDOM backup is not supported: paste it into the VDOM on the box.")
         new = text.rstrip("\n") + "\n" + add + "\n"
-    STATE["src_edits"] = STATE.get("src_edits", 0) + 1
-    out = load_src(snippet.to_raw(new, kind, raw), STATE["src_name"])
+    edits, nm = STATE.get("src_edits", 0), STATE["src_name"]
+    try:
+        out = load_src(snippet.to_raw(new, kind, raw), nm)
+    except Exception as e:                      # broken CLI: put the file back as it was and say why
+        STATE["src_edits"] = edits
+        load_src(raw, nm)
+        STATE["src_edits"] = edits
+        raise ValueError(f"Not saved, the edited file can't be read: {str(e).rstrip('.')}. Your file is unchanged.") from None
+    STATE["src_edits"] = out["edits"] = edits + 1
     if path == "/api/source/admin-pw":
         out["removed"] = n
     return out

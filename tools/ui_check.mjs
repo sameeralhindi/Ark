@@ -17,6 +17,10 @@ const VIEWS = [
   ["home", ""], ["sanitize", ""], ["compare", ""], ["batch", ""],
   ...["overview", "interfaces", "routing", "policies", "vpn", "addresses", "services", "profiles", "duplicates", "rules", "nat", "routes", "notes"]
     .map(t => [`summary/${t}`, ""]),
+  ["tools", ""],
+  ["tools", `TL.addr = '10.0.0.1\\n10.0.0.0/24\\n300.1.1.1\\nexample.com\\nWeb,10.0.5.12'; TL.agroup = 'G1'; TL.svc = 'tcp/443\\nudp/53\\nbogus'; TL.pol.srcintf = ['any']; TL.pol.dstintf = ['any']; TL.pol.srcaddr = ['all']; TL.pol.dstaddr = ['all']; TL.pol.service = ['ALL']; render();`, "filled"],
+  ["summary/addresses", "await sleep(300); document.querySelector('#view table.t tbody tr').dispatchEvent(new MouseEvent('dblclick', {bubbles: true})); await sleep(600);", "cli-dialog"],
+  ["summary/policies", "await sleep(300); document.querySelector('#view table.t tbody tr').dispatchEvent(new MouseEvent('dblclick', {bubbles: true})); await sleep(600); CLI.edit = true; cliDlg();", "cli-edit"],
   ["map", "const j = await (await fetch('/api/session')).json(); if (!S.minfo && window.loadMapInfo) await loadMapInfo(); if (j.mig_req) S.ifmap = j.mig_req.ifmap; render();"],
   ...["action", "auto", "info", "rules", "carry", "equiv"].map(t => ["review", `${WAIT_MIG} rtab('${t}')`, t]),
   ["review", `${WAIT_MIG} if (window.gateItems) gateItems().filter(i => i.b === 'action').forEach(i => S.resolved[i.key] = {choice: 'accept', note: ''}); S.force = true; go('export');`, "export"],
@@ -46,7 +50,7 @@ try {
     for (const [hash, js, label] of VIEWS.filter(v => !ONLY || (v[0] + ' ' + (v[2] || '')).includes(ONLY))) {
       await send("Page.navigate", { url: "about:blank" }); await sleep(200);
       await send("Page.navigate", { url: `${BASE}/#${hash}` }); await sleep(1200);
-      if (js) { await evaluate(`(async () => { ${js} })()`); await sleep(700); }
+      if (js) { await evaluate(`(async () => { const sleep = ms => new Promise(r => setTimeout(r, ms)); ${js} })()`); await sleep(700); }
       for (const th of THEMES) {
         await evaluate(`applyTheme('${th}'); document.querySelectorAll('#toast').forEach(t => t.style.display = 'none'); 1`); await sleep(150);
         const where = await evaluate("location.hash");

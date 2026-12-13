@@ -4,7 +4,8 @@
   const SEL = "button,a,input,select,textarea,.chip,.tag,.pill,[onclick],[role=option],.gq";
   const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && +s.opacity > 0.05 && !e.closest("[hidden],.menu:not(.open)") && !(e.closest("details:not([open])") && !e.closest("summary")); };
-  const els = [...document.querySelectorAll(SEL)].filter(vis).filter(e => !e.parentElement.closest(SEL));
+  const ROOT = document.querySelector("dialog[open]") || document;   // an open dialog covers the page: check only it
+  const els = [...ROOT.querySelectorAll(SEL)].filter(vis).filter(e => !e.parentElement.closest(SEL));
   const box = e => { const r = e.getBoundingClientRect(); return `@${r.left | 0},${r.top | 0} ${r.width | 0}x${r.height | 0}`; };
   const name = e => (e.tagName.toLowerCase() + (e.className && typeof e.className === "string" ? "." + e.className.split(" ")[0] : "") + (e.id ? "#" + e.id : "") + " '" + (e.innerText || e.value || e.title || e.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 30) + "'");
   const out = [], GAP = 2;

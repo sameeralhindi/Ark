@@ -112,23 +112,25 @@ def fgt_blocks(text):
                 stack.pop()
         elif s.startswith("edit "):
             sec = next((x[1] for x in reversed(stack) if x[0] == "c"), "")
-            stack.append(("e", _unq(s[5:]), pos, sec))
+            vd = next((x[1] for x in stack if x[0] == "e" and x[3] == "vdom"), "")    # inside which VDOM
+            stack.append(("e", _unq(s[5:]), pos, sec, vd))
         elif s == "next" and stack and stack[-1][0] == "e":
-            _, n, st, sec = stack.pop()
-            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln)})
+            _, n, st, sec, vd = stack.pop()
+            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln), "vdom": vd})
     return out
 
 
 def _fgt(text, name, hint):
     secs = FGT_HINTS.get(hint, ())
-    blocks = fgt_blocks(text)
+    blocks = [b for b in fgt_blocks(text) if b["section"] != "vdom"]       # `config vdom` / `edit root` is never an item
     hit = [b for b in blocks if b["name"] == name and (not secs or b["section"] in secs)]
     if not hit and secs:
-        hit = [b for b in blocks if b["name"] == name and b["section"] != "vdom"]
+        hit = [b for b in blocks if b["name"] == name]
     if hint == "ips":                                   # a tunnel shows its phase 2 selectors too
         p1 = re.compile(r'^\s*set phase1name "?' + re.escape(name) + r'"?\s*$', re.M)
         hit += [b for b in blocks if b["section"] == "vpn ipsec phase2-interface" and b not in hit and p1.search(text, b["start"], b["end"])]
-    return [(b["start"], b["end"], b["section"]) for b in hit]
+    # the same name in two VDOMs is two places: the section says which, so a save never merges them
+    return [(b["start"], b["end"], b["section"] + (f" (VDOM {b['vdom']})" if b["vdom"] else "")) for b in hit]
 
 
 def _indent(ln):

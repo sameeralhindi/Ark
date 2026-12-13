@@ -478,11 +478,19 @@ def switch_ports(conf):
 
 
 def suggest(src, tgt):
-    """Default mapping: same-name ports carry over; everything else is left for the engineer."""
-    tnames = {p["name"] for p in target_ports(tgt)}
+    """Default mapping: same-name ports carry over; a port in use (referenced or a member of a switch, zone or SD-WAN)
+    with no same-name port goes to the next free plain port (portN, then xN) so its policies, VIPs and routes are not
+    dropped; unused ports are left out. The engineer confirms every row on the Map page."""
+    tnames = [p["name"] for p in target_ports(tgt)]
     out = {e.name: (e.name if e.name in tnames else "") for e in physical(src)}
     if "ha" in tnames and "ha" not in out.values() and out.get("ha1") == "":
         out["ha1"] = "ha"                                  # two HA ports on the old model, one on the new
+    used = {i["name"] for i in summary(src)["interfaces"] if i["type"] == "physical" and (i["refs"] or i["in"])}
+    free = [t for t in tnames if re.fullmatch(r"(port|x)\d+", t) and t not in out.values()]
+    free.sort(key=lambda t: (t[0] == "x", int(re.sub(r"\D", "", t))))
+    for k in out:
+        if not out[k] and k in used and k != "modem" and not k.startswith(("ha", "mgmt")) and free:
+            out[k] = free.pop(0)
     return out
 
 
@@ -792,6 +800,45 @@ def set_header(out, tgt, mode, rep):
 
 
 # version rules: only what changes meaning; anything else the schema says is gone is dropped and reported
+def _renamed(out, tgt_ver, rep):
+    """Settings the old file has under a name or shape that 7.x replaced: carry the value over instead of letting the
+    schema pass below drop it (dropping a web-filter blocklist, an AV scan or an SD-WAN default route would be silent)."""
+    tv = "v" + tgt_ver
+    gone = lambda path, key: schema_valid(path, key, tv) is False
+
+    def swap(node, path, old, new, fn=lambda v: v):
+        v = node.get(old)
+        if v and gone(path, old) and schema_valid(path, new, tv) is not False:
+            node.remove_line(old)
+            node.set(new, fn(v), quote=False)
+            rep.change(path, old, " ".join(v), f"{new} " + " ".join(fn(v)))
+    for e in out.entries("webfilter profile"):
+        if e.block("web"):
+            swap(e.block("web"), "webfilter profile web", "blacklist", "blocklist")
+    for e in out.entries("antivirus profile"):
+        for b in e.children:
+            if b.kind == "config":
+                swap(b, "antivirus profile " + b.name, "options", "av-scan",
+                     lambda v: ["block" if "scan" in v else "monitor" if "avmonitor" in v else "disable"])
+    for e in out.entries("router static"):
+        if e.get1("sdwan") == "enable" and gone("router static", "sdwan") and schema_valid("router static", "sdwan-zone", tv) is not False:
+            e.remove_line("sdwan")
+            e.set("sdwan-zone", ["virtual-wan-link"])
+            rep.change(f"router static {e.name}", "sdwan", "enable", "sdwan-zone virtual-wan-link")
+    for e in out.entries("system automation-stitch"):          # 'set action a b' became 'config actions' (one edit per action)
+        a = e.get("action")
+        if a and gone("system automation-stitch", "action") and schema_valid("system automation-stitch actions", "action", tv) is not False:
+            e.remove_line("action")
+            blk = fgt.Node("config", "actions", e)
+            for i, name in enumerate(a, 1):
+                ed = fgt.Node("edit", str(i), blk)
+                ed.children.append(fgt.Node("line", parent=ed))
+                ed.children[0].cmd, ed.children[0].key, ed.children[0].vals = "set", "action", [(name, True)]
+                blk.children.append(ed)
+            e.children.append(blk)
+            rep.change(f"system automation-stitch {e.name}", "action", " ".join(a), "config actions")
+
+
 def version_rules(out, src_ver, tgt_ver, rep):
     if vnum(tgt_ver) < vnum(src_ver):
         rep.add("error", "Firmware", f"The new box runs {tgt_ver}, older than the old box ({src_ver}). Upgrade the new box first.")
@@ -857,6 +904,7 @@ def version_rules(out, src_ver, tgt_ver, rep):
     # SSL VPN on 7.6.3+
     if vnum(tgt_ver) >= vnum("7.6.3") and out.table("vpn ssl settings") and out.table("vpn ssl settings").get("source-interface"):
         rep.add("error", "VPN", f"SSL VPN tunnel mode does not exist on FortiOS {tgt_ver}.", "Move remote users to IPsec (FortiClient) before going to 7.6.3+.")
+    _renamed(out, tgt_ver, rep)
     # everything else the schema knows was valid before and is gone now
     dropped = {}
     for n in list(out.root.walk()):

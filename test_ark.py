@@ -577,6 +577,86 @@ class Regressions(unittest.TestCase):
         vs = a.entries("system virtual-switch")[0]
         self.assertEqual(sorted(e.name for e in vs.block("port").edits()), ["port3", "port4"])
 
+    def test_suggest_maps_used_ports_without_a_same_name(self):
+        # 60E-style names onto a portN box: a used wan1 gets a free port; an unused dmz stays out
+        src = convert.load("""#config-version=FGT60E-7.0.5-FW-build0304-220823:opmode=0:vdom=0:user=admin
+config system interface
+    edit "wan1"
+        set ip 192.0.2.2 255.255.255.0
+        set type physical
+    next
+    edit "dmz"
+        set ip 10.10.10.1 255.255.255.0
+        set type physical
+    next
+end
+config firewall policy
+    edit 1
+        set srcintf "wan1"
+        set dstintf "wan1"
+        set srcaddr "all"
+        set dstaddr "all"
+        set service "ALL"
+        set schedule "always"
+    next
+end
+""", "s")
+        tgt = convert.load("""#config-version=FG121G-7.4.11-FW-build2878-251121:opmode=0:vdom=0:user=admin
+config system interface
+    edit "mgmt"
+        set type physical
+    next
+    edit "x1"
+        set type physical
+    next
+    edit "port1"
+        set type physical
+    next
+end
+""", "t")
+        self.assertEqual(convert.suggest(src, tgt), {"wan1": "port1", "dmz": ""})
+
+    def test_renamed_settings_are_carried_not_dropped(self):
+        # 6.4 shapes with a 7.4 name: web-filter blacklist, AV options, SD-WAN default route, stitch action
+        old = OLD.replace("FG100E-7.0.12", "FG100E-6.4.7") + """
+config webfilter profile
+    edit "w"
+        config web
+            set blacklist enable
+        end
+    next
+end
+config antivirus profile
+    edit "a"
+        config http
+            set options scan
+        end
+        config smtp
+            set options avmonitor
+        end
+    next
+end
+config router static
+    edit 90
+        set distance 1
+        set sdwan enable
+    next
+end
+config system automation-stitch
+    edit "s"
+        set trigger "t"
+        set action "x" "y"
+    next
+end
+"""
+        c = convert.load(convert.convert(old, NEW, MAP, {"header": "target"})["conf"])
+        self.assertEqual(c.entries("webfilter profile")[0].block("web").get1("blocklist"), "enable")
+        av = c.entries("antivirus profile")[0]
+        self.assertEqual((av.block("http").get1("av-scan"), av.block("smtp").get1("av-scan")), ("block", "monitor"))
+        self.assertEqual([e for e in c.entries("router static") if e.name == "90"][0].get1("sdwan-zone"), "virtual-wan-link")
+        acts = c.entries("system automation-stitch")[0].block("actions")
+        self.assertEqual([e.get1("action") for e in acts.edits()], ["x", "y"])
+
     def test_sdwan_member_dropped_cleans_rules(self):
         old = OLD.replace("config router static", """config system sdwan
     set status enable
