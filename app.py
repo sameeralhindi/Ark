@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse, quote, unquote
 import analyze, batch, cliadd, convert, errors, limits, names, project, report, sanitize, migrate, model, snippet, support
 
 APP = "Ark"
-VERSION = "2026.12.06.02"     # bump on every release (date + number); a newer exe replaces an older running copy
+VERSION = "2026.12.13.01"     # bump on every release (date + number); a newer exe replaces an older running copy
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 ASSETS = getattr(sys, "_MEIPASS", HERE)
@@ -620,8 +620,9 @@ def session_payload():
     return out
 
 
-def load_src(data, name):
-    """Read an old-firewall upload into STATE -> what the page needs (also after an edit in Ark)."""
+def load_src(data, name, read_opts=None):
+    """Read an old-firewall upload into STATE -> what the page needs (also after an edit in Ark: read_opts = the ASA
+    reader options the session had, so extra routes and the ASA switches survive a save)."""
     vendor = migrate.detect(data)
     if not vendor:
         raise ValueError(NOT_RECOGNISED)
@@ -634,7 +635,8 @@ def load_src(data, name):
         if STATE["tgt"] is not None:
             out["ports"] = ports_payload()
     else:
-        m = migrate.read(vendor, raw_in(vendor, data), name)
+        m = migrate.read(vendor, raw_in(vendor, data), name,
+                         read_opts if vendor == "asa" and isinstance(read_opts, dict) else None)
         STATE.update(src=None, src_model=m)
         out = {"vendor": vendor, "msummary": msummary(m), **scopes()}
     return dict(out, edits=STATE.get("src_edits", 0))
@@ -699,10 +701,13 @@ def edit_src(path, body):
             raise ValueError("Nothing to add.")
         if migrate.module("fortigate").vdoms(raw):
             raise ValueError("Adding to a multi-VDOM backup is not supported: paste it into the VDOM on the box.")
-        new = cliadd.merge(text, add)               # an existing object / group is merged, never defined twice
+        try:
+            new = cliadd.merge(text, add)           # an existing object / group is merged, never defined twice
+        except ValueError as e:
+            raise ValueError(f"Not added: {e}. Your file is unchanged.") from None
     edits, nm, keep = STATE.get("src_edits", 0), STATE["src_name"], dict(STATE)
     try:
-        out = load_src(snippet.to_raw(new, kind, raw), nm)
+        out = load_src(snippet.to_raw(new, kind, raw), nm, (keep.get("src_model") or {}).get("read_opts"))
         keep_session(keep, out)
     except Exception as e:                      # broken CLI: the whole session back as it was (run, merges, hits) and say why
         STATE.clear()
@@ -732,12 +737,12 @@ def keep_session(keep, out):
     if vd and STATE["src_vendor"] == "fortigate" and vd in migrate.module("fortigate").vdoms(STATE["src_raw"]):
         STATE.update(src_vdom=vd, src_model=None)
         out.update(scopes())
+    STATE.update(hits=keep.get("hits") or {}, hit_aces=keep.get("hit_aces") or {})
+    if STATE["hits"]:                                    # before the replay: each undo snapshot then keeps the hits
+        apply_hits(source_model())
     ops = [op(h) for h in keep.get("merge_hist") or []]
     if ops and not (STATE["src"] is not None and STATE["tgt"] is not None):    # FGT -> FGT engine copies the file as it is
         STATE["merge_hist"] = replay(source_model(), ops)
-    STATE.update(hits=keep.get("hits") or {}, hit_aces=keep.get("hit_aces") or {})
-    if STATE["hits"]:
-        apply_hits(source_model())
     if STATE["merge_hist"]:
         out["merged"] = analyze.merged(STATE["merge_hist"])
     if STATE["src_model"] is not None:
@@ -891,12 +896,12 @@ def _restore(st, src, tgt, raw, vendor):
     elif tv in migrate.VENDORS:
         STATE["tgt_vendor"] = tv
     m = source_model()
-    if not (STATE["src"] is not None and STATE["tgt"] is not None):          # FGT -> FGT engine copies the file as it is
-        STATE["merge_hist"] = replay(m, [o for o in st.get("ops") or [] if isinstance(o, dict)])
     hits = st.get("hits") if isinstance(st.get("hits"), dict) else {}
-    for r in m["rules"]:
+    for r in m["rules"]:                                 # before the replay: each undo snapshot then keeps the hits
         r["hits"] = hits.get(str(r["id"]))
     STATE["hits"] = {hit_key(vendor, r): r["hits"] for r in m["rules"] if r["hits"] is not None}
+    if not (STATE["src"] is not None and STATE["tgt"] is not None):          # FGT -> FGT engine copies the file as it is
+        STATE["merge_hist"] = replay(m, [o for o in st.get("ops") or [] if isinstance(o, dict)])
     STATE["tgt_model_name"] = str(st.get("tgt_model_name") or "")[:60]
     e = st.get("edits")
     STATE["src_edits"] = e if isinstance(e, int) and e > 0 else 0
@@ -978,8 +983,8 @@ def reread(ro):
     if m.get("read_opts") == ro:
         return m
     new = migrate.read("asa", decode(STATE["src_raw"]), STATE["src_name"], ro)
+    apply_hits(new)                                      # before the replay: each undo snapshot then keeps the hits
     STATE["merge_hist"] = replay(new, [op(h) for h in STATE["merge_hist"]])
-    apply_hits(new)
     STATE.update(src_model=new, mig=None, review=None)
     return new
 

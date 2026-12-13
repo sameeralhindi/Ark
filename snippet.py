@@ -15,6 +15,14 @@ FGT_HINTS = {
     "vip": ("firewall vip", "firewall vip6", "firewall vipgrp"), "ipp": ("firewall ippool", "firewall ippool6"),
     "us": ("user local",), "ug": ("user group",), "adm": ("system admin",), "sslp": ("vpn ssl web portal",),
     "mr": ("firewall policy", "firewall policy6"),       # model rule row: found by its policy id, in these sections only
+    "ad4": ("firewall address",), "ad6": ("firewall address6",),          # the address row's family (the page sends it)
+    "sc": ("firewall schedule onetime", "firewall schedule recurring", "firewall schedule group"),
+    "as": ("user ldap", "user radius", "user tacacs+"), "ce": ("vpn certificate local", "vpn certificate ca"),
+    "ce:local": ("vpn certificate local",), "ce:CA": ("vpn certificate ca",),
+    # nested edits: "parent > section" (sdm by its seq, sdr by its id, sslr by its place in the list: the page sends alt)
+    "sdm": ("system sdwan > members", "system virtual-wan-link > members"), "sdr": ("system sdwan > service", "system virtual-wan-link > service"),
+    "sdh": ("system sdwan > health-check", "system virtual-wan-link > health-check"),
+    "sslr": ("vpn ssl settings > authentication-rule",), "bgpn": ("router bgp > neighbor",), "ospfa": ("router ospf > area",),
 }
 
 
@@ -169,24 +177,36 @@ def fgt_blocks(text):
         elif s.startswith("edit "):
             sec = next((x[1] for x in reversed(stack) if x[0] == "c"), "")
             vd = next((x[1] for x in stack if x[0] == "e" and x[3] == "vdom"), "")    # inside which VDOM
-            stack.append(("e", _unq(s[5:]), pos, sec, vd, stack[0] == ("c", "global")))   # or under config global
+            path = " > ".join([x[1] for x in stack if x[0] == "c"][-2:])               # "system sdwan > members"
+            stack.append(("e", _unq(s[5:]), pos, sec, vd, stack[:1] == [("c", "global")], path))   # or under config global
         elif s == "next" and stack and stack[-1][0] == "e":
-            _, n, st, sec, vd, gl = stack.pop()
-            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln), "vdom": vd, "global": gl})
+            _, n, st, sec, vd, gl, path = stack.pop()
+            out.append({"section": sec, "name": n, "start": st, "end": pos + len(ln), "vdom": vd, "global": gl, "path": path})
     return out
 
 
+def _nest(b):
+    """The block's section; a nested edit names its parents ("system sdwan > members"), never config global / vdom."""
+    p = [x for x in b["path"].split(" > ") if x not in ("global", "vdom")]
+    return " > ".join(p) if len(p) > 1 else b["section"]
+
+
 def _fgt(text, name, hint):
-    secs = FGT_HINTS.get(hint, ())
+    pf = hint.startswith(("pf:", "as:"))                 # a profile / auth server row: its kind is its section
+    secs = (hint[3:],) if pf else FGT_HINTS.get(hint, ())
     blocks = [b for b in fgt_blocks(text) if b["section"] != "vdom"]       # `config vdom` / `edit root` is never an item
-    hit = [b for b in blocks if b["name"] == name and (not secs or b["section"] in secs)]
-    if not hit and secs:
+    if hint == "sslr":                                   # shortcut: the summary rule rows carry no id, so the Nth rule; first VDOM's list
+        rules = [b for b in blocks if b["path"] in secs]
+        hit = [rules[int(name) - 1]] if name.isdigit() and 0 < int(name) <= len(rules) else []
+    else:
+        hit = [b for b in blocks if b["name"] == name and (not secs or b["section"] in secs or b["path"] in secs)]
+    if not hit and secs and not pf and not name.isdigit() and " > " not in secs[0]:    # never every `edit 1` of the file
         hit = [b for b in blocks if b["name"] == name]
     if hint == "ips":                                   # a tunnel shows its phase 2 selectors too
         p1 = re.compile(r'^\s*set phase1name "?' + re.escape(name) + r'"?\s*$', re.M)
         hit += [b for b in blocks if b["section"] == "vpn ipsec phase2-interface" and b not in hit and p1.search(text, b["start"], b["end"])]
     # the same name in two VDOMs is two places: the section says which (VDOM X / global), so a save never merges them
-    return [(b["start"], b["end"], b["section"] + (f" (VDOM {b['vdom']})" if b["vdom"] else " (global)" if b["global"] else ""))
+    return [(b["start"], b["end"], _nest(b) + (f" (VDOM {b['vdom']})" if b["vdom"] else " (global)" if b["global"] else ""))
             for b in hit]
 
 
@@ -203,7 +223,7 @@ def _block(lines, offs, i, total):
     return offs[i], offs[j] if j < len(lines) else total
 
 
-def _cli(text, name, pan_set, deep=4, keep=None):
+def _cli(text, name, pan_set, deep=4, keep=None, want=None):
     """Line-oriented configs (ASA, Huawei, SonicWall CLI, PAN-OS set): the line that defines the item plus what is
     indented under it. A definition names the item early on its line; references sit deeper or later."""
     lines, offs = _lines(text)
@@ -231,14 +251,16 @@ def _cli(text, name, pan_set, deep=4, keep=None):
                     k -= 1
                 return [_block(lines, offs, k, len(text)) + ("",)]
         return []
-    low = min(_indent(lines[i]) for i in cands)
-    return [_block(lines, offs, i, len(text)) + ("",) for i in cands if _indent(lines[i]) == low]
+    blks = [(i, _block(lines, offs, i, len(text))) for i in cands]
+    blks = [(i, b) for i, b in blks if want is None or want(*b)]     # rule / not a rule, before the lowest indent is picked
+    low = min((_indent(lines[i]) for i, _ in blks), default=0)
+    return [b + ("",) for i, b in blks if _indent(lines[i]) == low]
 
 
 _TAG = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<!.*?>|<(/?)([\w:.-]+)([^>]*?)(/?)>", re.S)
 
 
-def _xml(text, name):
+def _xml(text, name, want=None):
     """PAN-OS XML: the <entry name="..."> nearest the top; Sophos: the entity (root child) whose <Name> is the item."""
     esc = {name, html.escape(name, quote=False), html.escape(name, quote=True)}
     attr = re.compile(r'\bname\s*=\s*(["\'])(' + "|".join(re.escape(e) for e in esc) + r')\1')
@@ -262,6 +284,7 @@ def _xml(text, name):
                 hits.append((len(stack), m.start(), m.end()))
         else:
             stack.append((tag, m.start(), attrs, len(stack)))
+    hits = [h for h in hits if want is None or want(h[1], h[2])]      # rule / not a rule, before the lowest depth is picked
     if not hits:
         return []
     low = min(h[0] for h in hits)
@@ -287,6 +310,10 @@ def _exp(text, name, hint=""):
         if m and (hint == "mr") == m.group(1).startswith("policy") and urllib.parse.unquote(m.group(3)) == name:
             f, n = m.group(1), m.group(2)
             return [(o, o + len(x), "") for x, o, k in zip(lines, offs, keys) if k and k.group(2) == n and fam(k.group(1)) == f]
+    m = re.fullmatch(r"(v6-)?(\d+)", name) if hint == "mr" else None    # a rule with no name: its id (N or v6-N) is its index
+    if m:
+        return [(o, o + len(x), "") for x, o, k in zip(lines, offs, keys)
+                if k and k.group(2) == m.group(2) and k.group(1).startswith("policy") and ("V6" in k.group(1)) == bool(m.group(1))]
     return []
 
 
@@ -364,15 +391,15 @@ def find(text, kind, vendor, name, hint=""):
         spans = _exp(text, name, hint)
     elif vendor == "fortigate":
         spans = _fgt(text, name, hint)
-    elif text.lstrip("﻿ \r\n").startswith("<"):
-        spans = _xml(text, name)
-    else:
-        keep = (lambda ln: ln.lstrip().startswith("rule name ")) if hint == "mr" and vendor == "huawei" else None
-        spans = _cli(text, name, vendor == "paloalto", keep=keep)
-        if not spans and vendor == "paloalto":     # set network interface ethernet ethernet1/2 layer3 units ...
-            spans = _cli(text, name, True, 8)
-    if hint == "mr" and vendor in ("huawei", "paloalto", "sophos"):    # a rule, never an object of the same name
-        spans = [x for x in spans if _is_rule(text, x[0], x[1], vendor)]
+    else:      # a rule row finds a rule, never an object of the same name; any other row never a rule
+        want = (lambda s, e: _is_rule(text, s, e, vendor) == (hint == "mr")) if vendor in ("huawei", "paloalto", "sophos") else None
+        if text.lstrip("﻿ \r\n").startswith("<"):
+            spans = _xml(text, name, want)
+        else:
+            keep = (lambda ln: ln.lstrip().startswith("rule name ")) if hint == "mr" and vendor == "huawei" else None
+            spans = _cli(text, name, vendor == "paloalto", keep=keep, want=want)
+            if not spans and vendor == "paloalto":     # set network interface ethernet ethernet1/2 layer3 units ...
+                spans = _cli(text, name, True, 8, want=want)
     spans = sorted(set(_whole_lines(text, spans)))
     out = []
     for s in spans:

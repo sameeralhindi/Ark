@@ -78,18 +78,38 @@ def _merge(inner, add, depth, unit, nl):
         if hit and kind == "set":
             ln = hit[2][0]
             hit[2] = [ln[:len(ln) - len(ln.lstrip(" \t"))] + new[0].lstrip(" \t")]
-        elif hit and kind == "edit" or hit and kind == "config" and depth == 0:     # a section or an edit: merged
+        elif hit and kind in ("edit", "config"):         # a section, nested table or edit: merged, same rules
             body = _merge(hit[2][1:-1], lines[1:-1], depth + 1, unit, nl)
             hit[2] = hit[2][:1] + body + hit[2][-1:]
-        elif hit and kind == "config":                   # shortcut: a nested table is replaced whole, not merged
-            hit[2] = new
         else:
             segs.append([kind, key, new])
     return [ln for s in segs for ln in s[2]]
 
 
+def check(add):
+    """ValueError unless every config has its end, every edit its next and no edit / set sits outside a config."""
+    stack = []
+    for n, ln in enumerate(add, 1):
+        t = TOK.findall(ln)
+        w = t[0] if t else ""
+        if w in ("edit", "set", "unset", "append") and not stack:
+            raise ValueError(f"Line {n}: '{w}' outside any config block")
+        if w == "edit" and stack[-1] == "edit":
+            raise ValueError(f"Line {n}: 'edit' before the 'next' of the edit above")
+        if w in ("config", "edit"):
+            stack.append(w)
+        elif w in ("end", "next"):
+            if not stack or stack[-1] != ("config" if w == "end" else "edit"):
+                raise ValueError(f"Line {n}: '{w}' without its " + ("config" if w == "end" else "edit"))
+            stack.pop()
+    if stack:
+        raise ValueError("A 'config' has no 'end'" if stack[-1] == "config" else "An 'edit' has no 'next'")
+
+
 def merge(text, add):
-    """text (a single-VDOM FortiGate backup) with the CLI in add applied -> new text, the file's line ending kept."""
+    """text (a single-VDOM FortiGate backup) with the CLI in add applied -> new text, the file's line ending kept.
+    ValueError (check) when add is not balanced."""
+    check(add.replace("\r\n", "\n").splitlines())
     nl = "\r\n" if "\r\n" in text else "\n"
     unit = next((ln[:len(ln) - len(ln.lstrip(" \t"))] for ln in text.splitlines() if ln[:1] in (" ", "\t") and ln.strip()), "    ")
     lines = text.splitlines(keepends=True)

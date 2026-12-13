@@ -1884,20 +1884,23 @@ document.addEventListener("dblclick", e => {
 });
 let CLI = null;
 async function openCli(tid, r) {
-  const name = CLI_ID.has(tid) && r.id != null && r.id !== "" ? r.id : (r.name ?? r.id ?? "");
-  const body = tid === "mr" ? {hint: "mr", name: String(r.name || ""), alt: String(r.id ?? "")}   // model rules: found by name, the id as a fallback
-    : {hint: tid, name: String(name), alt: r.port || "", terms: cliTerms(tid, r)};
-  try { CLI = {j: await api("/api/snippet", body), title: String(tid === "mr" && r.name ? r.name : name), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
+  const name = CLI_ID.has(tid) && r.id != null && r.id !== "" ? r.id : (r.name ?? r.id ?? r.ip ?? "");
+  // the row's own section: address family, profile / auth server / certificate kind; nested edits by their key (alt is tried first)
+  const hint = tid === "ad" ? ((S.sum.addresses6 || []).includes(r) ? "ad6" : "ad4") : ["pf", "as", "ce"].includes(tid) && r.kind ? tid + ":" + r.kind : tid;
+  const alt = tid === "sdm" ? String(r.seq ?? "") : tid === "sdr" ? String(r.id ?? "") : tid === "sslr" ? String(((S.sum.sslvpn || {}).rules || []).indexOf(r) + 1) : r.port || "";
+  const body = tid === "mr" ? {hint: "mr", name: String(r.name || r.id || ""), alt: String(r.id ?? "")}   // model rules: found by name (a nameless one by its id), the id as a fallback
+    : {hint, name: String(name), alt, terms: cliTerms(tid, r)};
+  try { CLI = {j: await api("/api/snippet", body), title: String(tid === "mr" && r.name ? r.name : name || alt), edit: false}; cliDlg(); } catch (e) { toast(e.message, true); }
 }
 const vsec = s => { const m = /^(.*) \((?:VDOM (.+)|(global))\)$/.exec(s || ""); return m ? [m[1], m[2] || "", !!m[3]] : [s || "", "", false]; };   // "firewall address (VDOM X)" -> [section, vdom, false]; "system interface (global)" -> [section, "", true]
 function cliPaste(j) {           // FortiGate: the edit blocks inside their config ... end (and config vdom / edit X, or config global), ready to paste on a box
   if (j.vendor !== "fortigate") return j.text;
   let p = 0, out = "", cv = null, cs = "";
-  const endSec = () => { if (cs) out += "end\n"; cs = ""; };
+  const endSec = () => { if (cs) out += "end\n".repeat(cs.split(" > ").length); cs = ""; };   // nested "system sdwan > members" closes both
   for (const [s, e, sec] of j.spans) {
     const t = j.text.slice(p, p += e - s), [sc, vd, g] = vsec(sec), cx = g ? "global" : vd && "vdom " + vd;
     if (cx !== cv) { endSec(); if (cv) out += "end\n"; if (cx) out += g ? "config global\n" : `config vdom\nedit ${vd}\n`; cv = cx; }
-    if (sc !== cs) { endSec(); if (sc) out += `config ${sc}\n`; cs = sc; }
+    if (sc !== cs) { endSec(); if (sc) out += sc.split(" > ").map(x => `config ${x}\n`).join(""); cs = sc; }
     out += t;
   }
   endSec(); if (cv) out += "end\n";

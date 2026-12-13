@@ -537,7 +537,7 @@ class AppendMerge(unittest.TestCase):
         import cliadd
         t = 'config firewall policy\n    edit 1\n        set name "a"\n        set comments "c"\n        config x\n            edit 1\n            next\n        end\n    next\nend\n'
         r = cliadd.merge(t, 'config firewall policy\nedit 1\nset name "b"\nunset comments\nconfig x\nedit 2\nnext\nend\nnext\nend\nconfig system dns\nset primary 1.1.1.1\nend')
-        self.assertEqual(r, 'config firewall policy\n    edit 1\n        set name "b"\n        config x\n            edit 2\n            next\n        end\n'
+        self.assertEqual(r, 'config firewall policy\n    edit 1\n        set name "b"\n        config x\n            edit 1\n            next\n            edit 2\n            next\n        end\n'
                             '    next\nend\nconfig system dns\n    set primary 1.1.1.1\nend\n')
 
     def test_save_keeps_session(self):
@@ -567,6 +567,121 @@ class AppendMerge(unittest.TestCase):
         j = app.edit_src("/api/snippet", {"hint": "ad", "name": app.source_model()["addresses"][0]["name"]})
         out = app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
         self.assertEqual((app.STATE["src_vdom"], out["vdom"]), (vd, vd))
+
+
+
+class SaveKeepsMore(unittest.TestCase):
+    """Saves keep hits under undo and ASA reader options; cliadd merges nested tables and refuses unbalanced CLI."""
+    ASA = ("asa", "asa922-lab-main.cfg")
+
+    def _save_same(self):
+        m = app.source_model()
+        j = app.edit_src("/api/snippet", {"hint": "ad", "name": m["addresses"][0]["name"]})
+        return app.edit_src("/api/snippet/save", {"spans": j["spans"], "old": j["text"], "text": j["text"]})
+
+    def test_undo_rename_keeps_hits(self):
+        load(fx(*self.ASA), "a.cfg")
+        m = app.source_model()
+        r = m["rules"][0]
+        app.STATE["hits"] = {(r["acl"], r["line"]): 5}
+        app.apply_hits(m)
+        req = {"kind": "address", "mode": "prefix", "a": "X_", "b": "", "vendor": None}
+        app.names.bulk_rename(m, history=app.STATE["merge_hist"], **req)
+        app.STATE["merge_hist"][-1]["req"] = req
+        self._save_same()
+        m = app.source_model()
+        app.analyze.undo(m, app.STATE["merge_hist"])
+        self.assertEqual(m["rules"][0]["hits"], 5)
+        app.names.bulk_rename(app.source_model(), history=app.STATE["merge_hist"], **req)
+        app.STATE["merge_hist"][-1]["req"] = req
+        st = app.project_state({})                       # project open: same order
+        app._restore(st, st["src"], st["tgt"], st["src"]["raw"], "asa")
+        m = app.source_model()
+        app.analyze.undo(m, app.STATE["merge_hist"])
+        self.assertEqual(m["rules"][0]["hits"], 5)
+
+    def test_save_keeps_read_opts(self):
+        load(fx(*self.ASA), "a.cfg")
+        m = app.source_model()
+        rts = app.migrate.check_routes([{"dst": "10.99.0.0/16", "gateway": "", "interface": m["interfaces"][0]["name"]}],
+                                       {i["name"] for i in m["interfaces"]})
+        app.reread(dict(m["read_opts"], extra_routes=rts, asa_unref_acls=True))
+        self._save_same()
+        ro = app.source_model()["read_opts"]
+        self.assertEqual((len(ro["extra_routes"]), ro["asa_unref_acls"]), (1, True))
+
+    def test_nested_merge(self):
+        import cliadd
+        t = ('config system sdwan\n    config members\n' + "".join(f'        edit {i}\n            set interface "port{i}"\n        next\n' for i in range(1, 5))
+             + '    end\nend\nconfig system interface\n    edit "port1"\n        config ipv6\n            set ip6-address 2001:db8::1/64\n'
+             '            set ip6-allowaccess ping\n        end\n    next\nend\n')
+        r = cliadd.merge(t, 'config system sdwan\nconfig members\nedit 99\nset interface "port9"\nnext\nend\nend\n'
+                            'config system interface\nedit "port1"\nconfig ipv6\nset ip6-allowaccess ping https\nend\nnext\nend')
+        for i in range(1, 5):
+            self.assertIn(f'edit {i}\n            set interface "port{i}"', r)
+        self.assertIn('        next\n        edit 99\n            set interface "port9"\n        next\n    end\n', r)
+        self.assertIn('set ip6-address 2001:db8::1/64\n            set ip6-allowaccess ping https\n        end\n', r)
+
+    def test_unbalanced_refused(self):
+        import cliadd
+        t = 'config firewall address\n    edit "a"\n    next\nend\n'
+        for bad in ('config firewall address\nedit "b"\nset comment "x"\nnext', 'edit "b"\nset comment "x"\nnext',
+                    'set comment "x"', 'config firewall address\nedit "b"\nend', 'end'):
+            with self.assertRaises(ValueError, msg=bad):
+                cliadd.merge(t, bad)
+        load(fx("fortigate", "fgt74-vigil-demo.conf"))
+        with self.assertRaisesRegex(ValueError, "Not added: .*no 'end'"):
+            app.edit_src("/api/source/append", {"text": 'config firewall address\nedit "zz"\nnext'})
+
+
+class RowSections(unittest.TestCase):
+    """Each Summary row finds its own block: stray edit, rule vs object at another indent, profile kind, address family,
+    nested SD-WAN / SSL-VPN edits by key, nameless SonicWall V6 rule by id."""
+
+    def sec(self, t, name, hint):
+        return [(t[s:e], sec) for s, e, sec in snippet.find(t, "plain", "fortigate", name, hint)]
+
+    def test_edit_outside_config(self):
+        self.assertEqual(snippet.fgt_blocks('edit 1\nnext\n')[0]["global"], False)
+        self.assertEqual(snippet.strip_admin_passwords('edit 1\nnext\n')[1], 0)
+
+    def test_pan_rule_named_like_address(self):
+        brace = ("config {\n  address {\n    WEB {\n      ip-netmask 10.0.0.1/32;\n    }\n  }\n  rulebase {\n    security {\n"
+                 "      rules {\n        WEB {\n          from any;\n        }\n      }\n    }\n  }\n}\n")
+        xml = ('<config><address><entry name="WEB"><ip-netmask>10.0.0.1/32</ip-netmask></entry></address><rulebase><security>'
+               '<rules><entry name="WEB"><from><member>any</member></from></entry></rules></security></rulebase></config>\n')
+        for t, rule, obj in ((brace, "from any", "ip-netmask"), (xml, "<from>", "<ip-netmask>")):
+            r = [t[s:e] for s, e, _ in snippet.find(t, "plain", "paloalto", "WEB", "mr")]
+            a = [t[s:e] for s, e, _ in snippet.find(t, "plain", "paloalto", "WEB", "ma")]
+            self.assertTrue(len(r) == 1 and rule in r[0] and obj not in r[0], r)
+            self.assertTrue(len(a) == 1 and obj in a[0] and rule not in a[0], a)
+
+    def test_profile_schedule_family(self):
+        t = ''.join(f'config {s}\n    edit "default"\n    next\nend\n' for s in ("antivirus profile", "webfilter profile", "dlp sensor"))
+        t += 'config firewall address\n    edit "h"\n    next\nend\nconfig firewall address6\n    edit "h"\n    next\nend\n'
+        t += 'config firewall schedule recurring\n    edit "always"\n    next\nend\nconfig system admin\n    edit "always"\n    next\nend\n'
+        self.assertEqual([s for _, s in self.sec(t, "default", "pf:webfilter profile")], ["webfilter profile"])
+        self.assertEqual(self.sec(t, "default", "pf:ips sensor"), [])          # never every profile of that name
+        self.assertEqual([s for _, s in self.sec(t, "h", "ad4")], ["firewall address"])
+        self.assertEqual([s for _, s in self.sec(t, "h", "ad6")], ["firewall address6"])
+        self.assertEqual([s for _, s in self.sec(t, "always", "sc")], ["firewall schedule recurring"])
+
+    def test_nested_by_key(self):
+        t = ('config system sdwan\n    config members\n        edit 1\n            set interface "wan1"\n        next\n    end\n'
+             '    config service\n        edit 1\n            set name "web"\n        next\n    end\nend\n'
+             'config vpn ssl settings\n    config authentication-rule\n        edit 3\n            set groups "a"\n        next\n'
+             '        edit 7\n            set groups "b"\n        next\n    end\nend\nconfig router static\n    edit 1\n    next\nend\n')
+        m, r, a = self.sec(t, "1", "sdm"), self.sec(t, "1", "sdr"), self.sec(t, "2", "sslr")
+        self.assertTrue(len(m) == 1 and "wan1" in m[0][0], m)
+        self.assertTrue(len(r) == 1 and '"web"' in r[0][0], r)
+        self.assertTrue(len(a) == 1 and '"b"' in a[0][0], a)                   # the 2nd rule, whatever its id
+        self.assertEqual(self.sec(t, "9", "sdm"), [])                          # never another section's `edit 9`
+
+    def test_sonicwall_nameless_v6_rule(self):
+        t = "policyAction_0=1\npolicyName_0=\npolicyActionV6_0=2\npolicyNameV6_0=\npolicySrcZoneV6_0=LAN\naddrObjId_0=X\n"
+        self.assertEqual([t[s:e] for s, e, _ in snippet.find(t, "exp", "sonicwall", "v6-0", "mr")],
+                         ["policyActionV6_0=2\npolicyNameV6_0=\npolicySrcZoneV6_0=LAN\n"])
+        self.assertEqual([t[s:e] for s, e, _ in snippet.find(t, "exp", "sonicwall", "0", "mr")], ["policyAction_0=1\npolicyName_0=\n"])
 
 
 if __name__ == "__main__":
